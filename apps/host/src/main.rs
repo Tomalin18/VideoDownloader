@@ -447,6 +447,13 @@ fn main() {
             let engine = Supervisor::start(state.clone(), saved.clone(), detector);
             app.manage(Host { state, config: Mutex::new(saved.clone()), engine, tunnel: Mutex::new(None) });
             app.state::<Host>().sync_tunnel();
+            // Installed copies start at login by default (PRD M1); once only, so turning it
+            // off in the menu sticks. Test copies with their own VIDEO_STATE are left alone.
+            let marker = app.state::<Host>().state.join(".autostart-default");
+            if !cfg!(debug_assertions) && std::env::var_os("VIDEO_STATE").is_none() && !marker.exists() {
+                let _ = app.autolaunch().enable();
+                let _ = std::fs::write(&marker, b"");
+            }
             build_tray(app.handle())?;
             if !saved.is_complete() {
                 let _ = show_window(app.handle(), "setup");
