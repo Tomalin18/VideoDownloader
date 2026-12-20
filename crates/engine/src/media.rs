@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Above this, a smaller version is prepared for mobile data.
 const COMPACT_BITRATE: u64 = 6_000_000;
@@ -127,13 +127,12 @@ impl Media {
 
     pub fn probe(&self, path: &Path) -> Option<Probe> {
         let ffprobe = self.ffprobe()?;
-        let output = Command::new(ffprobe)
+        let mut command = Command::new(ffprobe);
+        command
             .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
-            .arg(path)
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        let info: Value = serde_json::from_slice(&output.stdout).ok()?;
+            .arg(path);
+        let stdout = run_for(&mut command, PROBE_LIMIT)?;
+        let info: Value = serde_json::from_slice(&stdout).ok()?;
         let streams = info["streams"].as_array().cloned().unwrap_or_default();
         let video = streams.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
         let audio = streams.iter().find(|s| s["codec_type"] == "audio");
@@ -190,20 +189,50 @@ impl Media {
         let at = (duration * 0.12).clamp(0.0, 60.0);
         let temporary = target.with_extension("part.jpg");
         for seek in [at, 0.0] {
-            let status = Command::new(&ffmpeg)
+            let mut command = Command::new(&ffmpeg);
+            command
                 .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{seek:.2}"), "-i"])
                 .arg(path)
                 .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
-                .arg(&temporary)
-                .stdin(Stdio::null())
-                .status();
-            if status.is_ok_and(|s| s.success()) && temporary.is_file() && fs::rename(&temporary, &target).is_ok() {
+                .arg(&temporary);
+            if run_for(&mut command, THUMBNAIL_LIMIT).is_some() && temporary.is_file() && fs::rename(&temporary, &target).is_ok() {
                 return Some(target);
             }
         }
         let _ = fs::remove_file(&temporary);
         None
     }
+}
+
+/// ffprobe/ffmpeg can block forever opening a file, e.g. while macOS waits for
+/// the user to allow access to an external drive; never let that wedge a worker.
+const PROBE_LIMIT: Duration = Duration::from_secs(30);
+const THUMBNAIL_LIMIT: Duration = Duration::from_secs(60);
+
+/// Runs to completion within `limit`, returning stdout on success; killed otherwise.
+fn run_for(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stdout.read_to_end(&mut buffer);
+        buffer
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let output = reader.join().ok()?;
+    status.filter(|s| s.success()).map(|_| output)
 }
 
 #[cfg(unix)]
