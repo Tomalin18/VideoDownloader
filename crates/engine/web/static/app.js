@@ -9,6 +9,12 @@ const transfers = document.querySelector("#transfers");
 const jobsCount = document.querySelector("#jobs-count");
 const recent = document.querySelector("#recent");
 const recentSection = document.querySelector("#recent-section");
+const continueList = document.querySelector("#continue");
+const continueSection = document.querySelector("#continue-section");
+const search = document.querySelector("#search");
+const searchResults = document.querySelector("#search-results");
+const searchEmpty = document.querySelector("#search-empty");
+const libraryBrowse = [document.querySelector("#folder-nav"), document.querySelector("#folders")];
 const library = document.querySelector("#library");
 const libraryEmpty = document.querySelector("#library-empty");
 const categoryEmpty = document.querySelector("#category-empty");
@@ -32,6 +38,7 @@ let latest = {jobs: [], folders: []};
 let folderSignature = "";
 let selectionSignature = "";
 let recentSignature = "";
+let continueSignature = "";
 const lastStatus = new Map();
 const finishedHere = new Set();
 const orderTitles = new Intl.Collator(document.documentElement.lang, {numeric: true});
@@ -78,6 +85,45 @@ function icon(name, filled = false) {
   return svg;
 }
 
+// Poster frame from the host; falls back to the color gradient if unavailable.
+function thumb(jobId, position) {
+  const img = document.createElement("img");
+  img.alt = "";
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.src = `/thumb/${jobId}/${position}`;
+  img.addEventListener("error", () => img.remove());
+  return img;
+}
+
+function posterItem(job, position, extra) {
+  const item = document.createElement("li");
+  const link = document.createElement("a");
+  link.className = "poster";
+  const playable = job.playable?.[position];
+  link.href = playable ? `/watch/${job.id}/${position}` : `/files/${job.id}/${position}`;
+  const art = document.createElement("span");
+  art.className = "poster-art";
+  art.style.setProperty("--hue", hueOf(job.folder ?? job.title));
+  const initial = document.createElement("span");
+  initial.className = "initial";
+  initial.textContent = initialOf(folderLabel(job.folder ?? job.title));
+  const play = document.createElement("span");
+  play.className = "poster-play";
+  play.append(icon(playable ? "play" : "save", playable));
+  art.append(thumb(job.id, position), initial, play);
+  extra?.(art);
+  const title = document.createElement("span");
+  title.className = "poster-title";
+  title.textContent = job.title;
+  const meta = document.createElement("span");
+  meta.className = "poster-meta";
+  meta.textContent = folderLabel(job.folder ?? "");
+  link.append(art, title, meta);
+  item.append(link);
+  return item;
+}
+
 function jobButton(job, action, label) {
   const button = document.createElement("button");
   button.type = "button";
@@ -109,7 +155,9 @@ function updateJob(job) {
   row.querySelector(".host").textContent = job.host;
   row.querySelector(".host").hidden = !job.host;
   row.querySelector("h3").textContent = job.title;
-  row.querySelector(".job-thumb").style.setProperty("--hue", hueOf(job.folder ?? job.title));
+  const thumbBox = row.querySelector(".job-thumb");
+  thumbBox.style.setProperty("--hue", hueOf(job.folder ?? job.title));
+  if (job.status === "done" && !thumbBox.firstChild && job.playable?.[0]) thumbBox.append(thumb(job.id, 0));
   const error = row.querySelector(".error");
   error.hidden = !job.error;
   error.textContent = labels[job.error] ?? "";
@@ -246,41 +294,66 @@ function renderFolders() {
 function renderRecent(jobs) {
   const items = jobs.filter(job => job.status === "done" && job.host).slice(0, 10);
   recentSection.hidden = items.length === 0;
-  const signature = JSON.stringify(items.map(job => [job.id, job.title, finishedHere.has(job.id)]));
+  const signature = JSON.stringify(items.map(job => [job.id, job.title, job.playable, finishedHere.has(job.id)]));
   if (signature === recentSignature) return;
   recentSignature = signature;
-  recent.replaceChildren(...items.map(job => {
-    const item = document.createElement("li");
-    const playable = job.playable?.indexOf(true) ?? -1;
-    const link = document.createElement("a");
-    link.className = "poster";
-    link.href = playable >= 0 ? `/watch/${job.id}/${playable}` : `/files/${job.id}/0`;
-    const art = document.createElement("span");
-    art.className = "poster-art";
-    art.style.setProperty("--hue", hueOf(job.folder ?? job.title));
-    const initial = document.createElement("span");
-    initial.className = "initial";
-    initial.textContent = initialOf(folderLabel(job.folder ?? job.title));
-    const play = document.createElement("span");
-    play.className = "poster-play";
-    play.append(icon(playable >= 0 ? "play" : "save", playable >= 0));
-    art.append(initial, play);
-    if (finishedHere.has(job.id)) {
-      const badge = document.createElement("span");
-      badge.className = "badge-new";
-      badge.textContent = labels.new_badge;
-      art.append(badge);
+  recent.replaceChildren(...items.map(job => posterItem(job, 0, art => {
+    if (!finishedHere.has(job.id)) return;
+    const badge = document.createElement("span");
+    badge.className = "badge-new";
+    badge.textContent = labels.new_badge;
+    art.append(badge);
+  })));
+}
+
+// Partly watched files on any device, most recent first.
+function renderContinue(jobs) {
+  const items = [];
+  for (const job of jobs) {
+    if (job.status !== "done" || !job.watched) continue;
+    for (const [position, state] of Object.entries(job.watched)) {
+      const ratio = state.duration ? state.seconds / state.duration : 0;
+      if (ratio > 0.02 && ratio < 0.95 && job.playable?.[position]) items.push({job, position: Number(position), state, ratio});
     }
-    const title = document.createElement("span");
-    title.className = "poster-title";
-    title.textContent = job.title;
-    const meta = document.createElement("span");
-    meta.className = "poster-meta";
-    meta.textContent = folderLabel(job.folder ?? "");
-    link.append(art, title, meta);
-    item.append(link);
-    return item;
+  }
+  items.sort((a, b) => b.state.updated_at - a.state.updated_at);
+  const shown = items.slice(0, 10);
+  continueSection.hidden = shown.length === 0;
+  const signature = JSON.stringify(shown.map(item => [item.job.id, item.position, Math.round(item.ratio * 100)]));
+  if (signature === continueSignature) return;
+  continueSignature = signature;
+  continueList.replaceChildren(...shown.map(item => {
+    const node = posterItem(item.job, item.position, art => {
+      const bar = document.createElement("span");
+      bar.className = "poster-progress";
+      const fill = document.createElement("span");
+      fill.style.width = `${Math.round(item.ratio * 100)}%`;
+      bar.append(fill);
+      art.append(bar);
+    });
+    const minutes = Math.max(1, Math.round((item.state.duration - item.state.seconds) / 60));
+    node.querySelector(".poster-meta").textContent = labels.watched_left.replace("{minutes}", minutes);
+    return node;
   }));
+}
+
+function renderSearch() {
+  const query = search.value.trim().toLocaleLowerCase();
+  libraryBrowse.forEach(node => node.classList.toggle("searching", Boolean(query)));
+  document.querySelector(".library").classList.toggle("searching", Boolean(query));
+  if (!query) {
+    searchResults.replaceChildren();
+    searchEmpty.hidden = true;
+    return;
+  }
+  const seen = new Set();
+  const matches = latest.jobs.filter(job => {
+    if (job.status !== "done" || (job.asset && seen.has(job.asset))) return false;
+    if (job.asset) seen.add(job.asset);
+    return `${job.title} ${job.folder}`.toLocaleLowerCase().includes(query);
+  }).sort((a, b) => orderTitles.compare(a.title, b.title)).slice(0, 60);
+  searchEmpty.hidden = matches.length > 0;
+  renderRows(searchResults, matches);
 }
 
 async function refresh() {
@@ -317,6 +390,7 @@ async function refresh() {
       lastStatus.set(job.id, job.status);
     }
     renderRecent(jobs);
+    renderContinue(jobs);
     const visible = new Set(jobs.map(job => job.id));
     for (const [id, row] of rows) {
       if (!visible.has(id)) {
@@ -326,6 +400,7 @@ async function refresh() {
     }
     renderRows(list, active);
     renderFolders();
+    renderSearch();
   } catch {
     if (version !== requestVersion) return;
     feedback.textContent = labels.connection;
@@ -379,9 +454,30 @@ createFolder.addEventListener("submit", async event => {
   }
 });
 
+// Links shared from the phone's share sheet (or an iOS Shortcut) open "/?add=…".
+function prefillShared() {
+  const url = new URL(location.href);
+  const shared = ["add", "add_text", "add_title"].map(key => url.searchParams.get(key) ?? "").join(" ");
+  const links = shared.match(/https?:\/\/[^\s<>"]+/g);
+  ["add", "add_text", "add_title"].forEach(key => url.searchParams.delete(key));
+  history.replaceState({}, "", url);
+  if (!links) return;
+  input.value = [...new Set(links)].join("\n");
+  feedback.textContent = "";
+  const hint = document.createElement("p");
+  hint.className = "hint";
+  hint.textContent = labels.shared_hint;
+  form.append(hint);
+  input.focus();
+  form.addEventListener("submit", () => hint.remove(), {once: true});
+}
+
+search.addEventListener("input", () => { if (labels) renderSearch(); });
+
 async function start() {
   try {
     labels = await api("/api/labels");
+    prefillShared();
   } catch {
     setTimeout(start, 2500);
     return;

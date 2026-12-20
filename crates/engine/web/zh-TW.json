@@ -89,5 +89,15 @@
   "recent": "最近完成",
   "new_badge": "新",
   "paired_devices": "已配對裝置",
-  "device_name_hint": "例如：我的 iPhone"
+  "device_name_hint": "例如：我的 iPhone",
+  "next": "下一集",
+  "continue_watching": "繼續觀看",
+  "search": "搜尋片庫",
+  "search_empty": "找不到符合的影片",
+  "quality": "畫質",
+  "quality_original": "原始畫質",
+  "quality_compact": "省流量",
+  "shared_hint": "已帶入分享的網址，確認後按「加入下載」。",
+  "watched_left": "剩 {minutes} 分鐘",
+  "install_hint": "加到主畫面後可像 App 一樣開啟。"
 }

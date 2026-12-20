@@ -52,6 +52,11 @@ impl Tools {
         Self { ytdlp, python, detector, path }
     }
 
+    /// Locates a helper program (e.g. ffmpeg) on the tool search path.
+    pub fn find(&self, name: &str) -> Option<PathBuf> {
+        search(&self.path, name)
+    }
+
     fn missing(&self) -> Option<&'static str> {
         if !self.ytdlp.is_file() && search(&self.path, "yt-dlp").is_none() {
             return Some("yt-dlp");

@@ -7,18 +7,31 @@
   <meta name="color-scheme" content="dark">
   <title>{{ title }} · {{ t.app }}</title>
   <link rel="stylesheet" href="/static/app.css">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <script src="/static/watch.js" defer></script>
 </head>
 <body>
   <main class="watch-page">
     <nav><a class="btn small" href="{{ back_url }}">‹ {{ t.back }}</a></nav>
     <div class="player">
-      <video controls playsinline autoplay preload="metadata" aria-label="{{ title }}" src="{{ stream_url }}"></video>
+      <video id="player" controls playsinline preload="metadata" aria-label="{{ title }}"
+             data-src="{{ stream_url }}" data-job="{{ job_id }}" data-position="{{ position }}"
+             data-resume="{{ resume }}" data-variants="{{ variants }}" data-original="{{ original }}"></video>
     </div>
     <h1>{{ title }}</h1>
     <div class="watch-meta">
       <span>{{ folder }}</span>
-      <a class="btn small" href="{{ file_url }}">{{ t.save }}</a>
+      <div class="watch-actions">
+        <label class="quality" hidden><span class="sr-only">{{ t.quality }}</span>
+          <select id="quality">
+            <option value="">{{ t.quality_original }}</option>
+            <option value="compact">{{ t.quality_compact }}</option>
+          </select>
+        </label>
+        <a class="btn small" href="{{ file_url }}">{{ t.save }}</a>
+      </div>
     </div>
+    <div class="watch-next">{{ next_link }}</div>
   </main>
 </body>
 </html>

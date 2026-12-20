@@ -2,7 +2,7 @@
 //! so the existing web frontend works unchanged.
 
 use axum::body::{Body, Bytes};
-use axum::extract::{ConnectInfo, FromRequest, Path as Params, Request, State};
+use axum::extract::{ConnectInfo, FromRequest, Path as Params, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use crate::media::Variant;
 use crate::{files, net, Engine};
 use video_core::devices::{self, Device, Role, COOKIE};
 
@@ -51,6 +52,9 @@ pub fn router(engine: Shared) -> Router {
         .route("/api/pairing/{invite_id}/{action}", post(decide_pairing))
         .route("/api/devices/{device_id}/revoke", post(revoke_device))
         .route("/static/{name}", get(static_file))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/thumb/{job_id}/{position}", get(thumbnail))
+        .route("/api/progress", post(save_progress))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "missing") })
         .layer(middleware::from_fn_with_state(engine.clone(), guard))
         .with_state(engine)
@@ -94,7 +98,9 @@ async fn guard(State(engine): State<Shared>, ConnectInfo(peer): ConnectInfo<Sock
         Err(response) => response,
     };
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
@@ -136,7 +142,8 @@ fn admit(engine: &Engine, peer: IpAddr, request: &mut Request) -> Result<(), Res
     }
     let device = engine.devices.lock().unwrap().authenticate(cookie(headers, COOKIE).as_deref());
     let path = request.uri().path();
-    let public = matches!(path, "/pair" | "/api/labels" | "/api/pairing/claim" | "/api/pairing/status") || path.starts_with("/static/");
+    let public = matches!(path, "/pair" | "/api/labels" | "/api/pairing/claim" | "/api/pairing/status" | "/manifest.webmanifest")
+        || path.starts_with("/static/");
     if !public && device.is_none() {
         if path == "/" || path == "/devices" || path.starts_with("/watch/") {
             return Err((StatusCode::FOUND, [(header::LOCATION, "/pair")]).into_response());
@@ -212,6 +219,7 @@ async fn labels(State(engine): State<Shared>) -> Response {
 async fn list_jobs(State(engine): State<Shared>) -> Response {
     let mut jobs = Vec::new();
     let folders: Vec<String>;
+    let mut watched: std::collections::HashMap<String, Map<String, Value>> = std::collections::HashMap::new();
     {
         let db = engine.db.lock().unwrap();
         let queue = engine.queue.lock().unwrap();
@@ -237,6 +245,16 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
         }
         let mut statement = db.prepare("SELECT name FROM folders ORDER BY name COLLATE NOCASE").unwrap();
         folders = statement.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
+        let mut statement = db.prepare("SELECT job_id,position,seconds,duration,updated_at FROM progress").unwrap();
+        let rows = statement.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, i64>(4)?))
+        });
+        for (id, position, seconds, duration, updated) in rows.into_iter().flatten().flatten() {
+            watched.entry(id).or_insert_with(Map::new).insert(
+                position.to_string(),
+                json!({ "seconds": seconds, "duration": duration, "updated_at": updated }),
+            );
+        }
     }
     let mounted = engine.layout.disk_ready();
     if mounted {
@@ -249,6 +267,22 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
                 }));
             }
         }
+    }
+    // Playback state and prepared versions for finished files.
+    for job in jobs.iter_mut().filter(|job| job["status"] == "done") {
+        let id = job["id"].as_str().unwrap_or("").to_string();
+        let count = job["files"].as_array().map_or(0, Vec::len);
+        let mut variants = Vec::new();
+        let mut playable = Vec::new();
+        for position in 0..count {
+            let ready = engine.locate(&id, position).map(|found| engine.media.ready(&found.path)).unwrap_or_default();
+            let original = job["playable"][position].as_bool().unwrap_or(false);
+            playable.push(original || ready.contains(&Variant::Compat));
+            variants.push(ready);
+        }
+        job["playable"] = json!(playable);
+        job["variants"] = json!(variants);
+        job["watched"] = watched.remove(&id).map(Value::Object).unwrap_or(Value::Null);
     }
     Json(json!({ "jobs": jobs, "folders": folders, "disk": mounted })).into_response()
 }
@@ -373,39 +407,8 @@ async fn change_job(State(engine): State<Shared>, Params((job_id, action)): Para
 fn get_file(engine: &Engine, job_id: &str, position: &str) -> Result<(PathBuf, String, String), Response> {
     let missing = || error(StatusCode::NOT_FOUND, "missing");
     let position: usize = position.parse().map_err(|_| missing())?;
-    if !engine.layout.disk_ready() {
-        return Err(missing());
-    }
-    if let Some((_, entry)) = engine.library.iter().find(|(key, _)| key == job_id) {
-        return match engine.layout.archived_file(&entry.file) {
-            Some(source) if position == 0 => {
-                Ok((source, entry.title.clone(), entry.folder.clone().unwrap_or_else(|| engine.unfiled().to_string())))
-            }
-            _ => Err(missing()),
-        };
-    }
-    let row: Option<(String, String, Option<String>)> = {
-        let db = engine.db.lock().unwrap();
-        db.query_row("SELECT title,files,folder FROM jobs WHERE id=?1 AND status='done'", params![job_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()
-        .ok()
-        .flatten()
-    };
-    let (title, files, folder) = row.ok_or_else(missing)?;
-    let files: Vec<String> = serde_json::from_str(&files).unwrap_or_default();
-    let name = files.get(position).ok_or_else(missing)?;
-    let directory = match &folder {
-        Some(folder) => engine.layout.safe_folder(folder).ok_or_else(missing)?,
-        None => engine.layout.root.join(job_id),
-    };
-    let directory = directory.canonicalize().map_err(|_| missing())?;
-    let resolved = directory.join(name).canonicalize().map_err(|_| missing())?;
-    if resolved.parent() != Some(directory.as_path()) || !resolved.is_file() {
-        return Err(missing());
-    }
-    Ok((resolved, title, folder.unwrap_or_else(|| engine.unfiled().to_string())))
+    let found = engine.locate(job_id, position).ok_or_else(missing)?;
+    Ok((found.path, found.title, found.folder))
 }
 
 fn device_id(context: &Context) -> String {
@@ -423,33 +426,160 @@ async fn download_file(State(engine): State<Shared>, Extension(context): Extensi
     }
 }
 
+/// Natural order so "第 2 集" comes before "第 10 集".
+fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    let split = |text: &str| -> Vec<(bool, String)> {
+        let mut parts: Vec<(bool, String)> = Vec::new();
+        for c in text.chars() {
+            let digit = c.is_ascii_digit();
+            match parts.last_mut() {
+                Some((kind, part)) if *kind == digit => part.push(c),
+                _ => parts.push((digit, c.to_string())),
+            }
+        }
+        parts
+    };
+    let (left, right) = (split(&a.to_lowercase()), split(&b.to_lowercase()));
+    for ((da, pa), (db, pb)) in left.iter().zip(right.iter()) {
+        let order = if *da && *db {
+            pa.trim_start_matches('0').len().cmp(&pb.trim_start_matches('0').len()).then_with(|| pa.trim_start_matches('0').cmp(pb.trim_start_matches('0')))
+        } else {
+            pa.cmp(pb)
+        };
+        if order != std::cmp::Ordering::Equal {
+            return order;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
 async fn watch(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>) -> Response {
     let (source, title, folder) = match get_file(&engine, &job_id, &position) {
         Ok(found) => found,
         Err(response) => return response,
     };
-    if files::video_type(&source).is_none() {
+    let position: usize = position.parse().unwrap_or(0);
+    let ready = engine.media.ready(&source);
+    let original = files::video_type(&source).is_some();
+    if !original && !ready.contains(&Variant::Compat) {
         return error(StatusCode::NOT_FOUND, "missing");
     }
-    let position: usize = position.parse().unwrap_or(0);
+    let resume: f64 = {
+        let db = engine.db.lock().unwrap();
+        db.query_row("SELECT seconds,duration FROM progress WHERE job_id=?1 AND position=?2", params![job_id, position as i64], |r| {
+            Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .filter(|(seconds, duration)| *duration <= 0.0 || seconds / duration < 0.95)
+        .map_or(0.0, |(seconds, _)| seconds)
+    };
+    // Next episode in the same folder, in natural title order.
+    let mut siblings: Vec<_> = engine.finished().into_iter().filter(|(_, _, _, f)| *f == folder).collect();
+    siblings.sort_by(|a, b| natural(&a.2, &b.2).then(a.1.cmp(&b.1)));
+    let next = siblings.iter().position(|(id, p, _, _)| *id == job_id && *p == position)
+        .and_then(|index| siblings.get(index + 1))
+        .map(|(id, p, t, _)| format!(r#"<a class="btn small primary" id="next-link" href="/watch/{}/{}">{} · {}</a>"#,
+            escape(id), p, escape(engine.locale["next"].as_str().unwrap_or("")), escape(t)))
+        .unwrap_or_default();
+    let names: Vec<&str> = ready.iter().map(|v| match v { Variant::Compat => "compat", Variant::Compact => "compact" }).collect();
     render(&engine, include_str!("../web/templates/watch.html"), &[
         ("title", escape(&title)),
         ("folder", escape(&folder.replace('/', " / "))),
         ("back_url", escape(&format!("/?folder={}", utf8_percent_encode(&folder, QUERY)))),
         ("stream_url", escape(&format!("/stream/{job_id}/{position}"))),
         ("file_url", escape(&format!("/files/{job_id}/{position}"))),
+        ("job_id", escape(&job_id)),
+        ("position", position.to_string()),
+        ("resume", format!("{resume:.1}")),
+        ("variants", names.join(",")),
+        ("original", if original { "1".into() } else { "0".into() }),
+        ("next_link", next),
     ])
 }
 
+#[derive(serde::Deserialize)]
+struct StreamQuery {
+    q: Option<String>,
+}
+
 async fn stream(State(engine): State<Shared>, Extension(context): Extension<Context>,
-                Params((job_id, position)): Params<(String, String)>, headers: HeaderMap) -> Response {
-    match get_file(&engine, &job_id, &position) {
-        Ok((source, _, _)) => match files::video_type(&source) {
-            Some(mime) => media(engine, device_id(&context), source, mime, false, &headers).await,
+                Params((job_id, position)): Params<(String, String)>, Query(query): Query<StreamQuery>, headers: HeaderMap) -> Response {
+    let source = match get_file(&engine, &job_id, &position) {
+        Ok((source, _, _)) => source,
+        Err(response) => return response,
+    };
+    if let Some(variant) = query.q.as_deref().and_then(Variant::parse) {
+        return match engine.media.variant_path(&source, variant).filter(|p| p.is_file()) {
+            Some(path) => media(engine, device_id(&context), path, "video/mp4", false, &headers).await,
             None => error(StatusCode::NOT_FOUND, "missing"),
-        },
-        Err(response) => response,
+        };
     }
+    match files::video_type(&source) {
+        Some(mime) => media(engine, device_id(&context), source, mime, false, &headers).await,
+        None => error(StatusCode::NOT_FOUND, "missing"),
+    }
+}
+
+async fn thumbnail(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>) -> Response {
+    let source = match get_file(&engine, &job_id, &position) {
+        Ok((source, _, _)) => source,
+        Err(response) => return response,
+    };
+    static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    let _slot = SLOTS.get_or_init(|| tokio::sync::Semaphore::new(2)).acquire().await;
+    let worker = engine.clone();
+    let path = tokio::task::spawn_blocking(move || worker.media.thumbnail(&source)).await.ok().flatten();
+    match path.and_then(|path| std::fs::read(path).ok()) {
+        Some(bytes) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=86400")], bytes).into_response(),
+        None => error(StatusCode::NOT_FOUND, "missing"),
+    }
+}
+
+async fn save_progress(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
+    let (Some(id), Some(position), Some(seconds), Some(duration)) = (
+        payload["id"].as_str(), payload["position"].as_u64(), payload["seconds"].as_f64(), payload["duration"].as_f64(),
+    ) else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    if !(seconds.is_finite() && duration.is_finite() && seconds >= 0.0 && duration >= 0.0) || engine.locate(id, position as usize).is_none() {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    }
+    let now = devices::now();
+    let db = engine.db.lock().unwrap();
+    let _ = db.execute(
+        "INSERT INTO progress(job_id,position,seconds,duration,updated_at) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(job_id,position) DO UPDATE SET seconds=excluded.seconds,duration=excluded.duration,updated_at=excluded.updated_at",
+        params![id, position as i64, seconds, duration, now],
+    );
+    // Playback quality samples (start-up time and stalls) for M5 measurements.
+    if let Some(metrics) = payload.get("metrics").and_then(Value::as_object) {
+        let network: Option<String> = metrics.get("network").and_then(Value::as_str).map(|n| n.chars().take(16).collect());
+        let variant: Option<String> = metrics.get("variant").and_then(Value::as_str).and_then(Variant::parse).map(|v| format!("{v:?}").to_lowercase());
+        let _ = db.execute(
+            "INSERT INTO playback(job_id,position,variant,startup_ms,stalls,stall_ms,network,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, position as i64, variant, metrics.get("startup_ms").and_then(Value::as_i64),
+                    metrics.get("stalls").and_then(Value::as_i64).unwrap_or(0), metrics.get("stall_ms").and_then(Value::as_i64).unwrap_or(0),
+                    network, now],
+        );
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn manifest(State(engine): State<Shared>) -> Response {
+    let name = engine.locale["app"].as_str().unwrap_or("VideoDownloader");
+    let body = json!({
+        "name": name, "short_name": name, "start_url": "/", "scope": "/", "display": "standalone",
+        "background_color": "#09090b", "theme_color": "#09090b", "lang": "zh-Hant",
+        "icons": [
+            { "src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png" },
+            { "src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+        ],
+        // Android / desktop share sheet: shared links land in the add form.
+        "share_target": { "action": "/", "method": "GET", "params": { "title": "add_title", "text": "add_text", "url": "add" } }
+    });
+    ([(header::CONTENT_TYPE, "application/manifest+json")], body.to_string()).into_response()
 }
 
 /// Parses a single `bytes=` range; `Err(())` means unsatisfiable.
@@ -673,6 +803,15 @@ async fn static_file(Params(name): Params<String>) -> Response {
         "device-api.js" => (include_str!("../web/static/device-api.js"), "text/javascript; charset=utf-8"),
         "devices.js" => (include_str!("../web/static/devices.js"), "text/javascript; charset=utf-8"),
         "pair.js" => (include_str!("../web/static/pair.js"), "text/javascript; charset=utf-8"),
+        "watch.js" => (include_str!("../web/static/watch.js"), "text/javascript; charset=utf-8"),
+        "icon-192.png" | "icon-512.png" | "apple-touch-icon.png" => {
+            let bytes: &'static [u8] = match name.as_str() {
+                "icon-192.png" => include_bytes!("../web/static/icon-192.png"),
+                "icon-512.png" => include_bytes!("../web/static/icon-512.png"),
+                _ => include_bytes!("../web/static/apple-touch-icon.png"),
+            };
+            return ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=604800")], bytes).into_response();
+        }
         _ => return error(StatusCode::NOT_FOUND, "missing"),
     };
     ([(header::CONTENT_TYPE, mime)], body).into_response()

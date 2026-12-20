@@ -6,6 +6,7 @@
 pub mod download;
 pub mod files;
 mod http;
+pub mod media;
 mod net;
 pub mod supervisor;
 
@@ -23,6 +24,7 @@ use std::time::Duration;
 
 use download::{Control, Tools};
 use files::Layout;
+use media::Media;
 use video_core::devices::DeviceStore;
 
 pub const WORKERS: usize = 6;
@@ -94,7 +96,17 @@ pub(crate) struct Engine {
     queue: Mutex<Queue>,
     devices: Mutex<DeviceStore>,
     library: Vec<(String, LibraryEntry)>,
+    media: Media,
+    /// Files whose playback variants have been handled since start.
+    prepared: Mutex<HashSet<String>>,
     stopping: AtomicBool,
+}
+
+/// A finished file that can be streamed.
+pub(crate) struct Located {
+    pub path: PathBuf,
+    pub title: String,
+    pub folder: String,
 }
 
 fn engine_error(code: &str) -> String {
@@ -144,6 +156,17 @@ impl Engine {
                 db.execute_batch("ALTER TABLE jobs ADD COLUMN folder TEXT")?;
             }
             db.execute_batch("CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY COLLATE NOCASE)")?;
+            // Where each file was left off, shared by all devices ("continue watching").
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS progress (
+                    job_id TEXT NOT NULL, position INTEGER NOT NULL, seconds REAL NOT NULL,
+                    duration REAL NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(job_id, position)
+                 );
+                 CREATE TABLE IF NOT EXISTS playback (
+                    job_id TEXT NOT NULL, position INTEGER NOT NULL, variant TEXT, startup_ms INTEGER,
+                    stalls INTEGER NOT NULL, stall_ms INTEGER NOT NULL, network TEXT, created_at INTEGER NOT NULL
+                 );",
+            )?;
             db.execute("INSERT OR IGNORE INTO folders(name) VALUES(?1)", params![unfiled])?;
             for (_, entry) in &library {
                 db.execute("INSERT OR IGNORE INTO folders(name) VALUES(?1)", params![entry.folder.as_deref().unwrap_or(&unfiled)])?;
@@ -156,14 +179,18 @@ impl Engine {
             )
         };
         setup().map_err(|_| engine_error("state_unwritable"))?;
+        let tools = Tools::detect(settings.detector.clone());
+        let media = Media::new(tools.find("ffmpeg"), tools.find("ffprobe"), &settings.state);
         Ok(Self {
+            media,
+            prepared: Mutex::new(HashSet::new()),
             layout,
             locale,
             public_url,
             hosts,
             networks,
             trusted_proxy: settings.trusted_proxy,
-            tools: Tools::detect(settings.detector.clone()),
+            tools,
             db: Mutex::new(db),
             queue: Mutex::new(Queue::default()),
             devices: Mutex::new(devices),
@@ -174,6 +201,96 @@ impl Engine {
 
     fn unfiled(&self) -> &str {
         &self.layout.unfiled
+    }
+
+    /// Finds a finished file (or a legacy library entry) inside the library.
+    fn locate(&self, job_id: &str, position: usize) -> Option<Located> {
+        if !self.layout.disk_ready() {
+            return None;
+        }
+        if let Some((_, entry)) = self.library.iter().find(|(key, _)| key == job_id) {
+            let path = self.layout.archived_file(&entry.file).filter(|_| position == 0)?;
+            let folder = entry.folder.clone().unwrap_or_else(|| self.unfiled().to_string());
+            return Some(Located { path, title: entry.title.clone(), folder });
+        }
+        let (title, files, folder): (String, String, Option<String>) = {
+            let db = self.db.lock().unwrap();
+            db.query_row("SELECT title,files,folder FROM jobs WHERE id=?1 AND status='done'", params![job_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()
+            .ok()
+            .flatten()?
+        };
+        let files: Vec<String> = serde_json::from_str(&files).unwrap_or_default();
+        let name = files.get(position)?;
+        let directory = match &folder {
+            Some(folder) => self.layout.safe_folder(folder)?,
+            None => self.layout.root.join(job_id),
+        };
+        let directory = directory.canonicalize().ok()?;
+        let path = directory.join(name).canonicalize().ok()?;
+        (path.parent() == Some(directory.as_path()) && path.is_file())
+            .then(|| Located { path, title, folder: folder.unwrap_or_else(|| self.unfiled().to_string()) })
+    }
+
+    /// Every finished file as (job id, position, title, folder), newest first.
+    fn finished(&self) -> Vec<(String, usize, String, String)> {
+        let mut items = Vec::new();
+        {
+            let db = self.db.lock().unwrap();
+            let mut statement = db.prepare("SELECT id,title,files,folder FROM jobs WHERE status='done' ORDER BY rowid DESC").unwrap();
+            let rows = statement.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
+            });
+            for (id, title, files, folder) in rows.into_iter().flatten().flatten() {
+                let count = serde_json::from_str::<Vec<String>>(&files).map(|f| f.len()).unwrap_or(0);
+                let folder = folder.unwrap_or_else(|| self.unfiled().to_string());
+                items.extend((0..count).map(|position| (id.clone(), position, title.clone(), folder.clone())));
+            }
+        }
+        for (key, entry) in &self.library {
+            items.push((key.clone(), 0, entry.title.clone(), entry.folder.clone().unwrap_or_else(|| self.unfiled().to_string())));
+        }
+        items
+    }
+
+    /// Prepares phone-friendly and data-saving versions, one file at a time.
+    fn transcoder(self: &Arc<Self>) {
+        while !self.stopping.load(Ordering::SeqCst) {
+            if self.media.available() {
+                for (job_id, position, _, _) in self.finished() {
+                    if self.stopping.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Some(found) = self.locate(&job_id, position) else { continue };
+                    let Some(key) = Media::key(&found.path) else { continue };
+                    if self.prepared.lock().unwrap().contains(&key) {
+                        continue;
+                    }
+                    if let Some(probe) = self.media.probe(&found.path) {
+                        let ready = self.media.ready(&found.path);
+                        for variant in self.media.wanted(&probe) {
+                            if self.stopping.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if !ready.contains(&variant) {
+                                self.media.transcode(&found.path, variant);
+                            }
+                        }
+                    }
+                    if !self.stopping.load(Ordering::SeqCst) {
+                        self.prepared.lock().unwrap().insert(key);
+                    }
+                }
+            }
+            for _ in 0..50 {
+                if self.stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
     }
 
     fn status(&self, db: &Connection, job_id: &str) -> Option<String> {
@@ -398,6 +515,8 @@ pub fn launch(settings: Settings) -> Result<Instance, String> {
         let engine = engine.clone();
         workers.push(std::thread::Builder::new().name(format!("video-worker-{index}")).spawn(move || engine.worker()).unwrap());
     }
+    let transcoder = engine.clone();
+    workers.push(std::thread::Builder::new().name("video-transcoder".into()).spawn(move || transcoder.transcoder()).unwrap());
     let remover = engine.clone();
     workers.push(std::thread::Builder::new().name("video-remover".into()).spawn(move || remover.remover()).unwrap());
     Ok(Instance { engine, shutdown: Some(sender), server: Some(server), workers })
