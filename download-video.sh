@@ -7,7 +7,7 @@ usage() {
 
 支援 yt-dlp 能辨識的影片頁面，以及 MP4、WebM、HLS 等媒體網址。
 yt-dlp 找不到影片來源時，改用 Playwright 偵測播放器載入的媒體網址。
-預設存到 ~/Downloads/Videos，依來源選擇畫質並合併分開的影音軌。
+預設存到 /Volumes/TomaSSD/Videos，依來源選擇畫質並合併分開的影音軌。
 請下載你有權保存的影片。DRM 保護的影片不在支援範圍內。
 
   -o 資料夾   指定儲存位置
@@ -21,7 +21,7 @@ yt-dlp 找不到影片來源時，改用 Playwright 偵測播放器載入的媒�
 EOF
 }
 
-output_dir="$HOME/Downloads/Videos"
+output_dir="/Volumes/TomaSSD/Videos"
 while getopts ':ho:' option; do
   case "$option" in
     h) usage; exit 0 ;;
@@ -65,6 +65,13 @@ done
 # Resolve relative paths before passing them to yt-dlp.
 if [[ "$output_dir" != /* ]]; then
   output_dir="$PWD/$output_dir"
+fi
+if [[ "$output_dir" == /Volumes/TomaSSD || "$output_dir" == /Volumes/TomaSSD/* ]]; then
+  mount_point="$(diskutil info -plist /Volumes/TomaSSD | plutil -extract MountPoint raw - 2>/dev/null)" || mount_point=""
+  if [[ "$mount_point" != /Volumes/TomaSSD || ! -w "$mount_point" ]]; then
+    printf '請先掛載可寫入的 TomaSSD。\n' >&2
+    exit 1
+  fi
 fi
 mkdir -p -- "$output_dir"
 
