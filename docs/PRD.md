@@ -102,13 +102,13 @@
 | 授權 | QR 配對、Mac 確認、逐台撤銷、撤銷即斷串流 | P0 | 已完成 |
 | 主機 App | 首次設定精靈、選儲存位置、監管服務、登入啟動 | P0 | 已完成（M1） |
 | 主機 App | 原生配對確認視窗（取代命令列建立管理裝置） | P0 | 已完成（M1） |
-| 連線 | 自動偵測並啟用 HTTPS 外部存取 | P0 | 已完成：Tailscale＋自建連線服務；待部署 Relay |
-| 收藏 | 手機分享入口（PWA＋iOS 捷徑過渡，App Share Extension） | P0 | PWA 已完成；Share Extension 待做 |
+| 連線 | 自動偵測並啟用 HTTPS 外部存取 | P0 | 已完成：Tailscale＋自建連線服務（直連優先、限額中繼）；待部署 Relay |
+| 收藏 | 手機分享入口（PWA＋iOS 捷徑過渡，App Share Extension） | P0 | 已完成（PWA、iPhone 分享選單） |
 | 播放 | 繼續觀看、播放進度跨裝置同步 | P0 | 已完成 |
 | 片庫 | 搜尋、封面縮圖、重複辨識 | P1 | 已完成 |
 | 播放 | 起播／跳轉／卡頓量測；低碼率版本或 HLS | P1 | 已完成（相容版＋720p 省流量版） |
 | 維護 | 磁碟空間管理、元件自動更新、App 自動更新 | P1 | 元件與 App 更新已完成（App 更新待簽章金鑰）；磁碟空間待做 |
-| 收費 | 方案權限、付款、取消、退款、換機恢復 | P1 | 待做（需金流帳號） |
+| 收費 | 方案權限、付款、取消、退款、換機恢復 | P1 | 程式完成（Stripe）；待開帳號設定產品 |
 
 ## 7. 非功能需求
 
@@ -157,12 +157,12 @@
 
 ### 進度（2026-12-21）
 
-| 里程碑 | 已完成 | 尚待（需外部資源） |
+| 里程碑 | 已完成（含自動化或模擬器實測） | 尚待（需外部資源） |
 |---|---|---|
-| M0–M2、M5 | 全部，已有自動化端對端測試 | 使用者實機驗收 |
-| M3 | Relay 伺服器（`crates/relay`）、主機通道、多網址引擎、設定畫面一鍵開啟；本機端對端測試通過 | 部署 Relay：網域、wildcard 憑證、主機（`docs/RELAY.md`）；帳號、直連優先與用量計量留待下一版 |
-| M4 | Windows 可交叉編譯並連結；CI 在 macOS／Windows／Linux 測試；iPhone App（`apps/mobile`，Tauri）可掃碼配對並在模擬器開啟主機頁面 | Windows 實機驗收；Apple 開發者帳號、TestFlight；Share Extension（原生）與背景通知 |
-| M6 | yt-dlp／ffmpeg 自動安裝與更新（SHA-256 驗證）、App 自動更新、簽章／公證發佈流程（`docs/RELEASE.md`） | Apple Developer ID、更新簽章金鑰、Pro 金流（Stripe 帳號） |
+| M0–M2、M5 | 全部 | 使用者實機驗收 |
+| M3 | Relay 伺服器與主機通道；每台主機獨立子網域；Pro 授權（Ed25519）即帳號；每月中繼用量計量與限額；直連優先（App 內自動測速，切到較快的 Tailscale／直連位址，一次性交接不需重新配對） | 部署 Relay：網域、wildcard 憑證、主機（`docs/RELAY.md`） |
+| M4 | Windows 交叉編譯並連結；CI 涵蓋 macOS／Windows／Linux；iPhone App（Tauri）：掃碼配對、Share Extension（分享選單 → 帶入下載表單）、切換主機，已在模擬器走完整流程；下載完成通知（Web Push，Chrome 經 FCM 實測送達） | Windows 實機驗收（Homebrew 的 Wine 已停用，需實機或 CI）；Apple 開發者帳號、TestFlight、原生 App 推播（APNs） |
+| M6 | yt-dlp／ffmpeg 自動安裝與更新（SHA-256 驗證）；App 自動更新；簽章／公證發佈流程；Stripe 訂閱：付款連結、Webhook（簽章驗證、冪等）、取消／退款即停用、換機以授權碼恢復（`docs/RELEASE.md`、`docs/RELAY.md`） | Apple Developer ID、更新簽章金鑰、Stripe 帳號與產品設定 |
 
 ## 11. 成功指標
 
