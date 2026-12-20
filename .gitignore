@@ -8,3 +8,4 @@ __pycache__/
 *.sqlite3*
 target/
 apps/host/gen/
+apps/mobile/gen/schemas/

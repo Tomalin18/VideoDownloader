@@ -18,7 +18,10 @@
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>{{ t.app }}</span></a>
-      {{ owner_link }}
+      <div class="topbar-actions">
+        <a id="switch-host" class="btn small" href="#" hidden>{{ t.switch_host }}</a>
+        {{ owner_link }}
+      </div>
     </div>
   </header>
   <main>

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title></title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <main id="setup" hidden>
+    <div class="mark" aria-hidden="true"></div>
+    <h1 data-t="title"></h1>
+    <p class="hint" data-t="intro"></p>
+    <button id="scan" class="primary" data-t="scan" hidden></button>
+    <form id="manual">
+      <label for="link" data-t="paste"></label>
+      <input id="link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+      <button type="submit" data-t="connect"></button>
+    </form>
+    <p id="current" class="hint"></p>
+    <button id="reopen" class="quiet" data-t="reopen" hidden></button>
+    <p id="feedback" class="feedback" role="status"></p>
+  </main>
+  <script src="zh-TW.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

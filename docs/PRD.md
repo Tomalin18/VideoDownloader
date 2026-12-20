@@ -68,8 +68,9 @@
 | 核心（`crates/core`） | Rust | 設定、裝置授權（QR 配對、確認、撤銷）、Tailscale 偵測與 HTTPS 發布 |
 | 引擎（`crates/engine`） | Rust（axum、SQLite） | 下載佇列、片庫、Range 串流、存取控制；相容既有 `downloads.sqlite3`、`devices.sqlite3`、`library.json` 與網頁前端；可嵌入主機 App 或以 `video-engine` 獨立執行 |
 | 主機 App（`apps/host`） | Rust＋Tauri v2 | 選單列／系統匣、首次設定、配對確認、裝置管理、開機啟動；macOS 與 Windows 共用，引擎在同一程序內執行 |
-| 手機 App | Tauri v2 iOS（評估中，必要時 SwiftUI＋Rust 核心） | 與主機共用介面元件與 API 用戶端 |
-| 下載元件 | yt-dlp、ffmpeg 獨立執行檔 | 由 Rust 引擎直接呼叫；Playwright 偵測（`detect-video.py`）為選用備援 |
+| 連線服務（`crates/relay`） | Rust（axum、WebSocket） | 主機對外單一通道、每台主機獨立子網域、串流多工與流量控制；不存影片與帳號 |
+| 手機 App（`apps/mobile`） | Rust＋Tauri v2（iOS／Android） | 掃描配對 QR、記住主機並全螢幕開啟片庫 |
+| 下載元件 | yt-dlp、ffmpeg 獨立執行檔 | 缺少時自動下載到狀態資料夾並驗證、yt-dlp 每日更新；由 Rust 引擎直接呼叫；Playwright 偵測（`detect-video.py`）為選用備援 |
 
 ## 5. 核心流程
 
@@ -98,16 +99,16 @@
 |---|---|---|---|
 | 下載 | 批次網址、6 併發、排隊、停止、重試、進度 | P0 | 已有 |
 | 片庫 | 分類／作品資料夾、搬移、播放連結保留 | P0 | 已有 |
-| 授權 | QR 配對、Mac 確認、逐台撤銷、撤銷即斷串流 | P0 | 已完成，待驗收 |
-| 主機 App | 首次設定精靈、選儲存位置、監管服務、登入啟動 | P0 | M1 |
-| 主機 App | 原生配對確認視窗（取代命令列建立管理裝置） | P0 | M1 |
-| 連線 | 自動偵測並啟用 HTTPS 外部存取 | P0 | M1（Tailscale）→ M3 |
-| 收藏 | 手機分享入口（PWA＋iOS 捷徑過渡，App Share Extension） | P0 | M2 → M4 |
-| 播放 | 繼續觀看、播放進度跨裝置同步 | P0 | M2 |
-| 片庫 | 搜尋、封面縮圖、重複辨識 | P1 | M2 |
-| 播放 | 起播／跳轉／卡頓量測；低碼率版本或 HLS | P1 | M5 |
-| 維護 | 磁碟空間管理、元件自動更新、App 自動更新 | P1 | M1／M6 |
-| 收費 | 方案權限、付款、取消、退款、換機恢復 | P1 | M6 |
+| 授權 | QR 配對、Mac 確認、逐台撤銷、撤銷即斷串流 | P0 | 已完成 |
+| 主機 App | 首次設定精靈、選儲存位置、監管服務、登入啟動 | P0 | 已完成（M1） |
+| 主機 App | 原生配對確認視窗（取代命令列建立管理裝置） | P0 | 已完成（M1） |
+| 連線 | 自動偵測並啟用 HTTPS 外部存取 | P0 | 已完成：Tailscale＋自建連線服務；待部署 Relay |
+| 收藏 | 手機分享入口（PWA＋iOS 捷徑過渡，App Share Extension） | P0 | PWA 已完成；Share Extension 待做 |
+| 播放 | 繼續觀看、播放進度跨裝置同步 | P0 | 已完成 |
+| 片庫 | 搜尋、封面縮圖、重複辨識 | P1 | 已完成 |
+| 播放 | 起播／跳轉／卡頓量測；低碼率版本或 HLS | P1 | 已完成（相容版＋720p 省流量版） |
+| 維護 | 磁碟空間管理、元件自動更新、App 自動更新 | P1 | 元件與 App 更新已完成（App 更新待簽章金鑰）；磁碟空間待做 |
+| 收費 | 方案權限、付款、取消、退款、換機恢復 | P1 | 待做（需金流帳號） |
 
 ## 7. 非功能需求
 
@@ -153,6 +154,15 @@
 | 後續 | 瀏覽器擴充、MCP、Agents、播放器 Plugin | 依 M6 後的使用數據排序 |
 
 引擎已改寫為 Rust 並內嵌於主機 App；yt-dlp／ffmpeg 內嵌與簽章放在 M6，避免在核心流程未驗證前投入打包成本。
+
+### 進度（2026-12-21）
+
+| 里程碑 | 已完成 | 尚待（需外部資源） |
+|---|---|---|
+| M0–M2、M5 | 全部，已有自動化端對端測試 | 使用者實機驗收 |
+| M3 | Relay 伺服器（`crates/relay`）、主機通道、多網址引擎、設定畫面一鍵開啟；本機端對端測試通過 | 部署 Relay：網域、wildcard 憑證、主機（`docs/RELAY.md`）；帳號、直連優先與用量計量留待下一版 |
+| M4 | Windows 可交叉編譯並連結；CI 在 macOS／Windows／Linux 測試；iPhone App（`apps/mobile`，Tauri）可掃碼配對並在模擬器開啟主機頁面 | Windows 實機驗收；Apple 開發者帳號、TestFlight；Share Extension（原生）與背景通知 |
+| M6 | yt-dlp／ffmpeg 自動安裝與更新（SHA-256 驗證）、App 自動更新、簽章／公證發佈流程（`docs/RELEASE.md`） | Apple Developer ID、更新簽章金鑰、Pro 金流（Stripe 帳號） |
 
 ## 11. 成功指標
 

@@ -59,6 +59,7 @@ main { width: min(100% - 40px, 980px); margin: 0 auto; padding: 28px 0 96px; }
   -webkit-backdrop-filter: saturate(160%) blur(18px);
   border-bottom: 1px solid var(--line);
 }
+.topbar-actions { display: flex; gap: 8px; align-items: center; }
 .topbar-inner {
   width: min(100% - 40px, 980px); margin: 0 auto; height: 60px;
   display: flex; align-items: center; justify-content: space-between; gap: 12px;

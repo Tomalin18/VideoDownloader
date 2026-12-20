@@ -31,6 +31,14 @@ const folderCategory = document.querySelector("#folder-category");
 const folderFeedback = document.querySelector("#folder-feedback");
 const template = document.querySelector("#job-template");
 const rows = new Map();
+// Inside the phone app: offer going back to its start page to pair another host.
+if (/\bVideoDownloaderApp\//.test(navigator.userAgent)) {
+  const switchHost = document.querySelector("#switch-host");
+  switchHost.href = /Android/.test(navigator.userAgent)
+    ? "http://tauri.localhost/index.html?switch=1"
+    : "tauri://localhost/index.html?switch=1";
+  switchHost.hidden = false;
+}
 let labels;
 let requestVersion = 0;
 let submitting = false;

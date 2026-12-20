@@ -99,5 +99,6 @@
   "quality_compact": "省流量",
   "shared_hint": "已帶入分享的網址，確認後按「加入下載」。",
   "watched_left": "剩 {minutes} 分鐘",
-  "install_hint": "加到主畫面後可像 App 一樣開啟。"
+  "install_hint": "加到主畫面後可像 App 一樣開啟。",
+  "switch_host": "切換主機"
 }

@@ -1,0 +1,19 @@
+[package]
+name = "video-mobile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "iPhone / Android companion: pairs with a host and opens its library"
+
+[lib]
+name = "video_mobile_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"
