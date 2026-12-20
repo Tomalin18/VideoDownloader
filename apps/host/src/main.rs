@@ -99,6 +99,7 @@ impl Host {
                 server: settings.server.clone(),
                 secret: settings.secret.clone(),
                 access: settings.access.clone(),
+                license: settings.license.clone(),
                 local_port: port,
             });
             *tunnel = Some((settings, port, handle));
@@ -144,6 +145,8 @@ struct HostState {
     /// A connection service is available for this build.
     relay_available: bool,
     relay: Option<RelayStatus>,
+    /// Plan shown in setup (the code itself stays private).
+    license: Option<video_relay::license::License>,
     /// yt-dlp / ffmpeg found (installed automatically by the engine when missing).
     tools: video_engine::tools::Status,
 }
@@ -156,6 +159,7 @@ async fn host_state(host: State<'_, Host>) -> CommandResult<HostState> {
         tailscale: tailscale::state(),
         relay_available: relay_server().is_some(),
         relay: host.relay_status(),
+        license: host.config().relay.and_then(|r| r.license).and_then(|code| video_relay::license::peek(&code)),
         tools: {
             let path = video_engine::download::Tools::detect(None, Some(&host.state)).path;
             video_engine::tools::Manager::new(&host.state, path).status()
@@ -172,7 +176,8 @@ async fn enable_relay(host: State<'_, Host>) -> CommandResult<String> {
     let secret = host.config().relay.map(|r| r.secret).filter(|s| video_relay::frame::valid_secret(s))
         .unwrap_or_else(|| video_core::devices::token(32));
     let origin = video_relay::frame::public_origin(&server, &secret).ok_or_else(|| Error::new("relay_unavailable"))?;
-    let settings = RelayConfig { server, secret, access, origin: origin.clone() };
+    let license = host.config().relay.and_then(|r| r.license);
+    let settings = RelayConfig { server, secret, access, origin: origin.clone(), license };
     host.update(|config| config.relay = Some(settings))?;
     Ok(origin)
 }
@@ -195,6 +200,52 @@ async fn enable_remote(host: State<'_, Host>) -> CommandResult<String> {
     let url = tailscale::enable(port)?;
     host.update(|config| config.public_url = Some(url.clone()))?;
     Ok(url)
+}
+
+/// Saves a Pro license code (pasted from the purchase page or an old computer).
+#[tauri::command]
+async fn set_license(host: State<'_, Host>, code: String) -> CommandResult<()> {
+    let code = code.trim().to_string();
+    if video_relay::license::peek(&code).is_none() {
+        return Err(Error::new("license_invalid"));
+    }
+    let relay = host.config().relay.ok_or_else(|| Error::new("relay_unavailable"))?;
+    // Ask the service for the current code: confirms it and renews an old one.
+    let code = video_relay::client::refresh_license(&relay.server, &code).await.map_err(|code| Error::new(&code))?;
+    host.update(|config| {
+        if let Some(relay) = &mut config.relay {
+            relay.license = Some(code.clone());
+        }
+    })?;
+    Ok(())
+}
+
+/// Opens the Pro purchase page or subscription management on the connection service.
+#[tauri::command]
+fn open_billing(app: AppHandle, host: State<'_, Host>, page: String) -> CommandResult<()> {
+    let server = host.config().relay.map(|r| r.server).or_else(|| relay_server().map(|(server, _)| server))
+        .ok_or_else(|| Error::new("relay_unavailable"))?;
+    let page = if page == "manage" { "manage" } else { "upgrade" };
+    app.opener().open_url(format!("{server}/billing/{page}"), None::<&str>).map_err(|e| Error::with("unknown", e))
+}
+
+/// Renews the license twice a day so paid periods carry over without user action.
+async fn renew_license(app: AppHandle) {
+    loop {
+        let relay = app.state::<Host>().config().relay;
+        if let Some((server, code)) = relay.and_then(|r| Some((r.server, r.license?))) {
+            if let Ok(fresh) = video_relay::client::refresh_license(&server, &code).await {
+                if fresh != code {
+                    let _ = app.state::<Host>().update(|config| {
+                        if let Some(relay) = &mut config.relay {
+                            relay.license = Some(fresh.clone());
+                        }
+                    });
+                }
+            }
+        }
+        tokio_sleep(Duration::from_secs(12 * 3600)).await;
+    }
 }
 
 #[derive(Serialize)]
@@ -379,7 +430,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            host_state, choose_library, enable_remote, enable_relay, create_invitation, device_listing,
+            host_state, choose_library, enable_remote, enable_relay, set_license, open_billing, create_invitation, device_listing,
             invitation_approved, decide_request, revoke_device, open_window, open_external, copy_text
         ])
         .setup(move |app| {
@@ -400,6 +451,7 @@ fn main() {
             if !saved.is_complete() {
                 let _ = show_window(app.handle(), "setup");
             }
+            tauri::async_runtime::spawn(renew_license(app.handle().clone()));
             if UPDATER.is_some() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

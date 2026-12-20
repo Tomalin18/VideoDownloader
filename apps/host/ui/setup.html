@@ -15,6 +15,17 @@
       <p class="hint" data-t="setup.relay_hint"></p>
       <p id="relay-status"></p>
       <div class="row"><button id="relay" class="primary" data-t="setup.enable_relay"></button></div>
+      <div id="plan-box" hidden>
+        <p id="plan"></p>
+        <div class="row">
+          <input id="license" class="grow" type="text" spellcheck="false" autocomplete="off">
+          <button id="save-license" data-t="setup.save_license"></button>
+        </div>
+        <div class="row">
+          <button id="upgrade" class="primary" data-t="setup.upgrade"></button>
+          <button id="manage" data-t="setup.manage"></button>
+        </div>
+      </div>
       <p class="hint" data-t="setup.tailscale_alt"></p>
     </div>
     <p class="hint" data-t="setup.remote_hint"></p>

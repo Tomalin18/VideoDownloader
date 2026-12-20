@@ -33,6 +33,9 @@ pub struct RelayConfig {
     pub access: Option<String>,
     /// Public origin assigned to this host, e.g. https://1a2b….relay.example.com
     pub origin: String,
+    /// Pro license code (`VDL1.…`), renewed automatically.
+    #[serde(default)]
+    pub license: Option<String>,
 }
 
 impl HostConfig {
@@ -55,6 +58,7 @@ impl HostConfig {
         if let Some(relay) = &mut copy.relay {
             relay.secret.clear();
             relay.access = None;
+            relay.license = None;
         }
         copy
     }

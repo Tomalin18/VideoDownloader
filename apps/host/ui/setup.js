@@ -25,6 +25,17 @@ function render(state) {
   const status = t(`engine.${engine.state}`);
   $("service").textContent = t("setup.service", { status })
     + (engine.state === "failed" && engine.detail ? `｜${errorText({ code: engine.detail })}` : "");
+  $("plan-box").hidden = !config.relay;
+  const license = state.license;
+  const expires = license ? new Date(license.expires * 1000).toLocaleDateString("zh-TW") : "";
+  $("plan").textContent = license ? t("setup.plan_pro", { date: expires, quota: license.quota_gb }) : t("setup.plan_none");
+  $("license").placeholder = t(license ? "setup.license_replace" : "setup.license_placeholder");
+  $("upgrade").hidden = Boolean(license);
+  $("manage").hidden = !license;
+  if (state.relay && state.relay.state === "offline" && state.relay.detail) {
+    const code = state.relay.detail.split(":")[0];
+    if (t(`errors.${code}`) !== `errors.${code}`) $("relay-status").textContent = t(`errors.${code}`);
+  }
   $("pair").disabled = !(config.library && (config.public_url || config.relay));
 }
 
@@ -53,6 +64,13 @@ $("enable").addEventListener("click", () => run($("enable"), async () => {
   approvalLink = null;
 }));
 $("relay").addEventListener("click", () => run($("relay"), () => invoke("enable_relay")));
+$("save-license").addEventListener("click", () => run($("save-license"), async () => {
+  await invoke("set_license", { code: $("license").value });
+  $("license").value = "";
+  show(feedback, t("setup.license_saved"), true);
+}));
+$("upgrade").addEventListener("click", () => invoke("open_billing", { page: "upgrade" }));
+$("manage").addEventListener("click", () => invoke("open_billing", { page: "manage" }));
 $("recheck").addEventListener("click", () => run($("recheck"), async () => {}));
 $("install").addEventListener("click", () => invoke("open_external", { url: "https://tailscale.com/download" }));
 $("approve").addEventListener("click", () => approvalLink && invoke("open_external", { url: approvalLink }));

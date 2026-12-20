@@ -41,3 +41,9 @@ ul.list li { display: flex; align-items: center; gap: 8px; padding: 10px 0; bord
 ul.list li:first-child { border-top: 0; }
 #url { color: var(--accent); font-weight: 600; }
 [hidden] { display: none !important; }
+input[type="text"] {
+  font: inherit; min-height: 32px; padding: 0 12px; border-radius: 10px; min-width: 0;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--text);
+  -webkit-user-select: text; user-select: text;
+}
+input[type="text"]:focus { outline: 2px solid var(--accent); outline-offset: 1px; }

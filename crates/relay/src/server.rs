@@ -18,25 +18,39 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::frame::{self, RequestHead, ResponseHead, Welcome};
+use crate::license::{self, License, Signer};
+use crate::store::Store;
+use crate::billing;
 
 /// Streams one host may have open at once.
 const MAX_STREAMS: usize = 256;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 const PING_EVERY: Duration = Duration::from_secs(20);
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Default)]
 pub struct Config {
     /// Relay domain, e.g. `relay.example.com`; hosts are `<id>.relay.example.com`.
     pub domain: String,
-    /// Optional key hosts must present (until accounts exist).
+    /// Key for staff / beta hosts; lets a host in without a license.
     pub access: Option<String>,
     /// Scheme phones use, normally `https` (`http` only for local tests).
     pub scheme: String,
+    /// Base64 PKCS#8 Ed25519 key. When set, hosts need a Pro license.
+    pub license_key: Option<String>,
+    /// JSON file for accounts and traffic.
+    pub data: Option<std::path::PathBuf>,
+    /// Stripe webhook signing secret (`whsec_…`).
+    pub stripe_secret: Option<String>,
+    /// Stripe Payment Link for Pro and customer portal URL.
+    pub payment_link: Option<String>,
+    pub portal_url: Option<String>,
 }
 
 struct Relay {
     config: Config,
     hosts: Mutex<HashMap<String, Arc<Tunnel>>>,
+    signer: Option<Signer>,
+    store: Store,
 }
 
 struct Pending {
@@ -45,6 +59,8 @@ struct Pending {
 }
 
 struct Tunnel {
+    /// Paying account, when licenses are required.
+    account: Option<License>,
     out: mpsc::UnboundedSender<Message>,
     streams: Mutex<HashMap<u32, Pending>>,
     next: AtomicU32,
@@ -63,9 +79,111 @@ impl Tunnel {
     }
 }
 
+/// Saves accounts and traffic (call on shutdown).
+pub struct Saver(Arc<Relay>);
+
+impl Saver {
+    pub fn save(&self) {
+        self.0.store.flush();
+    }
+}
+
+/// Builds the relay. Must be called inside a Tokio runtime (traffic is saved periodically).
 pub fn router(config: Config) -> Router {
-    let relay = Arc::new(Relay { config, hosts: Mutex::new(HashMap::new()) });
-    Router::new().fallback(any(entry)).with_state(relay)
+    build(config).0
+}
+
+pub fn build(config: Config) -> (Router, Saver) {
+    let signer = config.license_key.as_deref().map(|key| Signer::from_base64(key).expect("valid RELAY_LICENSE_KEY"));
+    let store = Store::open(config.data.clone());
+    let relay = Arc::new(Relay { config, hosts: Mutex::new(HashMap::new()), signer, store });
+    let saver = relay.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let saver = saver.clone();
+            let _ = tokio::task::spawn_blocking(move || saver.store.flush()).await;
+        }
+    });
+    (Router::new().fallback(any(entry)).with_state(relay.clone()), Saver(relay))
+}
+
+fn page(status: StatusCode, title: &str, body: &str) -> Response {
+    let html = format!("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>\
+        <title>{title}</title><body style='font:16px system-ui;background:#09090b;color:#e4e4e7;\
+        display:grid;place-items:center;min-height:90vh;text-align:center;padding:0 20px'><div><h1>{title}</h1>{body}</div>");
+    (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response()
+}
+
+fn redirect(target: &Option<String>) -> Response {
+    match target {
+        Some(url) => (StatusCode::FOUND, [(header::LOCATION, url.clone())]).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Payment routes on the relay's own domain.
+async fn billing_route(relay: Arc<Relay>, request: Request) -> Response {
+    let now = license::now();
+    let path = request.uri().path().to_string();
+    let query = request.uri().query().unwrap_or("").to_string();
+    match path.as_str() {
+        "/billing/upgrade" => redirect(&relay.config.payment_link),
+        "/billing/manage" => redirect(&relay.config.portal_url),
+        "/billing/stripe" => {
+            let Some(secret) = relay.config.stripe_secret.clone() else { return StatusCode::NOT_FOUND.into_response() };
+            let signature = request.headers().get("stripe-signature").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let Ok(body) = axum::body::to_bytes(request.into_body(), 512 * 1024).await else {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            };
+            if !billing::verify(&secret, &signature, &body, now) {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            let Ok(event) = serde_json::from_slice(&body) else { return StatusCode::BAD_REQUEST.into_response() };
+            billing::apply(&relay.store, &event, now);
+            relay.store.flush();
+            StatusCode::OK.into_response()
+        }
+        "/billing/license" => {
+            let session = query.split('&').find_map(|pair| pair.strip_prefix("session=")).unwrap_or("");
+            let token = relay.signer.as_ref().zip(relay.store.session_account(session))
+                .and_then(|(signer, account)| billing::issue(&relay.store, signer, &account, now));
+            match token {
+                Some(token) => page(StatusCode::OK, "感謝訂閱 Pro",
+                    &format!("<p>在電腦的 VideoDownloader 設定中貼上授權碼：</p>\
+                        <textarea readonly rows=6 style='width:100%;max-width:520px;background:#131316;color:#f4f4f5;\
+                        border:1px solid #27272a;border-radius:12px;padding:12px;font:13px ui-monospace,monospace'>{token}</textarea>\
+                        <p style='color:#a1a1aa'>授權會自動續期；換新電腦時貼上同一組授權碼即可。</p>")),
+                None => page(StatusCode::ACCEPTED, "付款處理中", "<p>請稍候幾秒後重新整理此頁。</p>"),
+            }
+        }
+        "/billing/refresh" => {
+            let Ok(body) = axum::body::to_bytes(request.into_body(), 16 * 1024).await else {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            };
+            let given: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let Some(signer) = &relay.signer else { return StatusCode::NOT_FOUND.into_response() };
+            // An expired but genuine license may renew; only the signature is checked here.
+            let account = given["license"].as_str().and_then(|token| {
+                match license::verify(&signer.public_key(), token, now) {
+                    Ok(found) => Some(found.id),
+                    Err(license::Invalid::Expired) => license::peek(token).map(|found| found.id),
+                    Err(_) => None,
+                }
+            });
+            let Some(account) = account else {
+                return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({"error": "license_invalid"}))).into_response();
+            };
+            match billing::issue(&relay.store, signer, &account, now) {
+                Some(token) => axum::Json(serde_json::json!({
+                    "license": token,
+                    "used_bytes": relay.store.usage(&account, now),
+                })).into_response(),
+                None => (StatusCode::PAYMENT_REQUIRED, axum::Json(serde_json::json!({"error": "license_expired"}))).into_response(),
+            }
+        }
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// Number of connected hosts (for health output).
@@ -85,6 +203,9 @@ async fn entry(State(relay): State<Arc<Relay>>, request: Request) -> Response {
         if request.uri().path() == frame::TUNNEL_PATH {
             return connect(relay, request).await;
         }
+        if request.uri().path().starts_with("/billing/") {
+            return billing_route(relay, request).await;
+        }
         if request.uri().path() == "/healthz" {
             return format!("ok {}\n", online(&relay)).into_response();
         }
@@ -103,9 +224,22 @@ async fn connect(relay: Arc<Relay>, request: Request) -> Response {
     if !frame::valid_secret(&secret) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if let Some(access) = &relay.config.access {
-        let given = headers.get(frame::ACCESS_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
-        if given.as_bytes() != access.as_bytes() {
+    let staff = relay.config.access.as_ref().is_some_and(|access| {
+        headers.get(frame::ACCESS_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").as_bytes() == access.as_bytes()
+    });
+    let mut account = None;
+    if !staff {
+        if let Some(signer) = &relay.signer {
+            let token = headers.get(frame::LICENSE_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
+            if token.is_empty() {
+                return (StatusCode::PAYMENT_REQUIRED, "license_required").into_response();
+            }
+            match license::verify(&signer.public_key(), token, license::now()) {
+                Ok(found) if !relay.store.revoked(&found.id) => account = Some(found),
+                Ok(_) | Err(license::Invalid::Expired) => return (StatusCode::PAYMENT_REQUIRED, "license_expired").into_response(),
+                Err(_) => return (StatusCode::FORBIDDEN, "license_invalid").into_response(),
+            }
+        } else if relay.config.access.is_some() {
             return StatusCode::FORBIDDEN.into_response();
         }
     }
@@ -116,13 +250,13 @@ async fn connect(relay: Arc<Relay>, request: Request) -> Response {
     };
     let id = frame::host_id(&secret);
     upgrade.max_message_size(frame::CHUNK + 4096 + 64 * 1024)
-        .on_upgrade(move |socket| serve_tunnel(relay, id, socket))
+        .on_upgrade(move |socket| serve_tunnel(relay, id, account, socket))
 }
 
-async fn serve_tunnel(relay: Arc<Relay>, id: String, socket: WebSocket) {
+async fn serve_tunnel(relay: Arc<Relay>, id: String, account: Option<License>, socket: WebSocket) {
     let (mut sink, mut incoming) = socket.split();
     let (out, mut queue) = mpsc::unbounded_channel::<Message>();
-    let tunnel = Arc::new(Tunnel { out, streams: Mutex::new(HashMap::new()), next: AtomicU32::new(1) });
+    let tunnel = Arc::new(Tunnel { account, out, streams: Mutex::new(HashMap::new()), next: AtomicU32::new(1) });
     let origin = format!("{}://{id}.{}", relay.config.scheme, relay.config.domain);
     let welcome = serde_json::to_string(&Welcome { origin }).unwrap_or_default();
     if sink.send(Message::Text(welcome.into())).await.is_err() {
@@ -219,6 +353,16 @@ async fn proxy(relay: Arc<Relay>, id: String, request: Request) -> Response {
     let Some(tunnel) = relay.hosts.lock().unwrap().get(&id).cloned() else {
         return offline();
     };
+    if let Some(account) = &tunnel.account {
+        let now = license::now();
+        if account.expires <= now || relay.store.revoked(&account.id) {
+            return page(StatusCode::PAYMENT_REQUIRED, "方案已到期", "<p>請在電腦的 VideoDownloader 續訂 Pro，或改用 Tailscale 連線。</p>");
+        }
+        if relay.store.usage(&account.id, now) >= account.quota_gb.saturating_mul(1_000_000_000) {
+            return page(StatusCode::TOO_MANY_REQUESTS, "本月中繼流量已用完",
+                "<p>下個月會自動恢復；同一個 Wi-Fi 或 Tailscale 連線不受影響。</p>");
+        }
+    }
     let (head_tx, head_rx) = oneshot::channel();
     let (body_tx, body_rx) = mpsc::unbounded_channel();
     let stream = tunnel.next.fetch_add(1, Ordering::Relaxed);
@@ -264,7 +408,9 @@ async fn proxy(relay: Arc<Relay>, id: String, request: Request) -> Response {
         Ok(Err(_)) => return offline(),
         Err(_) => return StatusCode::GATEWAY_TIMEOUT.into_response(),
     };
-    let mut response = Response::new(Body::from_stream(Forward { body: body_rx, guard }));
+    let mut response = Response::new(Body::from_stream(Forward {
+        body: body_rx, guard, meter: tunnel.account.as_ref().map(|a| (relay.clone(), a.id.clone())),
+    }));
     *response.status_mut() = StatusCode::from_u16(head.status).unwrap_or(StatusCode::BAD_GATEWAY);
     for (name, value) in head.headers {
         if frame::hop_by_hop(&name) {
@@ -295,6 +441,8 @@ impl Drop for StreamGuard {
 struct Forward {
     body: mpsc::UnboundedReceiver<Result<Bytes, std::io::Error>>,
     guard: StreamGuard,
+    /// Counts traffic against the account's monthly quota.
+    meter: Option<(Arc<Relay>, String)>,
 }
 
 impl Stream for Forward {
@@ -305,6 +453,9 @@ impl Stream for Forward {
         if let Poll::Ready(Some(Ok(chunk))) = &polled {
             let credit = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
             self.guard.tunnel.send(self.guard.stream, frame::WINDOW, &credit.to_be_bytes());
+            if let Some((relay, account)) = &self.meter {
+                relay.store.add_usage(account, chunk.len() as u64, license::now());
+            }
         }
         polled
     }

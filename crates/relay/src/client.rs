@@ -23,6 +23,8 @@ pub struct Config {
     /// 64 hex characters; identifies this host. Keep private.
     pub secret: String,
     pub access: Option<String>,
+    /// Pro license (`VDL1.…`).
+    pub license: Option<String>,
     /// Engine port on 127.0.0.1.
     pub local_port: u16,
 }
@@ -109,13 +111,25 @@ async fn session(config: &Config, status: &Mutex<Status>) -> Result<(), String> 
     let mut request = format!("{url}{}", frame::TUNNEL_PATH).into_client_request().map_err(|_| "relay_url_invalid")?;
     let auth = HeaderValue::from_str(&format!("Bearer {}", config.secret)).map_err(|_| "relay_secret_invalid")?;
     request.headers_mut().insert("authorization", auth);
+    if let Some(license) = &config.license {
+        request.headers_mut().insert(frame::LICENSE_HEADER, HeaderValue::from_str(license.trim()).map_err(|_| "license_invalid")?);
+    }
     if let Some(access) = &config.access {
         request.headers_mut().insert(frame::ACCESS_HEADER, HeaderValue::from_str(access).map_err(|_| "relay_access_invalid")?);
     }
     let connect = tokio_tungstenite::connect_async(request);
     let (socket, _) = tokio::time::timeout(Duration::from_secs(15), connect).await
         .map_err(|_| "relay_timeout".to_string())?
-        .map_err(|e| format!("relay_unreachable: {e}"))?;
+        .map_err(|e| match e {
+            // The relay answers the handshake with a code when it refuses the host.
+            tokio_tungstenite::tungstenite::Error::Http(response) => match response.status().as_u16() {
+                401 => "relay_secret_invalid".to_string(),
+                402 => String::from_utf8_lossy(response.body().as_deref().unwrap_or(b"license_required")).trim().to_string(),
+                403 => "license_invalid".to_string(),
+                status => format!("relay_unreachable: HTTP {status}"),
+            },
+            e => format!("relay_unreachable: {e}"),
+        })?;
     let (mut sink, mut incoming) = socket.split();
     let welcome = match incoming.next().await {
         Some(Ok(Message::Text(text))) => serde_json::from_str::<Welcome>(&text).map_err(|_| "relay_protocol")?,
@@ -238,5 +252,19 @@ async fn relay_response(client: &reqwest::Client, port: u16, head: &RequestHead,
             permit.forget();
             send(frame::DATA, piece);
         }
+    }
+}
+
+/// Asks the relay for the current license (renewal, or restore on a new computer).
+pub async fn refresh_license(server: &str, license: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().map_err(|_| "client")?;
+    let response = client.post(format!("{}/billing/refresh", server.trim_end_matches('/')))
+        .json(&serde_json::json!({ "license": license.trim() }))
+        .send().await.map_err(|_| "relay_unreachable".to_string())?;
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    match (status, body["license"].as_str()) {
+        (200, Some(token)) => Ok(token.to_string()),
+        _ => Err(body["error"].as_str().unwrap_or("relay_unreachable").to_string()),
     }
 }

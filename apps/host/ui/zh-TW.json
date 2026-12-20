@@ -51,7 +51,15 @@
     "relay_offline": "連線服務暫時無法連線，會自動重試。",
     "tailscale_alt": "也可以改用下方的 Tailscale（兩者可同時使用）。",
     "tools_ready": "下載工具已就緒，會自動保持最新。",
-    "tools_installing": "正在自動安裝下載工具（首次約 1 分鐘）…"
+    "tools_installing": "正在自動安裝下載工具（首次約 1 分鐘）…",
+    "plan_none": "連線服務需要 Pro 方案（Beta 期間可用測試金鑰）。",
+    "plan_pro": "Pro 方案，有效至 {date}，每月中繼流量 {quota} GB。",
+    "license_placeholder": "貼上授權碼（VDL1…）",
+    "license_replace": "貼上新的授權碼以更換",
+    "save_license": "儲存授權碼",
+    "license_saved": "授權碼已儲存。",
+    "upgrade": "升級 Pro",
+    "manage": "管理訂閱"
   },
   "pair": {
     "scan": "用手機相機掃描 QR Code",
@@ -97,6 +105,11 @@
     "unknown": "發生錯誤，請再試一次。",
     "locale": "下載服務無法啟動，請重新啟動 App。",
     "trusted_proxy_not_loopback": "下載服務無法啟動，請重新啟動 App。",
-    "relay_unavailable": "這個版本尚未提供連線服務，請改用 Tailscale。"
+    "relay_unavailable": "這個版本尚未提供連線服務，請改用 Tailscale。",
+    "license_invalid": "授權碼無效，請確認是否完整貼上。",
+    "license_expired": "Pro 方案已到期，請續訂後再試。",
+    "license_required": "連線服務需要 Pro 授權碼。",
+    "relay_unreachable": "暫時無法連到連線服務，會自動重試。",
+    "relay_secret_invalid": "主機金鑰無效，請重新開啟連線服務。"
   }
 }

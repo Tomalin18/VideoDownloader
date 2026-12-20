@@ -11,7 +11,7 @@
 //! ```
 
 use std::net::SocketAddr;
-use video_relay::server::{router, Config};
+use video_relay::server::{build, Config};
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
@@ -20,8 +20,36 @@ fn var(name: &str) -> Option<String> {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("connect") {
         connect();
+    } else if std::env::args().nth(1).as_deref() == Some("license") {
+        license_command();
     } else {
         tokio::runtime::Runtime::new().expect("runtime").block_on(serve());
+    }
+}
+
+/// `license keygen` prints a new signing key; `license issue <days> [account]`
+/// signs a license with RELAY_LICENSE_KEY (beta testers, support).
+fn license_command() {
+    use video_relay::license::{now, License, Signer, PRO_QUOTA_GB};
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    match args.first().map(String::as_str) {
+        Some("keygen") => {
+            let (key, _) = Signer::generate();
+            println!("RELAY_LICENSE_KEY={key}");
+        }
+        Some("issue") => {
+            let Some(signer) = var("RELAY_LICENSE_KEY").and_then(|k| Signer::from_base64(&k)) else {
+                eprintln!("RELAY_LICENSE_KEY is required");
+                std::process::exit(2);
+            };
+            let days: i64 = args.get(1).and_then(|d| d.parse().ok()).unwrap_or(30);
+            let id = args.get(2).cloned().unwrap_or_else(|| format!("beta_{}", now()));
+            println!("{}", signer.sign(&License { id, plan: "pro".into(), quota_gb: PRO_QUOTA_GB, expires: now() + days * 86_400 }));
+        }
+        _ => {
+            eprintln!("usage: video-relay license keygen | license issue <days> [account]");
+            std::process::exit(2);
+        }
     }
 }
 
@@ -40,7 +68,9 @@ fn connect() {
     };
     let origin = video_relay::frame::public_origin(&server, &secret).unwrap_or_default();
     eprintln!("public address: {origin}");
-    let handle = video_relay::client::spawn(video_relay::client::Config { server, secret, access: var("RELAY_ACCESS"), local_port });
+    let handle = video_relay::client::spawn(video_relay::client::Config {
+        server, secret, access: var("RELAY_ACCESS"), license: var("RELAY_LICENSE"), local_port,
+    });
     let mut last = None;
     loop {
         let status = handle.status();
@@ -65,7 +95,21 @@ async fn serve() {
         }
     };
     let scheme = if var("RELAY_INSECURE").as_deref() == Some("1") { "http" } else { "https" };
-    let config = Config { domain, access: var("RELAY_ACCESS"), scheme: scheme.into() };
+    let license_key = var("RELAY_LICENSE_KEY");
+    if license_key.as_deref().is_some_and(|key| video_relay::license::Signer::from_base64(key).is_none()) {
+        eprintln!("RELAY_LICENSE_KEY is not a valid key (create one with: video-relay license keygen)");
+        std::process::exit(2);
+    }
+    let config = Config {
+        domain,
+        access: var("RELAY_ACCESS"),
+        scheme: scheme.into(),
+        license_key,
+        data: var("RELAY_DATA").map(std::path::PathBuf::from),
+        stripe_secret: var("RELAY_STRIPE_WEBHOOK_SECRET"),
+        payment_link: var("RELAY_PAYMENT_LINK"),
+        portal_url: var("RELAY_PORTAL_URL"),
+    };
     let listener = match tokio::net::TcpListener::bind(listen).await {
         Ok(listener) => listener,
         Err(e) => {
@@ -74,7 +118,10 @@ async fn serve() {
         }
     };
     eprintln!("relay for *.{} on {listen}", config.domain);
-    let shutdown = async {
+    // Host tunnels never close on their own, so shutdown waits at most 5 seconds.
+    let signal = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notifier = signal.clone();
+    tokio::spawn(async move {
         #[cfg(unix)]
         {
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
@@ -82,8 +129,20 @@ async fn serve() {
         }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
+        notifier.notify_waiters();
+    });
+    let shutdown = { let signal = signal.clone(); async move { signal.notified().await } };
+    let (router, saver) = build(config);
+    let deadline = async move {
+        signal.notified().await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     };
-    if let Err(e) = axum::serve(listener, router(config)).with_graceful_shutdown(shutdown).await {
+    let result = tokio::select! {
+        result = axum::serve(listener, router).with_graceful_shutdown(shutdown) => result,
+        _ = deadline => Ok(()),
+    };
+    saver.save();
+    if let Err(e) = result {
         eprintln!("relay stopped: {e}");
         std::process::exit(1);
     }

@@ -12,4 +12,7 @@
 
 pub mod client;
 pub mod frame;
+pub mod license;
 pub mod server;
+pub mod store;
+pub mod billing;

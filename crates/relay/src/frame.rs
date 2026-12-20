@@ -24,6 +24,8 @@ pub const MAX_REQUEST_BODY: usize = 1024 * 1024;
 pub const TUNNEL_PATH: &str = "/_tunnel";
 /// Header carrying the optional service access key.
 pub const ACCESS_HEADER: &str = "x-relay-access";
+/// Header carrying the host's Pro license.
+pub const LICENSE_HEADER: &str = "x-relay-license";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RequestHead {

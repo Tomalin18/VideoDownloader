@@ -9,6 +9,7 @@ ExecStart=/usr/local/bin/video-relay
 Restart=always
 RestartSec=2
 DynamicUser=yes
+StateDirectory=video-relay
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

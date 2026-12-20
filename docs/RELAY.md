@@ -48,3 +48,28 @@ RELAY_LOCAL_PORT=8765 video-relay connect
 ```
 
 再把印出的 `public address` 加進 engine 的 `VIDEO_PUBLIC_URL` 或 `VIDEO_EXTRA_ORIGINS`。
+
+## Pro 方案與收費（Stripe）
+
+連線服務只開放給 Pro。授權碼由 Relay 簽發（Ed25519），主機連線時出示：
+
+- 授權碼內含到期日與每月中繼流量（預設 200 GB），Relay 每月計量，超過時手機會看到「本月中繼流量已用完」。
+- 同 Wi-Fi 或使用 Tailscale 的連線不受限。
+
+1. 產生簽章金鑰：`video-relay license keygen`，把輸出的 `RELAY_LICENSE_KEY` 寫進 `/etc/video-relay.env`。同時設定 `RELAY_DATA=/var/lib/video-relay/relay.json`，用來保存帳號與用量。
+2. 在 Stripe 建立月繳產品（NT$149），再建立 Payment Link：
+   - 付款後導向：`https://relay.example.com/billing/license?session={CHECKOUT_SESSION_ID}`
+3. 啟用 Customer Portal（取消、改卡、查看發票），把登入連結填進 `RELAY_PORTAL_URL`。Payment Link 填進 `RELAY_PAYMENT_LINK`。
+4. 新增 Webhook：
+   - 端點：`https://relay.example.com/billing/stripe`
+   - 事件：`checkout.session.completed`、`invoice.paid`、`customer.subscription.deleted`、`charge.refunded`
+   - 把簽章密鑰填進 `RELAY_STRIPE_WEBHOOK_SECRET`。
+
+使用流程：
+
+- 主機 App 設定畫面按「升級 Pro」→ Stripe 付款 → 付款完成頁顯示授權碼 → 貼回 App。
+- 每期扣款成功後，App 每 12 小時自動換新授權碼。
+- 取消或退款後，Relay 立即停止轉送。
+- 換新電腦時，貼上原授權碼即可恢復。
+
+Beta 測試或客服補發：`RELAY_LICENSE_KEY=… video-relay license issue 30 <帳號>`。
