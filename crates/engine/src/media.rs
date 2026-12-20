@@ -63,6 +63,8 @@ pub struct Probe {
 pub struct Media {
     ffmpeg: Option<PathBuf>,
     ffprobe: Option<PathBuf>,
+    /// Tool search path, used when ffmpeg is installed after start.
+    path: Option<std::ffi::OsString>,
     dir: PathBuf,
 }
 
@@ -74,11 +76,30 @@ impl Media {
     pub fn new(ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>, state: &Path) -> Self {
         let dir = state.join("media");
         let _ = fs::create_dir_all(&dir);
-        Self { ffmpeg, ffprobe, dir }
+        Self { ffmpeg, ffprobe, path: None, dir }
+    }
+
+    /// Finds ffmpeg/ffprobe on `path` at each use.
+    pub fn searching(path: std::ffi::OsString, state: &Path) -> Self {
+        let mut media = Self::new(None, None, state);
+        media.path = Some(path);
+        media
+    }
+
+    fn tool(&self, fixed: &Option<PathBuf>, name: &str) -> Option<PathBuf> {
+        fixed.clone().or_else(|| crate::download::search(self.path.as_ref()?, name))
+    }
+
+    fn ffmpeg(&self) -> Option<PathBuf> {
+        self.tool(&self.ffmpeg, "ffmpeg")
+    }
+
+    fn ffprobe(&self) -> Option<PathBuf> {
+        self.tool(&self.ffprobe, "ffprobe")
     }
 
     pub fn available(&self) -> bool {
-        self.ffmpeg.is_some() && self.ffprobe.is_some()
+        self.ffmpeg().is_some() && self.ffprobe().is_some()
     }
 
     /// Stable cache key for the current version of a file.
@@ -105,7 +126,7 @@ impl Media {
     }
 
     pub fn probe(&self, path: &Path) -> Option<Probe> {
-        let ffprobe = self.ffprobe.as_ref()?;
+        let ffprobe = self.ffprobe()?;
         let output = Command::new(ffprobe)
             .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
             .arg(path)
@@ -142,7 +163,7 @@ impl Media {
 
     /// Transcodes into a temporary file and renames it into place when complete.
     pub fn transcode(&self, path: &Path, variant: Variant) -> bool {
-        let (Some(ffmpeg), Some(target)) = (self.ffmpeg.as_ref(), self.variant_path(path, variant)) else {
+        let (Some(ffmpeg), Some(target)) = (self.ffmpeg(), self.variant_path(path, variant)) else {
             return false;
         };
         let temporary = target.with_extension("part.mp4");
@@ -164,12 +185,12 @@ impl Media {
         if target.is_file() {
             return Some(target);
         }
-        let ffmpeg = self.ffmpeg.as_ref()?;
+        let ffmpeg = self.ffmpeg()?;
         let duration = self.probe(path).and_then(|p| p.duration).unwrap_or(0.0);
         let at = (duration * 0.12).clamp(0.0, 60.0);
         let temporary = target.with_extension("part.jpg");
         for seek in [at, 0.0] {
-            let status = Command::new(ffmpeg)
+            let status = Command::new(&ffmpeg)
                 .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{seek:.2}"), "-i"])
                 .arg(path)
                 .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
@@ -207,7 +228,7 @@ mod tests {
     /// Needs ffmpeg/ffprobe on PATH (Homebrew); skipped otherwise.
     #[test]
     fn webm_gets_a_phone_friendly_copy_and_a_thumbnail() {
-        let tools = crate::download::Tools::detect(None);
+        let tools = crate::download::Tools::detect(None, None);
         let (Some(ffmpeg), Some(ffprobe)) = (tools.find("ffmpeg"), tools.find("ffprobe")) else {
             eprintln!("ffmpeg not found; skipping");
             return;

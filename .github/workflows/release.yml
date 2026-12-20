@@ -1,0 +1,73 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+# Secrets (see docs/RELEASE.md):
+#   VIDEO_RELAY_URL, VIDEO_RELAY_ACCESS            connection service baked into the app
+#   VIDEO_UPDATER_PUBKEY, VIDEO_UPDATER_ENDPOINT   update channel
+#   TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)           signs update packages
+#   APPLE_CERTIFICATE(_PASSWORD), APPLE_SIGNING_IDENTITY,
+#   APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_PATH_BASE64   Developer ID + notarization
+#   WINDOWS_CERTIFICATE(_PASSWORD)                 Authenticode (optional)
+jobs:
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            args: --target universal-apple-darwin
+          - os: windows-latest
+            args: ""
+    runs-on: ${{ matrix.os }}
+    env:
+      VIDEO_RELAY_URL: ${{ secrets.VIDEO_RELAY_URL }}
+      VIDEO_RELAY_ACCESS: ${{ secrets.VIDEO_RELAY_ACCESS }}
+      VIDEO_UPDATER_PUBKEY: ${{ secrets.VIDEO_UPDATER_PUBKEY }}
+      VIDEO_UPDATER_ENDPOINT: ${{ secrets.VIDEO_UPDATER_ENDPOINT }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+      APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install tauri-cli --version "^2" --locked
+      - name: App Store Connect API key for notarization
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          if [ -n "${{ secrets.APPLE_API_KEY_PATH_BASE64 }}" ]; then
+            echo "${{ secrets.APPLE_API_KEY_PATH_BASE64 }}" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+            echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+          fi
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/host
+          tauriScript: cargo tauri
+          args: ${{ matrix.args }} --config tauri.release.conf.json
+          tagName: ${{ github.ref_name }}
+          releaseName: VideoDownloader ${{ github.ref_name }}
+          releaseDraft: true
+          # Publishes latest.json, the update manifest VIDEO_UPDATER_ENDPOINT points to.
+          includeUpdaterJson: true
+
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92
+      - run: cargo build --release --locked -p video-relay
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: target/release/video-relay

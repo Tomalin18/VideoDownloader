@@ -18,21 +18,24 @@ const NAME_TEMPLATE: &str = "%(title).45s [%(extractor_key).30s-%(id).32s].%(ext
 /// External tools. yt-dlp and ffmpeg are required; the Playwright detector is optional.
 #[derive(Debug, Clone)]
 pub struct Tools {
-    pub ytdlp: PathBuf,
+    /// `VIDEO_YTDLP` override; otherwise yt-dlp is looked up on `path` each run,
+    /// so a copy installed while the engine runs is picked up.
+    pub ytdlp: Option<PathBuf>,
     pub python: PathBuf,
     pub detector: Option<PathBuf>,
     pub path: OsString,
 }
 
-fn search(path: &OsString, name: &str) -> Option<PathBuf> {
+pub(crate) fn search(path: &OsString, name: &str) -> Option<PathBuf> {
     let names: Vec<String> = if cfg!(windows) { vec![format!("{name}.exe"), name.into()] } else { vec![name.into()] };
     std::env::split_paths(path).flat_map(|dir| names.iter().map(move |n| dir.join(n))).find(|p| p.is_file())
 }
 
 impl Tools {
     /// `VIDEO_YTDLP`, `VIDEO_BROWSER_PYTHON` and `VIDEO_DETECTOR` override discovery.
-    pub fn detect(detector: Option<PathBuf>) -> Self {
-        let mut dirs: Vec<PathBuf> = Vec::new();
+    /// The managed tools folder under `state` is searched first.
+    pub fn detect(detector: Option<PathBuf>, state: Option<&Path>) -> Self {
+        let mut dirs: Vec<PathBuf> = state.map(crate::tools::dir).into_iter().collect();
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
         let venv = home.map(|home| home.join(".venvs/download-video/bin"));
         dirs.extend(venv.clone());
@@ -41,9 +44,7 @@ impl Tools {
         }
         dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
         let path = std::env::join_paths(dirs).unwrap_or_default();
-        let ytdlp = std::env::var_os("VIDEO_YTDLP").map(PathBuf::from)
-            .or_else(|| search(&path, "yt-dlp"))
-            .unwrap_or_else(|| PathBuf::from("yt-dlp"));
+        let ytdlp = std::env::var_os("VIDEO_YTDLP").map(PathBuf::from);
         let python = std::env::var_os("VIDEO_BROWSER_PYTHON").map(PathBuf::from)
             .or_else(|| venv.map(|v| v.join("python")).filter(|p| p.is_file()))
             .or_else(|| search(&path, if cfg!(windows) { "python" } else { "python3" }))
@@ -57,8 +58,12 @@ impl Tools {
         search(&self.path, name)
     }
 
+    pub fn ytdlp(&self) -> Option<PathBuf> {
+        self.ytdlp.clone().filter(|p| p.is_file()).or_else(|| search(&self.path, "yt-dlp"))
+    }
+
     fn missing(&self) -> Option<&'static str> {
-        if !self.ytdlp.is_file() && search(&self.path, "yt-dlp").is_none() {
+        if self.ytdlp().is_none() {
             return Some("yt-dlp");
         }
         ["ffmpeg", "ffprobe"].into_iter().find(|tool| search(&self.path, tool).is_none())
@@ -200,6 +205,7 @@ pub fn download(tools: &Tools, url: &str, directory: &Path, control: &Control, o
         on_line(&format!("ERROR: 缺少 {tool}"));
         return false;
     }
+    let Some(ytdlp) = tools.ytdlp() else { return false };
     if std::fs::create_dir_all(directory).is_err() {
         return false;
     }
@@ -209,7 +215,7 @@ pub fn download(tools: &Tools, url: &str, directory: &Path, control: &Control, o
     args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
     args.extend([marker.as_os_str().to_owned(), "--".into(), url.into()]);
     let mut seen = Vec::new();
-    let (success, _) = step(tools, &tools.ytdlp, &args, control, true, &mut |line| {
+    let (success, _) = step(tools, &ytdlp, &args, control, true, &mut |line| {
         seen.push(line.to_string());
         on_line(line);
     });
@@ -231,5 +237,5 @@ pub fn download(tools: &Tools, url: &str, directory: &Path, control: &Control, o
     let template = format!("%(title).45s [browser-{}].%(ext)s", &digest[..16]);
     let mut args = options(directory, &template);
     args.extend(["--".into(), media.trim().into()]);
-    step(tools, &tools.ytdlp, &args, control, true, on_line).0
+    step(tools, &ytdlp, &args, control, true, on_line).0
 }

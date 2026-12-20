@@ -32,6 +32,32 @@ fn relay_server() -> Option<(String, Option<String>)> {
 
 type CommandResult<T> = Result<T, Error>;
 
+/// Update channel, enabled when a release build provides both values
+/// (see docs/RELEASE.md). Development builds never update themselves.
+const UPDATER: Option<(&str, &str)> = match (option_env!("VIDEO_UPDATER_PUBKEY"), option_env!("VIDEO_UPDATER_ENDPOINT")) {
+    (Some(key), Some(endpoint)) => Some((key, endpoint)),
+    _ => None,
+};
+
+/// Checks for a signed update; installs it and restarts when found.
+/// Downloads in progress are requeued by the normal shutdown path.
+async fn update(app: AppHandle) -> CommandResult<bool> {
+    use tauri_plugin_updater::UpdaterExt;
+    let Some((key, endpoint)) = UPDATER else { return Ok(false) };
+    let endpoint = endpoint.parse().map_err(|e| Error::with("update_failed", e))?;
+    let updater = app.updater_builder().pubkey(key).endpoints(vec![endpoint])
+        .and_then(|builder| builder.build())
+        .map_err(|e| Error::with("update_failed", e))?;
+    let Some(found) = updater.check().await.map_err(|e| Error::with("update_failed", e))? else {
+        return Ok(false);
+    };
+    found.download_and_install(|_, _| {}, || {}).await.map_err(|e| Error::with("update_failed", e))?;
+    let host = app.state::<Host>();
+    host.tunnel.lock().unwrap().take();
+    host.engine.shutdown();
+    app.restart();
+}
+
 struct Host {
     state: PathBuf,
     config: Mutex<HostConfig>,
@@ -118,6 +144,8 @@ struct HostState {
     /// A connection service is available for this build.
     relay_available: bool,
     relay: Option<RelayStatus>,
+    /// yt-dlp / ffmpeg found (installed automatically by the engine when missing).
+    tools: video_engine::tools::Status,
 }
 
 #[tauri::command]
@@ -128,6 +156,10 @@ async fn host_state(host: State<'_, Host>) -> CommandResult<HostState> {
         tailscale: tailscale::state(),
         relay_available: relay_server().is_some(),
         relay: host.relay_status(),
+        tools: {
+            let path = video_engine::download::Tools::detect(None, Some(&host.state)).path;
+            video_engine::tools::Manager::new(&host.state, path).status()
+        },
     })
 }
 
@@ -322,6 +354,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+async fn tokio_sleep(duration: Duration) {
+    let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(duration)).await;
+}
+
 fn main() {
     let state = config::state_dir();
     let _ = config::ensure_state_dir(&state);
@@ -334,6 +370,9 @@ fn main() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let _ = show_window(app, "setup");
         }));
+    }
+    if let Some((key, _)) = UPDATER {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().pubkey(key).build());
     }
     let app = builder
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
@@ -360,6 +399,16 @@ fn main() {
             build_tray(app.handle())?;
             if !saved.is_complete() {
                 let _ = show_window(app.handle(), "setup");
+            }
+            if UPDATER.is_some() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio_sleep(Duration::from_secs(60)).await;
+                        let _ = update(handle.clone()).await;
+                        tokio_sleep(Duration::from_secs(6 * 3600)).await;
+                    }
+                });
             }
             Ok(())
         })

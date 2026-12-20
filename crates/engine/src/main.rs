@@ -63,7 +63,7 @@ fn download_cli(args: &[String]) -> ExitCode {
     if urls.is_empty() {
         return usage();
     }
-    let tools = Tools::detect(detector());
+    let tools = Tools::detect(detector(), Some(&video_core::config::state_dir()));
     let control = Control::default();
     let mut ok = true;
     for url in urls {

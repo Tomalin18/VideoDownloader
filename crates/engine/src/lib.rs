@@ -9,6 +9,7 @@ mod http;
 pub mod media;
 mod net;
 pub mod supervisor;
+pub mod tools;
 
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -98,6 +99,7 @@ pub(crate) struct Engine {
     networks: Vec<net::Network>,
     trusted_proxy: Option<IpAddr>,
     tools: Tools,
+    managed: tools::Manager,
     /// One lock guards the job table and in-memory queue state together.
     db: Mutex<Connection>,
     queue: Mutex<Queue>,
@@ -193,8 +195,9 @@ impl Engine {
             )
         };
         setup().map_err(|_| engine_error("state_unwritable"))?;
-        let tools = Tools::detect(settings.detector.clone());
-        let media = Media::new(tools.find("ffmpeg"), tools.find("ffprobe"), &settings.state);
+        let tools = Tools::detect(settings.detector.clone(), Some(&settings.state));
+        let media = Media::searching(tools.path.clone(), &settings.state);
+        let managed = tools::Manager::new(&settings.state, tools.path.clone());
         Ok(Self {
             media,
             prepared: Mutex::new(HashSet::new()),
@@ -206,6 +209,7 @@ impl Engine {
             networks,
             trusted_proxy: settings.trusted_proxy,
             tools,
+            managed,
             db: Mutex::new(db),
             queue: Mutex::new(Queue::default()),
             devices: Mutex::new(devices),
@@ -534,6 +538,19 @@ pub fn launch(settings: Settings) -> Result<Instance, String> {
     workers.push(std::thread::Builder::new().name("video-transcoder".into()).spawn(move || transcoder.transcoder()).unwrap());
     let remover = engine.clone();
     workers.push(std::thread::Builder::new().name("video-remover".into()).spawn(move || remover.remover()).unwrap());
+    // Not joined: a tool download may take minutes and must not delay shutdown.
+    let maintainer = engine.clone();
+    let _ = std::thread::Builder::new().name("video-tools".into()).spawn(move || {
+        while !maintainer.stopping.load(Ordering::SeqCst) {
+            maintainer.managed.maintain(&maintainer.stopping);
+            for _ in 0..3600 {
+                if maintainer.stopping.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    });
     Ok(Instance { engine, shutdown: Some(sender), server: Some(server), workers })
 }
 

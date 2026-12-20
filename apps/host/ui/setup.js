@@ -7,6 +7,8 @@ function render(state) {
   const { config, engine, tailscale } = state;
   $("library").textContent = config.library || t("setup.library_empty");
   $("choose").textContent = t(config.library ? "setup.change" : "setup.choose");
+  const ready = state.tools.ytdlp && state.tools.ffmpeg;
+  $("tools").textContent = t(ready ? "setup.tools_ready" : "setup.tools_installing");
   $("tailscale").textContent = tailscale.state === "ready"
     ? t("setup.tailscale_ready", { dns: tailscale.dns })
     : t(`setup.tailscale_${tailscale.state}`);

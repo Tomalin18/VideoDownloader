@@ -49,7 +49,9 @@
     "relay_connecting": "連線服務連線中…",
     "relay_online": "已連線：{url}",
     "relay_offline": "連線服務暫時無法連線，會自動重試。",
-    "tailscale_alt": "也可以改用下方的 Tailscale（兩者可同時使用）。"
+    "tailscale_alt": "也可以改用下方的 Tailscale（兩者可同時使用）。",
+    "tools_ready": "下載工具已就緒，會自動保持最新。",
+    "tools_installing": "正在自動安裝下載工具（首次約 1 分鐘）…"
   },
   "pair": {
     "scan": "用手機相機掃描 QR Code",
