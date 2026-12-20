@@ -95,6 +95,8 @@ pub(crate) struct Engine {
     public_url: Option<String>,
     /// Every accepted HTTPS origin; the first is `public_url`.
     origins: Vec<String>,
+    /// Content-Security-Policy; pages may probe this host's other addresses.
+    csp: String,
     hosts: Vec<String>,
     networks: Vec<net::Network>,
     trusted_proxy: Option<IpAddr>,
@@ -109,6 +111,8 @@ pub(crate) struct Engine {
     /// Files whose playback variants have been handled since start.
     prepared: Mutex<HashSet<String>>,
     stopping: AtomicBool,
+    /// One-time links moving a paired device to another address: nonce → (cookie, expiry).
+    handoffs: Mutex<HashMap<String, (String, i64)>>,
 }
 
 /// A finished file that can be streamed.
@@ -204,6 +208,8 @@ impl Engine {
             layout,
             locale,
             public_url,
+            csp: format!("default-src 'self'; connect-src 'self' {}; frame-ancestors 'none'; form-action 'self'; \
+                base-uri 'none'; img-src 'self' data:; object-src 'none'", origins.join(" ")),
             origins,
             hosts,
             networks,
@@ -215,6 +221,7 @@ impl Engine {
             devices: Mutex::new(devices),
             library,
             stopping: AtomicBool::new(false),
+            handoffs: Mutex::new(HashMap::new()),
         })
     }
 

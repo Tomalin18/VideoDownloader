@@ -39,6 +39,39 @@ if (/\bVideoDownloaderApp\//.test(navigator.userAgent)) {
     : "tauri://localhost/index.html?switch=1";
   switchHost.hidden = false;
 }
+
+// Direct first: inside the app, move to a clearly faster address of this host
+// (e.g. Tailscale or a home network) instead of going through the relay.
+async function probe(origin) {
+  const started = performance.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    await fetch(`${origin}/api/labels`, { mode: "no-cors", cache: "no-store", signal: controller.signal });
+    return performance.now() - started;
+  } catch (_) {
+    return Infinity;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function preferDirect() {
+  if (!/\bVideoDownloaderApp\//.test(navigator.userAgent) || sessionStorage.getItem("route-checked")) return;
+  sessionStorage.setItem("route-checked", "1");
+  const response = await fetch("/api/origins", { cache: "no-store" }).catch(() => null);
+  if (!response || !response.ok) return;
+  const { origins } = await response.json();
+  const others = origins.filter((origin) => origin !== location.origin);
+  if (!others.length) return;
+  const here = Math.min(await probe(location.origin), await probe(location.origin));
+  const timed = await Promise.all(others.map(async (origin) => [origin, Math.min(await probe(origin), await probe(origin))]));
+  const [best, time] = timed.sort((a, b) => a[1] - b[1])[0];
+  if (time < here * 0.6 && here - time > 40) {
+    location.replace(`/handoff/start?to=${encodeURIComponent(best)}`);
+  }
+}
+preferDirect();
 let labels;
 let requestVersion = 0;
 let submitting = false;

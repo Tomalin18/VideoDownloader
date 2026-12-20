@@ -25,7 +25,6 @@ use video_core::devices::{self, Device, Role, COOKIE};
 
 type Shared = Arc<Engine>;
 
-const CSP: &str = "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; img-src 'self' data:; object-src 'none'";
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
 #[derive(Clone)]
@@ -33,6 +32,15 @@ struct Context {
     device: Option<Device>,
     /// Origin this request arrived on (relay, Tailscale…), used for new invitations.
     origin: String,
+    /// The device's own cookie value (for handing it to another address).
+    token: Option<String>,
+}
+
+/// Device cookie. `Lax` so opening the library from another app or site keeps the
+/// device signed in; cross-site POSTs are refused by the Origin check instead.
+fn device_cookie(token: &str, expires_at: i64) -> Option<HeaderValue> {
+    let age = (expires_at - devices::now()).max(0);
+    HeaderValue::from_str(&format!("{COOKIE}={token}; Max-Age={age}; Secure; HttpOnly; SameSite=Lax; Path=/")).ok()
 }
 
 pub fn router(engine: Shared) -> Router {
@@ -57,6 +65,9 @@ pub fn router(engine: Shared) -> Router {
         .route("/manifest.webmanifest", get(manifest))
         .route("/thumb/{job_id}/{position}", get(thumbnail))
         .route("/api/progress", post(save_progress))
+        .route("/api/origins", get(origins))
+        .route("/handoff/start", get(handoff_start))
+        .route("/handoff", get(handoff))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "missing") })
         .layer(middleware::from_fn_with_state(engine.clone(), guard))
         .with_state(engine)
@@ -105,7 +116,9 @@ async fn guard(State(engine): State<Shared>, ConnectInfo(peer): ConnectInfo<Sock
     }
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    if let Ok(csp) = HeaderValue::from_str(&engine.csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
     response
 }
 
@@ -142,9 +155,11 @@ fn admit(engine: &Engine, peer: IpAddr, request: &mut Request) -> Result<(), Res
             return Err(error(StatusCode::FORBIDDEN, "forbidden"));
         }
     }
-    let device = engine.devices.lock().unwrap().authenticate(cookie(headers, COOKIE).as_deref());
+    let token = cookie(headers, COOKIE);
+    let device = engine.devices.lock().unwrap().authenticate(token.as_deref());
+    let token = device.as_ref().and(token);
     let path = request.uri().path();
-    let public = matches!(path, "/pair" | "/api/labels" | "/api/pairing/claim" | "/api/pairing/status" | "/manifest.webmanifest")
+    let public = matches!(path, "/pair" | "/handoff" | "/api/labels" | "/api/pairing/claim" | "/api/pairing/status" | "/manifest.webmanifest")
         || path.starts_with("/static/");
     if !public && device.is_none() {
         if path == "/" || path == "/devices" || path.starts_with("/watch/") {
@@ -152,7 +167,7 @@ fn admit(engine: &Engine, peer: IpAddr, request: &mut Request) -> Result<(), Res
         }
         return Err(error(StatusCode::UNAUTHORIZED, "pairing_required"));
     }
-    request.extensions_mut().insert(Context { device, origin });
+    request.extensions_mut().insert(Context { device, origin, token });
     Ok(())
 }
 
@@ -211,7 +226,14 @@ async fn index(State(engine): State<Shared>, Extension(context): Extension<Conte
         String::new()
     };
     let options: String = engine.layout.categories.iter().map(|c| format!("<option>{}</option>", escape(c))).collect();
-    render(&engine, include_str!("../web/templates/index.html"), &[("owner_link", owner_link), ("category_options", options)])
+    let mut response = render(&engine, include_str!("../web/templates/index.html"), &[("owner_link", owner_link), ("category_options", options)]);
+    // Re-issue the cookie so devices paired before the SameSite change get the current attributes.
+    if let (Some(token), Some(device)) = (&context.token, &context.device) {
+        if let Some(value) = device_cookie(token, device.expires_at) {
+            response.headers_mut().insert(header::SET_COOKIE, value);
+        }
+    }
+    response
 }
 
 async fn labels(State(engine): State<Shared>) -> Response {
@@ -695,9 +717,7 @@ fn pairing_fields<'a>(payload: &'a Value, keys: &[&str]) -> Result<&'a Map<Strin
 fn pairing_response(result: devices::PairingStatus, claim: &str) -> Response {
     let mut response = Json(json!({ "status": result.status, "expires_at": result.expires_at })).into_response();
     if let Some(device) = result.device {
-        let age = (device.expires_at - devices::now()).max(0);
-        let cookie = format!("{COOKIE}={claim}; Max-Age={age}; Secure; HttpOnly; SameSite=Strict; Path=/");
-        if let Ok(value) = HeaderValue::from_str(&cookie) {
+        if let Some(value) = device_cookie(claim, device.expires_at) {
             response.headers_mut().insert(header::SET_COOKIE, value);
         }
     }
@@ -835,4 +855,49 @@ mod tests {
         assert_eq!(byte_range("bytes=0-1,5-6", 1000), None);
         assert_eq!(escape("<a\"&'>"), "&lt;a&#34;&amp;&#39;&gt;");
     }
+}
+
+/// Every address of this host, primary first (the phone app picks the fastest).
+async fn origins(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
+    Json(json!({ "origins": engine.origins, "current": context.origin })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct HandoffStart {
+    to: String,
+}
+
+/// Sends a paired device to another address of this host with a one-time link,
+/// so it does not need to pair again there.
+async fn handoff_start(State(engine): State<Shared>, Extension(context): Extension<Context>,
+                       Query(query): Query<HandoffStart>) -> Response {
+    let (Some(token), true) = (context.token.clone(), engine.origins.contains(&query.to)) else {
+        return (StatusCode::FOUND, [(header::LOCATION, "/".to_string())]).into_response();
+    };
+    let nonce = devices::token(32);
+    {
+        let mut handoffs = engine.handoffs.lock().unwrap();
+        let now = devices::now();
+        handoffs.retain(|_, (_, expires)| *expires > now);
+        handoffs.insert(nonce.clone(), (token, now + 60));
+    }
+    (StatusCode::FOUND, [(header::LOCATION, format!("{}/handoff?n={nonce}", query.to))]).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct HandoffQuery {
+    n: String,
+}
+
+async fn handoff(State(engine): State<Shared>, Query(query): Query<HandoffQuery>) -> Response {
+    let found = engine.handoffs.lock().unwrap().remove(&query.n).filter(|(_, expires)| *expires > devices::now());
+    let device = found.as_ref().and_then(|(token, _)| engine.devices.lock().unwrap().authenticate(Some(token)));
+    let (Some((token, _)), Some(device)) = (found, device) else {
+        return (StatusCode::FOUND, [(header::LOCATION, "/pair")]).into_response();
+    };
+    let mut response = (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response();
+    if let Some(value) = device_cookie(&token, device.expires_at) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
 }
