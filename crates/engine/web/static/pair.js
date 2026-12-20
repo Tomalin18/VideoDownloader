@@ -1,0 +1,86 @@
+"use strict";
+
+const pairForm = document.querySelector("#pair-form");
+const pairFeedback = document.querySelector("#pair-feedback");
+const retryPairing = document.querySelector("#retry-pairing");
+let pairingLabels;
+let pairingState;
+let pollingPair = false;
+
+// Fragments stay outside HTTP/access logs; remove the invitation before any API call.
+const incomingPairing = location.hash.slice(1);
+history.replaceState(null, "", location.pathname);
+try {
+  if (/^[0-9a-f]{32}\.[0-9a-f]{64}$/.test(incomingPairing)) {
+    const [id, token] = incomingPairing.split(".");
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    const claim = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    sessionStorage.setItem("video-pairing", JSON.stringify({id, token, claim}));
+  }
+  pairingState = JSON.parse(sessionStorage.getItem("video-pairing") ?? "null");
+} catch {
+  pairingState = null;
+}
+
+function savePairing() {
+  sessionStorage.setItem("video-pairing", JSON.stringify(pairingState));
+}
+
+async function pollPairing() {
+  if (pollingPair) return;
+  pollingPair = true;
+  retryPairing.hidden = true;
+  try {
+    const result = await deviceApi("/api/pairing/status", {id: pairingState.id, claim: pairingState.claim});
+    if (result.status === "approved") {
+      sessionStorage.removeItem("video-pairing");
+      location.replace("/");
+      return;
+    }
+    pairFeedback.textContent = pairingLabels.pairing_waiting;
+    setTimeout(pollPairing, 1500);
+  } catch (error) {
+    pairFeedback.textContent = pairingLabels[error.message] ?? pairingLabels.connection;
+    if (["pairing_expired", "pairing_used"].includes(error.message)) {
+      sessionStorage.removeItem("video-pairing");
+    } else retryPairing.hidden = false;
+  } finally {
+    pollingPair = false;
+  }
+}
+
+pairForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = pairForm.querySelector("button");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    pairingState.name = document.querySelector("#device-name").value.trim();
+    savePairing();
+    await deviceApi("/api/pairing/claim", pairingState);
+    delete pairingState.token;
+    savePairing();
+    pairForm.hidden = true;
+    await pollPairing();
+  } catch (error) {
+    pairFeedback.textContent = pairingLabels[error.message] ?? pairingLabels.connection;
+  } finally {
+    button.disabled = false;
+  }
+});
+retryPairing.addEventListener("click", pollPairing);
+
+async function startPairing() {
+  try {
+    pairingLabels = await deviceApi("/api/labels");
+    if (!pairingState) return;
+    if (pairingState.token) {
+      pairForm.hidden = false;
+      document.querySelector("#device-name").value = pairingState.name ?? "";
+      pairFeedback.textContent = "";
+    } else await pollPairing();
+  } catch {
+    setTimeout(startPairing, 2500);
+  }
+}
+startPairing();

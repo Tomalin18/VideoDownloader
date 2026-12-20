@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · {{ t.app }}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <main class="watch-page">
+    <nav><a class="file-link" href="{{ back_url }}">{{ t.back }}</a></nav>
+    <h1>{{ title }}</h1>
+    <video controls playsinline preload="metadata" aria-label="{{ title }}"
+           src="{{ stream_url }}"></video>
+    <footer><a class="file-link" href="{{ file_url }}">{{ t.save }}</a></footer>
+  </main>
+</body>
+</html>

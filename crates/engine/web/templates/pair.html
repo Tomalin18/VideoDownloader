@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{{ t.pair_device }} · {{ t.app }}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/device-api.js" defer></script>
+  <script src="/static/pair.js" defer></script>
+</head>
+<body>
+  <main class="pair-page">
+    <header><h1>{{ t.pair_device }}</h1></header>
+    <form id="pair-form" hidden>
+      <label for="device-name">{{ t.device_name }}</label>
+      <input id="device-name" required maxlength="80" autocomplete="off">
+      <div class="dialog-actions"><button type="submit">{{ t.request_pairing }}</button></div>
+    </form>
+    <p id="pair-feedback" role="status">{{ t.scan_pairing }}</p>
+    <button id="retry-pairing" type="button" hidden>{{ t.retry }}</button>
+  </main>
+</body>
+</html>

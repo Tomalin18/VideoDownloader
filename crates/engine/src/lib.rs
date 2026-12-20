@@ -1,0 +1,461 @@
+//! VideoDownloader engine: download queue, library and authenticated streaming.
+//!
+//! Runs inside the host app (macOS/Windows) or as the standalone `video-engine`
+//! service. Data files are compatible with the original Python engine.
+
+pub mod download;
+pub mod files;
+mod http;
+mod net;
+pub mod supervisor;
+
+use regex::Regex;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use download::{Control, Tools};
+use files::Layout;
+use video_core::devices::DeviceStore;
+
+pub const WORKERS: usize = 6;
+pub const LOCALE: &str = include_str!("../web/zh-TW.json");
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// Any folder used directly as the library (host app). Overrides `volume`.
+    pub library: Option<PathBuf>,
+    /// Mounted disk holding `Videos/` (original Mac mini layout).
+    pub volume: PathBuf,
+    pub state: PathBuf,
+    pub bind: IpAddr,
+    pub port: u16,
+    /// Addresses or CIDR ranges allowed without the HTTPS proxy.
+    pub peers: Vec<String>,
+    /// Accepted Host names; defaults to the bind address and localhost.
+    pub hosts: Option<Vec<String>>,
+    pub public_url: Option<String>,
+    /// Loopback address of the HTTPS proxy (e.g. Tailscale Serve).
+    pub trusted_proxy: Option<IpAddr>,
+    pub detector: Option<PathBuf>,
+}
+
+impl Settings {
+    /// Reads the same environment variables as the original Python service.
+    pub fn from_env() -> Result<Self, String> {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let bind: IpAddr = var("VIDEO_BIND").unwrap_or_else(|| "127.0.0.1".into()).parse().map_err(|_| "VIDEO_BIND")?;
+        Ok(Self {
+            library: var("VIDEO_LIBRARY").map(PathBuf::from),
+            volume: PathBuf::from(var("VIDEO_VOLUME").unwrap_or_else(|| "/Volumes/TomaSSD".into())),
+            state: video_core::config::state_dir(),
+            bind,
+            port: var("VIDEO_PORT").unwrap_or_else(|| "8765".into()).parse().map_err(|_| "VIDEO_PORT")?,
+            peers: var("VIDEO_PEERS").unwrap_or_else(|| "127.0.0.1".into()).split(',').map(|p| p.trim().to_string()).collect(),
+            hosts: var("VIDEO_HOSTS").map(|h| h.split(',').map(|p| p.trim().to_string()).collect()),
+            public_url: var("VIDEO_PUBLIC_URL"),
+            trusted_proxy: var("VIDEO_TRUSTED_PROXY").map(|p| p.parse()).transpose().map_err(|_| "VIDEO_TRUSTED_PROXY")?,
+            detector: var("VIDEO_DETECTOR").map(PathBuf::from),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct LibraryEntry {
+    title: String,
+    file: String,
+    folder: Option<String>,
+}
+
+#[derive(Default)]
+struct Queue {
+    processes: HashMap<String, Arc<Control>>,
+    active: HashSet<String>,
+    progress: HashMap<String, Value>,
+}
+
+pub(crate) struct Engine {
+    layout: Layout,
+    locale: Value,
+    public_url: Option<String>,
+    hosts: Vec<String>,
+    networks: Vec<net::Network>,
+    trusted_proxy: Option<IpAddr>,
+    tools: Tools,
+    /// One lock guards the job table and in-memory queue state together.
+    db: Mutex<Connection>,
+    queue: Mutex<Queue>,
+    devices: Mutex<DeviceStore>,
+    library: Vec<(String, LibraryEntry)>,
+    stopping: AtomicBool,
+}
+
+fn engine_error(code: &str) -> String {
+    code.to_string()
+}
+
+impl Engine {
+    fn open(settings: &Settings) -> Result<Self, String> {
+        let locale: Value = serde_json::from_str(LOCALE).map_err(|_| engine_error("locale"))?;
+        let categories: Vec<String> = locale["categories"].as_object().map(|map| {
+            map.values().filter_map(|v| v.as_str().map(str::to_string)).collect()
+        }).unwrap_or_default();
+        let unfiled = format!("{}/{}", locale["categories"]["video"].as_str().unwrap_or(""), locale["unfiled"].as_str().unwrap_or(""));
+        let layout = Layout::new(settings.library.clone(), settings.volume.clone(), categories, unfiled.clone());
+        let public_url = settings.public_url.as_deref().map(video_core::devices::public_origin).transpose()
+            .map_err(|_| engine_error("public_url_invalid"))?;
+        if settings.trusted_proxy.is_some_and(|ip| !ip.is_loopback()) {
+            return Err(engine_error("trusted_proxy_not_loopback"));
+        }
+        let bind = settings.bind.to_string();
+        let mut hosts = settings.hosts.clone().unwrap_or_else(|| {
+            vec![bind.clone(), if settings.bind.is_loopback() { "localhost".into() } else { bind.clone() }]
+        });
+        if let Some(origin) = &public_url {
+            hosts.push(net::host_name(origin.trim_start_matches("https://")).to_string());
+        }
+        let mut networks: Vec<net::Network> = settings.peers.iter().filter_map(|p| net::Network::parse(p)).collect();
+        networks.extend(net::Network::parse(&bind));
+
+        video_core::config::ensure_state_dir(&settings.state).map_err(|e| e.code)?;
+        let devices = DeviceStore::open(&settings.state).map_err(|e| e.code)?;
+        let library: Vec<(String, LibraryEntry)> = std::fs::read(settings.state.join("library.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes).ok())
+            .map(|map| map.into_iter().filter_map(|(k, v)| serde_json::from_value(v).ok().map(|e| (k, e))).collect())
+            .unwrap_or_default();
+        let db = Connection::open(settings.state.join("downloads.sqlite3")).map_err(|_| engine_error("state_unwritable"))?;
+        db.busy_timeout(Duration::from_secs(10)).map_err(|_| engine_error("state_unwritable"))?;
+        let setup = || -> rusqlite::Result<()> {
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL, host TEXT NOT NULL,
+                    status TEXT NOT NULL, error TEXT, files TEXT NOT NULL DEFAULT '[]'
+                 );",
+            )?;
+            let has_folder: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='folder'")?.exists([])?;
+            if !has_folder {
+                db.execute_batch("ALTER TABLE jobs ADD COLUMN folder TEXT")?;
+            }
+            db.execute_batch("CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY COLLATE NOCASE)")?;
+            db.execute("INSERT OR IGNORE INTO folders(name) VALUES(?1)", params![unfiled])?;
+            for (_, entry) in &library {
+                db.execute("INSERT OR IGNORE INTO folders(name) VALUES(?1)", params![entry.folder.as_deref().unwrap_or(&unfiled)])?;
+            }
+            // Recover from an unclean stop.
+            db.execute_batch(
+                "UPDATE jobs SET status='failed', error='interrupted' WHERE status='running';
+                 UPDATE jobs SET status='canceled' WHERE status='canceling';
+                 UPDATE jobs SET status='queued' WHERE status='saving';",
+            )
+        };
+        setup().map_err(|_| engine_error("state_unwritable"))?;
+        Ok(Self {
+            layout,
+            locale,
+            public_url,
+            hosts,
+            networks,
+            trusted_proxy: settings.trusted_proxy,
+            tools: Tools::detect(settings.detector.clone()),
+            db: Mutex::new(db),
+            queue: Mutex::new(Queue::default()),
+            devices: Mutex::new(devices),
+            library,
+            stopping: AtomicBool::new(false),
+        })
+    }
+
+    fn unfiled(&self) -> &str {
+        &self.layout.unfiled
+    }
+
+    fn status(&self, db: &Connection, job_id: &str) -> Option<String> {
+        db.query_row("SELECT status FROM jobs WHERE id=?1", params![job_id], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    fn worker(self: &Arc<Self>) {
+        while !self.stopping.load(Ordering::SeqCst) {
+            let job = {
+                let db = self.db.lock().unwrap();
+                let job: Option<(String, String, Option<String>)> = db
+                    .query_row("SELECT id,url,folder FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()
+                    .ok()
+                    .flatten();
+                if let Some((id, _, _)) = &job {
+                    let _ = db.execute("UPDATE jobs SET status='running' WHERE id=?1", params![id]);
+                    self.queue.lock().unwrap().active.insert(id.clone());
+                }
+                job
+            };
+            match job {
+                Some((id, url, folder)) => self.run(&id, &url, folder),
+                None => std::thread::sleep(Duration::from_millis(500)),
+            }
+        }
+    }
+
+    fn run(self: &Arc<Self>, job_id: &str, url: &str, folder: Option<String>) {
+        let directory = self.layout.root.join(job_id);
+        let folder = folder.unwrap_or_else(|| self.unfiled().to_string());
+        let mut error = "download_failed";
+        let mut published: Option<Vec<String>> = None;
+        let mut files: Vec<String> = Vec::new();
+        'attempt: {
+            if !net::parse_url(url).is_ok_and(|address| net::public_host(&address)) {
+                error = "invalid";
+                break 'attempt;
+            }
+            let control = Arc::new(Control::default());
+            {
+                let db = self.db.lock().unwrap();
+                if self.status(&db, job_id).as_deref() != Some("running") || self.stopping.load(Ordering::SeqCst) {
+                    break 'attempt;
+                }
+                if !self.layout.disk_ready() {
+                    error = "disk";
+                    break 'attempt;
+                }
+                self.queue.lock().unwrap().processes.insert(job_id.to_string(), control.clone());
+            }
+            let mut errors: Vec<String> = Vec::new();
+            let resolved_dir = files::resolve(&directory);
+            let success = download::download(&self.tools, url, &directory, &control, &mut |line| {
+                if let Some(current) = read_progress(line) {
+                    self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
+                } else if let Some(path) = line.strip_prefix("已下載：") {
+                    let path = Path::new(path);
+                    if files::resolve(path).parent() == Some(resolved_dir.as_path()) && path.is_file() {
+                        files.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
+                    }
+                } else if line.contains("ERROR:") || line.contains("Playwright") || line.contains("加密媒體") {
+                    errors.push(line.chars().take(500).collect());
+                    let excess = errors.len().saturating_sub(12);
+                    errors.drain(..excess);
+                }
+            });
+            if !(success && !files.is_empty()) {
+                error = failure_reason(&errors);
+                break 'attempt;
+            }
+            {
+                let db = self.db.lock().unwrap();
+                if self.status(&db, job_id).as_deref() != Some("running") || self.stopping.load(Ordering::SeqCst) {
+                    break 'attempt;
+                }
+                if !self.layout.disk_ready() {
+                    error = "disk";
+                    break 'attempt;
+                }
+                let _ = db.execute("UPDATE jobs SET status='saving' WHERE id=?1", params![job_id]);
+            }
+            published = files::publish_files(&self.layout, &directory, &files, &folder, url).ok();
+        }
+        {
+            let db = self.db.lock().unwrap();
+            let mut queue = self.queue.lock().unwrap();
+            queue.processes.remove(job_id);
+            queue.progress.remove(job_id);
+            let status = self.status(&db, job_id).unwrap_or_default();
+            let _ = if let Some(names) = &published {
+                let title = Path::new(&names[0]).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let title = title.rsplit_once(" [").map_or(title, |(head, _)| head);
+                db.execute(
+                    "UPDATE jobs SET status='done', title=?1, files=?2, folder=?3, error=NULL WHERE id=?4",
+                    params![title, serde_json::to_string(names).unwrap_or_default(), folder, job_id],
+                )
+            } else if status == "canceling" || status == "canceled" {
+                db.execute("UPDATE jobs SET status='canceled', error=NULL WHERE id=?1", params![job_id])
+            } else if status == "removing" {
+                Ok(0)
+            } else if self.stopping.load(Ordering::SeqCst) {
+                db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?1", params![job_id])
+            } else {
+                db.execute("UPDATE jobs SET status='failed', error=?1 WHERE id=?2", params![error, job_id])
+            };
+            queue.active.remove(job_id);
+        }
+        if published.is_some() {
+            for name in &files {
+                let _ = std::fs::remove_file(directory.join(name));
+            }
+            let _ = std::fs::remove_dir(&directory);
+        }
+    }
+
+    /// Deletes temporary folders of removed jobs once their download has stopped.
+    fn remover(self: &Arc<Self>) {
+        while !self.stopping.load(Ordering::SeqCst) {
+            let pending: Vec<String> = {
+                let db = self.db.lock().unwrap();
+                let active = self.queue.lock().unwrap().active.clone();
+                let mut statement = db.prepare("SELECT id FROM jobs WHERE status='removing'").unwrap();
+                let rows = statement.query_map([], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect::<Vec<_>>());
+                rows.unwrap_or_default().into_iter()
+                    .filter(|id| !active.contains(id) && video_core::devices::is_hex(id, 32))
+                    .collect()
+            };
+            for job_id in pending {
+                if !self.layout.disk_ready() {
+                    break;
+                }
+                match std::fs::remove_dir_all(self.layout.root.join(&job_id)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => continue,
+                }
+                let db = self.db.lock().unwrap();
+                let _ = db.execute("DELETE FROM jobs WHERE id=?1 AND status='removing'", params![job_id]);
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+
+    /// Stops downloads (keeping fragments) and puts them back in the queue.
+    fn shutdown(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        let running: Vec<Arc<Control>> = self.queue.lock().unwrap().processes.values().cloned().collect();
+        let stoppers: Vec<_> = running.into_iter().map(|control| std::thread::spawn(move || control.cancel())).collect();
+        stoppers.into_iter().for_each(|s| { let _ = s.join(); });
+        let db = self.db.lock().unwrap();
+        let _ = db.execute("UPDATE jobs SET status='queued', error=NULL WHERE status='running'", []);
+    }
+}
+
+fn read_progress(line: &str) -> Option<Value> {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        Regex::new(r"^VIDEO_PROGRESS (\d+)(?:\.\d+)? (\d+(?:\.\d+)?|NA) (\d+(?:\.\d+)?|NA)$").unwrap()
+    });
+    let captures = pattern.captures(line.trim())?;
+    let number = |i: usize| captures[i].parse::<f64>().ok().map(|v| v as u64).filter(|v| *v > 0);
+    let downloaded: u64 = captures[1].parse().ok()?;
+    let (exact, estimate) = (number(2), number(3));
+    let total = exact.or(estimate);
+    Some(json!({
+        "bytes": downloaded,
+        "percent": total.map(|total| (downloaded * 100 / total).min(99)),
+        "estimated": exact.is_none() && estimate.is_some(),
+    }))
+}
+
+fn failure_reason(lines: &[String]) -> &'static str {
+    static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
+    let [protected, unavailable, unsupported] = PATTERNS.get_or_init(|| [
+        Regex::new(r"drm|加密媒體").unwrap(),
+        Regex::new(r"http(?: error)? [45]\d\d|cloudflare|captcha|log.?in").unwrap(),
+        Regex::new(r"unsupported url|no (?:video )?formats|未偵測到|unable to extract").unwrap(),
+    ]);
+    let output = lines.join("\n").to_lowercase();
+    if protected.is_match(&output) {
+        "protected"
+    } else if unavailable.is_match(&output) {
+        "unavailable"
+    } else if unsupported.is_match(&output) {
+        "unsupported"
+    } else {
+        "download_failed"
+    }
+}
+
+/// A running engine: HTTP server plus download workers.
+pub struct Instance {
+    engine: Arc<Engine>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    server: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+/// Opens the data files, binds the port and starts serving.
+/// Errors are stable codes such as `port_in_use` or `state_unwritable`.
+pub fn launch(settings: Settings) -> Result<Instance, String> {
+    let engine = Arc::new(Engine::open(&settings)?);
+    let listener = TcpListener::bind(SocketAddr::new(settings.bind, settings.port)).map_err(|_| engine_error("port_in_use"))?;
+    listener.set_nonblocking(true).map_err(|_| engine_error("port_in_use"))?;
+    let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+    let router = http::router(engine.clone());
+    let server = std::thread::Builder::new().name("video-http".into()).spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            let service = router.into_make_service_with_connect_info::<SocketAddr>();
+            let _ = axum::serve(listener, service).with_graceful_shutdown(async { let _ = receiver.await; }).await;
+        });
+        // Do not wait for open video streams after shutdown was requested.
+        runtime.shutdown_timeout(Duration::from_secs(1));
+    }).map_err(|_| engine_error("engine_failed"))?;
+    let mut workers = Vec::new();
+    for index in 0..WORKERS {
+        let engine = engine.clone();
+        workers.push(std::thread::Builder::new().name(format!("video-worker-{index}")).spawn(move || engine.worker()).unwrap());
+    }
+    let remover = engine.clone();
+    workers.push(std::thread::Builder::new().name("video-remover".into()).spawn(move || remover.remover()).unwrap());
+    Ok(Instance { engine, shutdown: Some(sender), server: Some(server), workers })
+}
+
+impl Instance {
+    /// True when the server stopped on its own (it should not).
+    pub fn is_finished(&self) -> bool {
+        self.server.as_ref().is_none_or(|server| server.is_finished())
+    }
+
+    /// Stops serving, interrupts downloads and requeues them.
+    pub fn stop(mut self) {
+        self.halt();
+    }
+
+    fn halt(&mut self) {
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+        self.engine.shutdown();
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+        // Workers finish once their downloads have been interrupted; publishing
+        // that is already copying is left to finish or resume on next start.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        for worker in self.workers.drain(..) {
+            while !worker.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_and_failures_are_classified() {
+        assert_eq!(read_progress("VIDEO_PROGRESS 50 100 NA").unwrap()["percent"], 50);
+        let estimate = read_progress("VIDEO_PROGRESS 50 NA 200.5").unwrap();
+        assert_eq!((estimate["percent"].as_u64(), estimate["estimated"].as_bool()), (Some(25), Some(true)));
+        assert!(read_progress("VIDEO_PROGRESS 5 NA NA").unwrap()["percent"].is_null());
+        assert!(read_progress("[download] 5%").is_none());
+        assert_eq!(failure_reason(&["ERROR: HTTP Error 403: Forbidden".into()]), "unavailable");
+        assert_eq!(failure_reason(&["ERROR: This video is DRM protected".into()]), "protected");
+        assert_eq!(failure_reason(&["ERROR: Unsupported URL: x".into()]), "unsupported");
+        assert_eq!(failure_reason(&[]), "download_failed");
+    }
+}

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ t.devices }} · {{ t.app }}</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/device-api.js" defer></script>
+  <script src="/static/devices.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="page-header"><h1>{{ t.devices }}</h1><a class="file-link" href="/">{{ t.back_library }}</a></header>
+    <div class="device-toolbar"><p id="device-feedback" role="status"></p><button id="add-device" type="button" disabled>{{ t.pair_device }}</button></div>
+    <ol id="paired-devices"></ol>
+    <section id="pending-section" class="library" hidden>
+      <h2>{{ t.pairing_requests }}</h2>
+      <ol id="pending-devices"></ol>
+    </section>
+  </main>
+  <dialog id="pairing-dialog" aria-labelledby="pairing-title">
+    <div class="pairing-content">
+      <h2 id="pairing-title">{{ t.pair_device }}</h2>
+      <img id="pairing-qr" width="280" height="280" alt="{{ t.pairing_qr }}" hidden>
+      <p id="pairing-expiry" role="status"></p>
+      <div class="dialog-actions">
+        <button id="copy-pairing" type="button" hidden>{{ t.copy_pairing }}</button>
+        <button id="close-pairing" type="button">{{ t.close }}</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="revoke-dialog" aria-labelledby="revoke-title">
+    <form id="revoke-form">
+      <h2 id="revoke-title">{{ t.revoke_device }}</h2>
+      <p id="revoke-name"></p>
+      <p id="revoke-feedback" role="status"></p>
+      <div class="dialog-actions">
+        <button id="cancel-revoke" type="button">{{ t.cancel }}</button>
+        <button type="submit" class="remove-job">{{ t.revoke_device }}</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
