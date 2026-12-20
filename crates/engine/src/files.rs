@@ -299,3 +299,8 @@ mod tests {
         let _ = fs::remove_dir_all(&layout.disk);
     }
 }
+
+/// Free and total bytes on the disk holding `path`.
+pub fn space(path: &Path) -> Option<(u64, u64)> {
+    Some((fs2::available_space(path).ok()?, fs2::total_space(path).ok()?))
+}

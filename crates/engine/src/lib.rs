@@ -30,6 +30,10 @@ use media::Media;
 use video_core::devices::DeviceStore;
 
 pub const WORKERS: usize = 6;
+/// New downloads wait while the library disk has less free space than this.
+pub const MIN_FREE: u64 = 2_000_000_000;
+/// Below this the page warns that space is running low.
+pub const LOW_FREE: u64 = 10_000_000_000;
 pub const LOCALE: &str = include_str!("../web/zh-TW.json");
 
 #[derive(Debug, Clone)]
@@ -331,8 +335,18 @@ impl Engine {
         db.query_row("SELECT status FROM jobs WHERE id=?1", params![job_id], |r| r.get(0)).optional().ok().flatten()
     }
 
+    /// Free/total bytes of the library disk.
+    fn space(&self) -> Option<(u64, u64)> {
+        files::space(&self.layout.root)
+    }
+
     fn worker(self: &Arc<Self>) {
         while !self.stopping.load(Ordering::SeqCst) {
+            // Keep jobs queued instead of failing them when the disk is nearly full.
+            if self.space().is_some_and(|(free, _)| free < MIN_FREE) {
+                std::thread::sleep(Duration::from_secs(5));
+                continue;
+            }
             let job = {
                 let db = self.db.lock().unwrap();
                 let job: Option<(String, String, Option<String>)> = db

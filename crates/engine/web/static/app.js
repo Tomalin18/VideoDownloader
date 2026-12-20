@@ -403,6 +403,7 @@ async function refresh() {
     const data = await api("/api/jobs");
     if (version !== requestVersion) return;
     const {jobs, folders: names, disk} = data;
+    renderSpace(data.space);
     latest = data;
     if (!disk) feedback.textContent = labels.disk;
     else if ([labels.disk, labels.connection].includes(feedback.textContent)) feedback.textContent = "";
@@ -514,6 +515,24 @@ function prefillShared() {
 }
 
 search.addEventListener("input", () => { if (labels) renderSearch(); });
+
+function gigabytes(bytes) {
+  return (bytes / 1e9).toFixed(bytes < 1e10 ? 1 : 0);
+}
+
+/** Free space on the library disk; queued downloads wait while it is full. */
+function renderSpace(space) {
+  const node = document.querySelector("#space");
+  if (!space) {
+    node.textContent = "";
+    return;
+  }
+  node.textContent = labels.space_free.replace("{free}", gigabytes(space.free));
+  node.classList.toggle("warn", space.low);
+  const notice = space.full ? labels.space_full : space.low ? labels.space_low : "";
+  if (notice) feedback.textContent = notice;
+  else if ([labels.space_full, labels.space_low].includes(feedback.textContent)) feedback.textContent = "";
+}
 
 // "Download finished" notifications (browsers and home-screen web apps).
 function keyBytes(text) {

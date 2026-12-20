@@ -328,3 +328,5 @@ dialog label + select, dialog label + input { margin-bottom: 14px; }
 #search-results .job + .job { margin-top: 0; }
 #search-results .job-thumb { width: 64px; height: 40px; border-radius: 8px; }
 #search-results .job-thumb::after, #search-results .status { display: none; }
+
+.count.warn { color: var(--danger, #f87171); }

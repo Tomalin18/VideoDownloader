@@ -311,7 +311,10 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
         job["variants"] = json!(variants);
         job["watched"] = watched.remove(&id).map(Value::Object).unwrap_or(Value::Null);
     }
-    Json(json!({ "jobs": jobs, "folders": folders, "disk": mounted })).into_response()
+    let space = engine.space().map(|(free, total)| json!({
+        "free": free, "total": total, "low": free < crate::LOW_FREE, "full": free < crate::MIN_FREE,
+    }));
+    Json(json!({ "jobs": jobs, "folders": folders, "disk": mounted, "space": space })).into_response()
 }
 
 async fn add_folder(State(engine): State<Shared>, Payload(payload): Payload) -> Response {

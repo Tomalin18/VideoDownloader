@@ -105,5 +105,8 @@
   "push_failed": "下載失敗",
   "notify": "開啟通知",
   "notify_on": "已開啟下載完成通知。",
-  "notify_denied": "通知已被封鎖，請在瀏覽器設定中允許。"
+  "notify_denied": "通知已被封鎖，請在瀏覽器設定中允許。",
+  "space_free": "剩餘 {free} GB",
+  "space_low": "儲存空間快滿了，請清理或更換儲存位置。",
+  "space_full": "儲存空間不足，新的下載會先排隊，空出空間後自動開始。"
 }
