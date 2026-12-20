@@ -54,6 +54,8 @@ ol, ul { padding: 0; margin: 0; list-style: none; }
 main { width: min(100% - 40px, 980px); margin: 0 auto; padding: 28px 0 96px; }
 .topbar {
   position: sticky; top: 0; z-index: 10;
+  /* Clear the status bar / Dynamic Island in the app and home-screen web app. */
+  padding-top: env(safe-area-inset-top);
   background: rgba(9, 9, 11, .72);
   backdrop-filter: saturate(160%) blur(18px);
   -webkit-backdrop-filter: saturate(160%) blur(18px);
@@ -246,7 +248,7 @@ dialog label + select, dialog label + input { margin-bottom: 14px; }
 @keyframes rise { from { opacity: 0; transform: translateY(8px) scale(.98); } }
 
 /* ---------- Watch ---------- */
-.watch-page { width: min(100% - 32px, 1180px); padding-top: 20px; }
+.watch-page { width: min(100% - 32px, 1180px); padding-top: calc(20px + env(safe-area-inset-top)); }
 .watch-page nav { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
 .player {
   border-radius: var(--radius-lg); overflow: hidden; background: #000;

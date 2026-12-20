@@ -8,5 +8,6 @@ window.LABELS = {
   "current": "目前主機：{host}",
   "reopen": "回到目前主機",
   "invalid": "這不是配對連結，請在電腦上重新產生。",
+  "pair_first": "請先連接主機，再從分享選單加入影片。",
   "scan_failed": "無法使用相機，請改貼上連結。"
 };

@@ -51,11 +51,17 @@ async function start() {
     return;
   }
   const saved = localStorage.getItem(KEY);
+  const shared = new URLSearchParams(location.search).get("add");
+  if (saved && shared) {
+    location.replace(`${saved}/?add=${encodeURIComponent(shared)}`);
+    return;
+  }
   if (saved && !new URLSearchParams(location.search).has("switch")) {
     location.replace(`${saved}/`);
     return;
   }
   $("setup").hidden = false;
+  if (shared) $("feedback").textContent = t("pair_first");
   if (saved) {
     $("current").textContent = t("current", { host: new URL(saved).host });
     $("reopen").hidden = false;

@@ -9,11 +9,32 @@ fn encode(text: &str) -> String {
     text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
+/// Start page address inside the app (custom scheme on iOS, http on Android).
+fn local_page(query: &str) -> Option<tauri::Url> {
+    let base = if cfg!(target_os = "android") { "http://tauri.localhost" } else { "tauri://localhost" };
+    tauri::Url::parse(&format!("{base}/index.html?{query}")).ok()
+}
+
+/// Shows the shared page in the host's add form (the start page knows the host).
+#[cfg_attr(not(mobile), allow(dead_code))]
+fn open_shared(window: &tauri::WebviewWindow, link: &tauri::Url) {
+    if link.scheme() != "videodownloader" || link.host_str() != Some("add") {
+        return;
+    }
+    let Some((_, shared)) = link.query_pairs().find(|(key, _)| key == "url") else { return };
+    if !(shared.starts_with("https://") || shared.starts_with("http://")) {
+        return;
+    }
+    if let Some(page) = local_page(&format!("add={}", encode(&shared))) {
+        let _ = window.navigate(page);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(mobile)]
-    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    let builder = builder.plugin(tauri_plugin_barcode_scanner::init()).plugin(tauri_plugin_deep_link::init());
     builder
         .setup(|app| {
             // Development builds can be handed a pairing link at launch (simulator tests):
@@ -37,7 +58,24 @@ pub fn run() {
                 "Mozilla/5.0 AppleWebKit/605.1.15 (KHTML, like Gecko)"
             };
             window = window.user_agent(&format!("{agent} {USER_AGENT_TOKEN}"));
-            window.build()?;
+            let window = window.build()?;
+            #[cfg(mobile)]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                // Links from the share sheet: videodownloader://add?url=<video page>
+                let target = window.clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        open_shared(&target, &url);
+                    }
+                });
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    for url in urls {
+                        open_shared(&window, &url);
+                    }
+                }
+            }
+            let _ = &window;
             Ok(())
         })
         .run(tauri::generate_context!())

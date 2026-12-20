@@ -42,5 +42,16 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>掃描電腦上的配對 QR Code。</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>videodownloader</string>
+			</array>
+			<key>CFBundleURLName</key>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER).videodownloader</string>
+		</dict>
+	</array>
 </dict>
 </plist>
