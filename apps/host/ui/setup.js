@@ -14,10 +14,16 @@ function render(state) {
   $("enable").hidden = tailscale.state !== "ready" || Boolean(config.public_url);
   $("approve").hidden = !approvalLink;
   $("url").textContent = config.public_url ? t("setup.remote_ready", { url: config.public_url }) : "";
+  $("relay-box").hidden = !state.relay_available && !config.relay;
+  $("relay").hidden = Boolean(config.relay);
+  const link = state.relay ? state.relay.state : "";
+  $("relay-status").textContent = config.relay
+    ? t(`setup.relay_${link || "connecting"}`, { url: config.relay.origin })
+    : "";
   const status = t(`engine.${engine.state}`);
   $("service").textContent = t("setup.service", { status })
     + (engine.state === "failed" && engine.detail ? `｜${errorText({ code: engine.detail })}` : "");
-  $("pair").disabled = !(config.library && config.public_url);
+  $("pair").disabled = !(config.library && (config.public_url || config.relay));
 }
 
 async function refresh() {
@@ -44,6 +50,7 @@ $("enable").addEventListener("click", () => run($("enable"), async () => {
   await invoke("enable_remote");
   approvalLink = null;
 }));
+$("relay").addEventListener("click", () => run($("relay"), () => invoke("enable_relay")));
 $("recheck").addEventListener("click", () => run($("recheck"), async () => {}));
 $("install").addEventListener("click", () => invoke("open_external", { url: "https://tailscale.com/download" }));
 $("approve").addEventListener("click", () => approvalLink && invoke("open_external", { url: approvalLink }));

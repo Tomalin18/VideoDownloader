@@ -43,7 +43,10 @@ pub struct Settings {
     pub peers: Vec<String>,
     /// Accepted Host names; defaults to the bind address and localhost.
     pub hosts: Option<Vec<String>>,
+    /// Primary HTTPS origin (invitations, HTTP → HTTPS redirects).
     pub public_url: Option<String>,
+    /// Further HTTPS origins that reach the same engine, e.g. the relay and Tailscale.
+    pub extra_origins: Vec<String>,
     /// Loopback address of the HTTPS proxy (e.g. Tailscale Serve).
     pub trusted_proxy: Option<IpAddr>,
     pub detector: Option<PathBuf>,
@@ -63,6 +66,8 @@ impl Settings {
             peers: var("VIDEO_PEERS").unwrap_or_else(|| "127.0.0.1".into()).split(',').map(|p| p.trim().to_string()).collect(),
             hosts: var("VIDEO_HOSTS").map(|h| h.split(',').map(|p| p.trim().to_string()).collect()),
             public_url: var("VIDEO_PUBLIC_URL"),
+            extra_origins: var("VIDEO_EXTRA_ORIGINS").map(|o| o.split(',').map(|p| p.trim().to_string()).collect())
+                .unwrap_or_default(),
             trusted_proxy: var("VIDEO_TRUSTED_PROXY").map(|p| p.parse()).transpose().map_err(|_| "VIDEO_TRUSTED_PROXY")?,
             detector: var("VIDEO_DETECTOR").map(PathBuf::from),
         })
@@ -87,6 +92,8 @@ pub(crate) struct Engine {
     layout: Layout,
     locale: Value,
     public_url: Option<String>,
+    /// Every accepted HTTPS origin; the first is `public_url`.
+    origins: Vec<String>,
     hosts: Vec<String>,
     networks: Vec<net::Network>,
     trusted_proxy: Option<IpAddr>,
@@ -130,7 +137,14 @@ impl Engine {
         let mut hosts = settings.hosts.clone().unwrap_or_else(|| {
             vec![bind.clone(), if settings.bind.is_loopback() { "localhost".into() } else { bind.clone() }]
         });
-        if let Some(origin) = &public_url {
+        let mut origins: Vec<String> = public_url.iter().cloned().collect();
+        for extra in &settings.extra_origins {
+            let origin = video_core::devices::public_origin(extra).map_err(|_| engine_error("public_url_invalid"))?;
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        for origin in &origins {
             hosts.push(net::host_name(origin.trim_start_matches("https://")).to_string());
         }
         let mut networks: Vec<net::Network> = settings.peers.iter().filter_map(|p| net::Network::parse(p)).collect();
@@ -187,6 +201,7 @@ impl Engine {
             layout,
             locale,
             public_url,
+            origins,
             hosts,
             networks,
             trusted_proxy: settings.trusted_proxy,

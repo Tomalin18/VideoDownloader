@@ -1,0 +1,20 @@
+[package]
+name = "video-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Connection service: lets phones reach a home host without port forwarding or a VPN"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["stream"] }
+# Selects the TLS crypto provider used by tokio-tungstenite (only one is compiled in).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "signal"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

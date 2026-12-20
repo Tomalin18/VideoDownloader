@@ -50,7 +50,8 @@ pub fn host_settings(state: &std::path::Path, config: &HostConfig, detector: Opt
         port: config.port?,
         peers: vec!["127.0.0.1".into()],
         hosts: None,
-        public_url: Some(config.public_url.clone()?),
+        public_url: Some(config.primary_origin()?),
+        extra_origins: config.origins().into_iter().skip(1).collect(),
         trusted_proxy: Some(loopback),
         detector,
     })

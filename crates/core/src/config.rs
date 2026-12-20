@@ -15,13 +15,48 @@ pub struct HostConfig {
     pub library: Option<PathBuf>,
     /// Local engine port, bound to 127.0.0.1 only.
     pub port: Option<u16>,
-    /// HTTPS origin phones use, e.g. https://host.tailnet.ts.net:8443
+    /// Tailscale HTTPS origin, e.g. https://host.tailnet.ts.net:8443
     pub public_url: Option<String>,
+    /// Connection service; when set, its origin is the primary address.
+    #[serde(default)]
+    pub relay: Option<RelayConfig>,
+}
+
+/// Host registration on the connection service.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelayConfig {
+    /// Relay URL, e.g. https://relay.example.com
+    pub server: String,
+    /// Private host key (64 hex characters); never shown in the UI.
+    pub secret: String,
+    #[serde(default)]
+    pub access: Option<String>,
+    /// Public origin assigned to this host, e.g. https://1a2b….relay.example.com
+    pub origin: String,
 }
 
 impl HostConfig {
     pub fn is_complete(&self) -> bool {
-        self.library.is_some() && self.public_url.is_some()
+        self.library.is_some() && self.primary_origin().is_some()
+    }
+
+    /// Every HTTPS origin phones may use; the connection service comes first.
+    pub fn origins(&self) -> Vec<String> {
+        self.relay.iter().map(|relay| relay.origin.clone()).chain(self.public_url.clone()).collect()
+    }
+
+    pub fn primary_origin(&self) -> Option<String> {
+        self.origins().into_iter().next()
+    }
+
+    /// Copy safe to hand to the UI (no host key).
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        if let Some(relay) = &mut copy.relay {
+            relay.secret.clear();
+            relay.access = None;
+        }
+        copy
     }
 }
 

@@ -31,6 +31,8 @@ const QUERY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_'
 #[derive(Clone)]
 struct Context {
     device: Option<Device>,
+    /// Origin this request arrived on (relay, Tailscale…), used for new invitations.
+    origin: String,
 }
 
 pub fn router(engine: Shared) -> Router {
@@ -121,7 +123,7 @@ fn admit(engine: &Engine, peer: IpAddr, request: &mut Request) -> Result<(), Res
             .is_some_and(|v| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("https"));
     let origin = format!("{}://{}", if secure { "https" } else { "http" }, host);
     let allowed = engine.networks.iter().any(|network| network.contains(peer));
-    if !allowed && !(proxy && secure && engine.public_url.as_deref() == Some(origin.as_str())) {
+    if !allowed && !(proxy && secure && engine.origins.contains(&origin)) {
         return Err(error(StatusCode::FORBIDDEN, "forbidden"));
     }
     if !secure {
@@ -150,7 +152,7 @@ fn admit(engine: &Engine, peer: IpAddr, request: &mut Request) -> Result<(), Res
         }
         return Err(error(StatusCode::UNAUTHORIZED, "pairing_required"));
     }
-    request.extensions_mut().insert(Context { device });
+    request.extensions_mut().insert(Context { device, origin });
     Ok(())
 }
 
@@ -753,7 +755,9 @@ async fn invite_device(State(engine): State<Shared>, Extension(context): Extensi
         Ok(owner) => owner,
         Err(response) => return response,
     };
-    let Some(origin) = engine.public_url.clone() else {
+    // Invite on the address the owner is using, falling back to the primary one.
+    let origin = if engine.origins.contains(&context.origin) { Some(context.origin.clone()) } else { engine.public_url.clone() };
+    let Some(origin) = origin else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unconfigured");
     };
     let invitation = engine.devices.lock().unwrap().invite(&origin, Some(&owner.id), Role::Member);

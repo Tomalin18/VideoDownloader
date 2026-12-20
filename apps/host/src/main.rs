@@ -14,10 +14,21 @@ use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilde
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt as _};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
-use video_core::config::{self, HostConfig};
+use video_core::config::{self, HostConfig, RelayConfig};
 use video_core::devices::{DeviceStore, Listing, Role};
 use video_engine::supervisor::{Status, Supervisor};
 use video_core::{tailscale, Error};
+use video_relay::client::{self as relay, Status as RelayStatus};
+
+/// Connection service used by default; set at build time or overridden by
+/// `VIDEO_RELAY_URL` (and `VIDEO_RELAY_ACCESS`) at runtime.
+fn relay_server() -> Option<(String, Option<String>)> {
+    let server = std::env::var("VIDEO_RELAY_URL").ok()
+        .or_else(|| option_env!("VIDEO_RELAY_URL").map(str::to_string))
+        .filter(|url| video_relay::frame::relay_domain(url).is_some())?;
+    let access = std::env::var("VIDEO_RELAY_ACCESS").ok().or_else(|| option_env!("VIDEO_RELAY_ACCESS").map(str::to_string));
+    Some((server.trim_end_matches('/').to_string(), access.filter(|a| !a.is_empty())))
+}
 
 type CommandResult<T> = Result<T, Error>;
 
@@ -25,6 +36,8 @@ struct Host {
     state: PathBuf,
     config: Mutex<HostConfig>,
     engine: Supervisor,
+    /// Tunnel to the connection service and the settings it was started with.
+    tunnel: Mutex<Option<(RelayConfig, u16, relay::Handle)>>,
 }
 
 impl Host {
@@ -40,7 +53,34 @@ impl Host {
         config::save(&self.state, &next)?;
         *config = next.clone();
         self.engine.reconfigure(next.clone());
+        drop(config);
+        self.sync_tunnel();
         Ok(next)
+    }
+
+    /// Starts, restarts or stops the tunnel to match the saved settings.
+    fn sync_tunnel(&self) {
+        let config = self.config();
+        let wanted = config.relay.clone().zip(config.port);
+        let mut tunnel = self.tunnel.lock().unwrap();
+        let current = tunnel.as_ref().map(|(relay, port, _)| (relay.clone(), *port));
+        if current == wanted {
+            return;
+        }
+        *tunnel = None;
+        if let Some((settings, port)) = wanted {
+            let handle = relay::spawn(relay::Config {
+                server: settings.server.clone(),
+                secret: settings.secret.clone(),
+                access: settings.access.clone(),
+                local_port: port,
+            });
+            *tunnel = Some((settings, port, handle));
+        }
+    }
+
+    fn relay_status(&self) -> Option<RelayStatus> {
+        self.tunnel.lock().unwrap().as_ref().map(|(_, _, handle)| handle.status())
     }
 
     fn store(&self) -> CommandResult<DeviceStore> {
@@ -48,7 +88,7 @@ impl Host {
     }
 
     fn public_url(&self) -> CommandResult<String> {
-        self.config().public_url.ok_or_else(|| Error::new("public_url_invalid"))
+        self.config().primary_origin().ok_or_else(|| Error::new("public_url_invalid"))
     }
 
     fn ensure_port(&self) -> CommandResult<u16> {
@@ -75,11 +115,34 @@ struct HostState {
     config: HostConfig,
     engine: Status,
     tailscale: tailscale::State,
+    /// A connection service is available for this build.
+    relay_available: bool,
+    relay: Option<RelayStatus>,
 }
 
 #[tauri::command]
 async fn host_state(host: State<'_, Host>) -> CommandResult<HostState> {
-    Ok(HostState { config: host.config(), engine: host.engine.status(), tailscale: tailscale::state() })
+    Ok(HostState {
+        config: host.config().redacted(),
+        engine: host.engine.status(),
+        tailscale: tailscale::state(),
+        relay_available: relay_server().is_some(),
+        relay: host.relay_status(),
+    })
+}
+
+/// Registers this host on the connection service: no router, VPN or account setup.
+#[tauri::command]
+async fn enable_relay(host: State<'_, Host>) -> CommandResult<String> {
+    let (server, access) = relay_server().ok_or_else(|| Error::new("relay_unavailable"))?;
+    host.ensure_port()?;
+    // Keep the existing key so paired phones keep the same address.
+    let secret = host.config().relay.map(|r| r.secret).filter(|s| video_relay::frame::valid_secret(s))
+        .unwrap_or_else(|| video_core::devices::token(32));
+    let origin = video_relay::frame::public_origin(&server, &secret).ok_or_else(|| Error::new("relay_unavailable"))?;
+    let settings = RelayConfig { server, secret, access, origin: origin.clone() };
+    host.update(|config| config.relay = Some(settings))?;
+    Ok(origin)
 }
 
 #[tauri::command]
@@ -202,7 +265,9 @@ fn open_library_web(app: &AppHandle) -> CommandResult<()> {
 fn quit(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        app.state::<Host>().engine.shutdown();
+        let host = app.state::<Host>();
+        host.tunnel.lock().unwrap().take();
+        host.engine.shutdown();
         app.exit(0);
     });
 }
@@ -262,15 +327,20 @@ fn main() {
     let _ = config::ensure_state_dir(&state);
     let saved = config::load(&state);
 
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // A separate VIDEO_STATE is a separate host (tests, second library), so only
+    // the default instance is kept single.
+    if std::env::var_os("VIDEO_STATE").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             let _ = show_window(app, "setup");
-        }))
+        }));
+    }
+    let app = builder
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            host_state, choose_library, enable_remote, create_invitation, device_listing,
+            host_state, choose_library, enable_remote, enable_relay, create_invitation, device_listing,
             invitation_approved, decide_request, revoke_device, open_window, open_external, copy_text
         ])
         .setup(move |app| {
@@ -285,7 +355,8 @@ fn main() {
             .flatten()
             .find(|path| path.is_file());
             let engine = Supervisor::start(state.clone(), saved.clone(), detector);
-            app.manage(Host { state, config: Mutex::new(saved.clone()), engine });
+            app.manage(Host { state, config: Mutex::new(saved.clone()), engine, tunnel: Mutex::new(None) });
+            app.state::<Host>().sync_tunnel();
             build_tray(app.handle())?;
             if !saved.is_complete() {
                 let _ = show_window(app.handle(), "setup");
