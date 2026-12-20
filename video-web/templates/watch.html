@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · {{ t.app }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+  <main class="watch-page">
+    <nav><a class="file-link" href="{{ url_for('index', folder=folder) }}">{{ t.back }}</a></nav>
+    <h1>{{ title }}</h1>
+    <video controls playsinline preload="metadata" aria-label="{{ title }}"
+           src="{{ url_for('stream', job_id=job_id, position=position) }}"></video>
+    <footer><a class="file-link" href="{{ url_for('file', job_id=job_id, position=position) }}">{{ t.save }}</a></footer>
+  </main>
+</body>
+</html>

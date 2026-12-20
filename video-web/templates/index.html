@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f5ef">
+  <title>{{ t.app }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+  <main>
+    <header><h1>{{ t.app }}</h1></header>
+    <form id="submit">
+      <label for="urls">{{ t.urls }}</label>
+      <textarea id="urls" rows="4" required maxlength="64000" placeholder="{{ t.placeholder }}" spellcheck="false" autocapitalize="off"></textarea>
+      <div class="folder-picker">
+        <div><label for="save-folder">{{ t.folder }}</label><select id="save-folder" disabled></select></div>
+        <button id="new-folder" type="button" disabled>{{ t.new_folder }}</button>
+      </div>
+      <div class="submit-row"><p id="feedback" role="status"></p><button type="submit" disabled>{{ t.add }}</button></div>
+    </form>
+    <section aria-labelledby="jobs-title">
+      <h2 id="jobs-title">{{ t.jobs }}</h2>
+      <p id="empty" hidden>{{ t.empty }}</p>
+      <ol id="jobs"></ol>
+    </section>
+    <section class="library" aria-labelledby="library-title">
+      <h2 id="library-title">{{ t.library }}</h2>
+      <nav id="folder-nav" class="folder-nav" aria-label="{{ t.folders }}" hidden>
+        <button id="back-folders" type="button">{{ t.folders }}</button>
+        <button id="back-category" type="button" hidden></button>
+        <h3 id="folder-title" tabindex="-1"></h3>
+      </nav>
+      <ul id="folders" class="folders"></ul>
+      <p id="library-empty" hidden>{{ t.library_empty }}</p>
+      <p id="category-empty" hidden>{{ t.category_empty }}</p>
+      <ol id="library" hidden></ol>
+    </section>
+  </main>
+  <dialog id="folder-dialog" aria-labelledby="folder-dialog-title">
+    <form id="create-folder">
+      <h2 id="folder-dialog-title">{{ t.new_folder }}</h2>
+      <label for="folder-category">{{ t.category }}</label>
+      <select id="folder-category">
+        {% for category in t.categories.values() %}<option>{{ category }}</option>{% endfor %}
+      </select>
+      <label for="folder-name">{{ t.folder_name }}</label>
+      <input id="folder-name" maxlength="120" required autocomplete="off">
+      <p id="folder-feedback" role="status"></p>
+      <div class="dialog-actions">
+        <button id="close-folder" type="button">{{ t.cancel }}</button>
+        <button type="submit">{{ t.create_folder }}</button>
+      </div>
+    </form>
+  </dialog>
+  <template id="job-template">
+    <li class="job">
+      <div class="job-info">
+        <span class="host"></span>
+        <h3></h3>
+        <p class="error" hidden></p>
+        <progress max="100" aria-label="{{ t.progress }}" hidden></progress>
+      </div>
+      <div class="job-side">
+        <span class="status"></span>
+        <div class="actions"></div>
+      </div>
+    </li>
+  </template>
+</body>
+</html>
