@@ -2,26 +2,37 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#09090b">
+  <meta name="color-scheme" content="dark">
   <title>{{ t.devices }} · {{ t.app }}</title>
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/device-api.js" defer></script>
   <script src="/static/devices.js" defer></script>
 </head>
 <body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>{{ t.app }}</span></a>
+      <a class="btn small" href="/">{{ t.back_library }}</a>
+    </div>
+  </header>
   <main>
-    <header class="page-header"><h1>{{ t.devices }}</h1><a class="file-link" href="/">{{ t.back_library }}</a></header>
-    <div class="device-toolbar"><p id="device-feedback" role="status"></p><button id="add-device" type="button" disabled>{{ t.pair_device }}</button></div>
-    <ol id="paired-devices"></ol>
-    <section id="pending-section" class="library" hidden>
-      <h2>{{ t.pairing_requests }}</h2>
+    <div class="page-header"><h1>{{ t.devices }}</h1><button id="add-device" class="primary" type="button" disabled>{{ t.pair_device }}</button></div>
+    <p id="device-feedback" role="status"></p>
+    <section id="pending-section" hidden>
+      <div class="section-head"><h2>{{ t.pairing_requests }}</h2></div>
       <ol id="pending-devices"></ol>
+    </section>
+    <section>
+      <div class="section-head"><h2>{{ t.paired_devices }}</h2></div>
+      <ol id="paired-devices"></ol>
     </section>
   </main>
   <dialog id="pairing-dialog" aria-labelledby="pairing-title">
     <div class="pairing-content">
       <h2 id="pairing-title">{{ t.pair_device }}</h2>
-      <img id="pairing-qr" width="280" height="280" alt="{{ t.pairing_qr }}" hidden>
+      <img id="pairing-qr" width="260" height="260" alt="{{ t.pairing_qr }}" hidden>
       <p id="pairing-expiry" role="status"></p>
       <div class="dialog-actions">
         <button id="copy-pairing" type="button" hidden>{{ t.copy_pairing }}</button>

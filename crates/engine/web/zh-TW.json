@@ -3,7 +3,7 @@
   "urls": "影片網址",
   "placeholder": "貼上網址，每行一個",
   "add": "加入下載",
-  "jobs": "下載清單",
+  "jobs": "下載中",
   "empty": "目前沒有下載項目",
   "cancel": "取消",
   "stop": "停止",
@@ -11,7 +11,7 @@
   "retry": "重試",
   "save": "儲存影片",
   "watch": "播放",
-  "library": "已下載影片",
+  "library": "片庫",
   "library_empty": "目前沒有可播放的影片",
   "back": "返回資料夾",
   "folder": "儲存資料夾",
@@ -85,5 +85,9 @@
   "last_owner": "請保留至少一台管理裝置。",
   "this_device": "目前裝置",
   "device_owner": "管理裝置",
-  "device_member": "已配對裝置"
+  "device_member": "已配對裝置",
+  "recent": "最近完成",
+  "new_badge": "新",
+  "paired_devices": "已配對裝置",
+  "device_name_hint": "例如：我的 iPhone"
 }

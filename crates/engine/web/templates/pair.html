@@ -2,7 +2,9 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#09090b">
+  <meta name="color-scheme" content="dark">
   <meta name="referrer" content="no-referrer">
   <title>{{ t.pair_device }} · {{ t.app }}</title>
   <link rel="stylesheet" href="/static/app.css">
@@ -11,14 +13,17 @@
 </head>
 <body>
   <main class="pair-page">
-    <header><h1>{{ t.pair_device }}</h1></header>
-    <form id="pair-form" hidden>
-      <label for="device-name">{{ t.device_name }}</label>
-      <input id="device-name" required maxlength="80" autocomplete="off">
-      <div class="dialog-actions"><button type="submit">{{ t.request_pairing }}</button></div>
-    </form>
-    <p id="pair-feedback" role="status">{{ t.scan_pairing }}</p>
-    <button id="retry-pairing" type="button" hidden>{{ t.retry }}</button>
+    <div class="pair-card card">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <h1>{{ t.pair_device }}</h1>
+      <form id="pair-form" hidden>
+        <label for="device-name">{{ t.device_name }}</label>
+        <input id="device-name" required maxlength="80" autocomplete="off" placeholder="{{ t.device_name_hint }}">
+        <div class="dialog-actions"><button type="submit">{{ t.request_pairing }}</button></div>
+      </form>
+      <p id="pair-feedback" role="status">{{ t.scan_pairing }}</p>
+      <button id="retry-pairing" type="button" hidden>{{ t.retry }}</button>
+    </div>
   </main>
 </body>
 </html>

@@ -2,41 +2,52 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f4f5ef">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#09090b">
+  <meta name="color-scheme" content="dark">
   <title>{{ t.app }}</title>
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
-  <main>
-    <header class="page-header"><h1>{{ t.app }}</h1>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>{{ t.app }}</span></a>
       {{ owner_link }}
-    </header>
-    <form id="submit">
-      <label for="urls">{{ t.urls }}</label>
-      <textarea id="urls" rows="4" required maxlength="64000" placeholder="{{ t.placeholder }}" spellcheck="false" autocapitalize="off"></textarea>
-      <div class="folder-picker">
-        <div><label for="save-folder">{{ t.folder }}</label><select id="save-folder" disabled></select></div>
-        <button id="new-folder" type="button" disabled>{{ t.new_folder }}</button>
-      </div>
-      <div class="submit-row"><p id="feedback" role="status"></p><button type="submit" disabled>{{ t.add }}</button></div>
-    </form>
-    <section aria-labelledby="jobs-title">
-      <h2 id="jobs-title">{{ t.jobs }}</h2>
-      <p id="empty" hidden>{{ t.empty }}</p>
+    </div>
+  </header>
+  <main>
+    <section class="composer card" aria-label="{{ t.add }}">
+      <form id="submit">
+        <label for="urls">{{ t.urls }}</label>
+        <textarea id="urls" rows="3" required maxlength="64000" placeholder="{{ t.placeholder }}" spellcheck="false" autocapitalize="off"></textarea>
+        <div class="composer-bar">
+          <div class="field"><label for="save-folder">{{ t.folder }}</label><select id="save-folder" disabled></select></div>
+          <button id="new-folder" type="button" disabled aria-label="{{ t.new_folder }}"><svg class="icon plus" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="label-text">{{ t.new_folder }}</span></button>
+          <button type="submit" disabled>{{ t.add }}</button>
+        </div>
+        <p id="feedback" role="status"></p>
+      </form>
+    </section>
+    <section id="transfers" aria-labelledby="jobs-title" hidden>
+      <div class="section-head"><h2 id="jobs-title">{{ t.jobs }}</h2><span id="jobs-count" class="count"></span></div>
       <ol id="jobs"></ol>
     </section>
+    <section id="recent-section" aria-labelledby="recent-title" hidden>
+      <div class="section-head"><h2 id="recent-title">{{ t.recent }}</h2></div>
+      <ol id="recent" class="rail"></ol>
+    </section>
     <section class="library" aria-labelledby="library-title">
-      <h2 id="library-title">{{ t.library }}</h2>
+      <div class="section-head"><h2 id="library-title">{{ t.library }}</h2></div>
       <nav id="folder-nav" class="folder-nav" aria-label="{{ t.folders }}" hidden>
         <button id="back-folders" type="button">{{ t.folders }}</button>
+        <span class="crumb-sep" aria-hidden="true">/</span>
         <button id="back-category" type="button" hidden></button>
         <h3 id="folder-title" tabindex="-1"></h3>
       </nav>
       <ul id="folders" class="folders"></ul>
-      <p id="library-empty" hidden>{{ t.library_empty }}</p>
-      <p id="category-empty" hidden>{{ t.category_empty }}</p>
+      <p id="library-empty" class="empty" hidden>{{ t.library_empty }}</p>
+      <p id="category-empty" class="empty" hidden>{{ t.category_empty }}</p>
       <ol id="library" hidden></ol>
     </section>
   </main>
@@ -58,6 +69,7 @@
   </dialog>
   <template id="job-template">
     <li class="job">
+      <span class="job-thumb" aria-hidden="true"></span>
       <div class="job-info">
         <span class="host"></span>
         <h3></h3>

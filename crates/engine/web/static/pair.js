@@ -38,8 +38,10 @@ async function pollPairing() {
       return;
     }
     pairFeedback.textContent = pairingLabels.pairing_waiting;
+    pairFeedback.classList.add("waiting");
     setTimeout(pollPairing, 1500);
   } catch (error) {
+    pairFeedback.classList.remove("waiting");
     pairFeedback.textContent = pairingLabels[error.message] ?? pairingLabels.connection;
     if (["pairing_expired", "pairing_used"].includes(error.message)) {
       sessionStorage.removeItem("video-pairing");

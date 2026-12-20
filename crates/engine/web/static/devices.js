@@ -16,9 +16,10 @@ let revokeId;
 let refreshingDevices = false;
 let deviceSignature = "";
 
-function deviceButton(text, action) {
+function deviceButton(text, action, style = "") {
   const button = document.createElement("button");
   button.type = "button";
+  button.className = style;
   button.textContent = text;
   button.addEventListener("click", async () => {
     button.disabled = true;
@@ -74,7 +75,7 @@ async function refreshDevices() {
         document.querySelector("#revoke-name").textContent = deviceLabels.revoke_confirm.replace("{name}", device.name);
         revokeFeedback.textContent = "";
         revokeDialog.showModal();
-      });
+      }, "danger");
       const lastOwner = device.role === "owner" && owners === 1;
       revoke.disabled = lastOwner;
       if (lastOwner) revoke.title = deviceLabels.last_owner;
@@ -86,7 +87,7 @@ async function refreshDevices() {
     pendingList.replaceChildren(...pending.map(item => deviceRow(item.name, "", [
       deviceButton(deviceLabels.approve_device, async () => {
         await deviceApi(`/api/pairing/${item.id}/approve`, {});
-      }),
+      }, "primary"),
       deviceButton(deviceLabels.reject_device, async () => {
         await deviceApi(`/api/pairing/${item.id}/cancel`, {});
       })

@@ -197,7 +197,7 @@ fn owner(context: &Context) -> Result<&Device, Response> {
 
 async fn index(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
     let owner_link = if context.device.as_ref().is_some_and(|d| d.role == "owner") {
-        format!(r#"<a class="file-link" href="/devices">{}</a>"#, escape(engine.locale["devices"].as_str().unwrap_or("")))
+        format!(r#"<a class="btn small" href="/devices">{}</a>"#, escape(engine.locale["devices"].as_str().unwrap_or("")))
     } else {
         String::new()
     };
@@ -434,6 +434,7 @@ async fn watch(State(engine): State<Shared>, Params((job_id, position)): Params<
     let position: usize = position.parse().unwrap_or(0);
     render(&engine, include_str!("../web/templates/watch.html"), &[
         ("title", escape(&title)),
+        ("folder", escape(&folder.replace('/', " / "))),
         ("back_url", escape(&format!("/?folder={}", utf8_percent_encode(&folder, QUERY)))),
         ("stream_url", escape(&format!("/stream/{job_id}/{position}"))),
         ("file_url", escape(&format!("/files/{job_id}/{position}"))),

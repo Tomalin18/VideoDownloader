@@ -5,7 +5,10 @@ const submit = form.querySelector('button[type="submit"]');
 const input = document.querySelector("#urls");
 const feedback = document.querySelector("#feedback");
 const list = document.querySelector("#jobs");
-const empty = document.querySelector("#empty");
+const transfers = document.querySelector("#transfers");
+const jobsCount = document.querySelector("#jobs-count");
+const recent = document.querySelector("#recent");
+const recentSection = document.querySelector("#recent-section");
 const library = document.querySelector("#library");
 const libraryEmpty = document.querySelector("#library-empty");
 const categoryEmpty = document.querySelector("#category-empty");
@@ -28,6 +31,9 @@ let submitting = false;
 let latest = {jobs: [], folders: []};
 let folderSignature = "";
 let selectionSignature = "";
+let recentSignature = "";
+const lastStatus = new Map();
+const finishedHere = new Set();
 const orderTitles = new Intl.Collator(document.documentElement.lang, {numeric: true});
 const megabytes = new Intl.NumberFormat(document.documentElement.lang, {
   style: "unit", unit: "megabyte", maximumFractionDigits: 1
@@ -46,10 +52,37 @@ async function api(path, body) {
   return result;
 }
 
+// Hue derived from a name gives each work a stable, distinct poster color.
+const HUES = [28, 352, 268, 212, 172, 12, 236, 300, 196, 44];
+function hueOf(text) {
+  let hash = 0;
+  for (const char of text ?? "") hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return HUES[hash % HUES.length];
+}
+
+function initialOf(text) {
+  return [...(text ?? "").trim()][0]?.toUpperCase() ?? "";
+}
+
+const ICONS = {
+  play: '<path d="M7 4.5v15l12-7.5z"/>',
+  save: '<path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/>'
+};
+
+function icon(name, filled = false) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", filled ? "icon fill" : "icon");
+  svg.innerHTML = ICONS[name];
+  return svg;
+}
+
 function jobButton(job, action, label) {
   const button = document.createElement("button");
+  button.type = "button";
   button.textContent = labels[label];
-  if (action === "remove") button.className = "remove-job";
+  if (action === "remove") button.className = "danger";
   button.addEventListener("click", async () => {
     const buttons = button.parentElement.querySelectorAll("button");
     buttons.forEach(item => { item.disabled = true; });
@@ -76,6 +109,7 @@ function updateJob(job) {
   row.querySelector(".host").textContent = job.host;
   row.querySelector(".host").hidden = !job.host;
   row.querySelector("h3").textContent = job.title;
+  row.querySelector(".job-thumb").style.setProperty("--hue", hueOf(job.folder ?? job.title));
   const error = row.querySelector(".error");
   error.hidden = !job.error;
   error.textContent = labels[job.error] ?? "";
@@ -100,14 +134,14 @@ function updateJob(job) {
       if (job.playable?.[index]) {
         const play = document.createElement("a");
         play.href = `/watch/${job.id}/${index}`;
-        play.textContent = job.files.length === 1 ? labels.watch : `${labels.watch} ${index + 1}`;
-        play.className = "file-link watch-link";
+        play.append(icon("play", true), job.files.length === 1 ? labels.watch : `${labels.watch} ${index + 1}`);
+        play.className = "btn primary small";
         actions.append(play);
       }
       const link = document.createElement("a");
       link.href = `/files/${job.id}/${index}`;
-      link.textContent = job.files.length === 1 ? labels.save : `${labels.save} ${index + 1}`;
-      link.className = "file-link";
+      link.append(icon("save"), job.files.length === 1 ? labels.save : `${labels.save} ${index + 1}`);
+      link.className = "btn small";
       link.download = filename;
       actions.append(link);
     });
@@ -186,20 +220,67 @@ function renderFolders() {
     const card = document.createElement("li");
     const button = document.createElement("button");
     button.type = "button";
+    button.className = "folder-card";
     button.addEventListener("click", () => openFolder(name));
-    const icon = document.createElement("span");
-    icon.className = "folder-symbol";
-    icon.setAttribute("aria-hidden", "true");
+    const art = document.createElement("span");
+    art.className = "poster-art";
+    art.setAttribute("aria-hidden", "true");
+    art.style.setProperty("--hue", hueOf(name));
+    const initial = document.createElement("span");
+    initial.className = "initial";
+    initial.textContent = initialOf(folderLabel(name));
+    art.append(initial);
     const text = document.createElement("span");
     text.className = "folder-label";
     text.textContent = folderLabel(name);
     const count = document.createElement("small");
     count.textContent = labels[category ? "count" : "folder_count"].replace("{count}", total);
     text.append(count);
-    button.append(icon, text);
+    button.append(art, text);
     card.append(button);
     folders.append(card);
   }
+}
+
+// Newest finished downloads, so a quick download never seems to vanish.
+function renderRecent(jobs) {
+  const items = jobs.filter(job => job.status === "done" && job.host).slice(0, 10);
+  recentSection.hidden = items.length === 0;
+  const signature = JSON.stringify(items.map(job => [job.id, job.title, finishedHere.has(job.id)]));
+  if (signature === recentSignature) return;
+  recentSignature = signature;
+  recent.replaceChildren(...items.map(job => {
+    const item = document.createElement("li");
+    const playable = job.playable?.indexOf(true) ?? -1;
+    const link = document.createElement("a");
+    link.className = "poster";
+    link.href = playable >= 0 ? `/watch/${job.id}/${playable}` : `/files/${job.id}/0`;
+    const art = document.createElement("span");
+    art.className = "poster-art";
+    art.style.setProperty("--hue", hueOf(job.folder ?? job.title));
+    const initial = document.createElement("span");
+    initial.className = "initial";
+    initial.textContent = initialOf(folderLabel(job.folder ?? job.title));
+    const play = document.createElement("span");
+    play.className = "poster-play";
+    play.append(icon(playable >= 0 ? "play" : "save", playable >= 0));
+    art.append(initial, play);
+    if (finishedHere.has(job.id)) {
+      const badge = document.createElement("span");
+      badge.className = "badge-new";
+      badge.textContent = labels.new_badge;
+      art.append(badge);
+    }
+    const title = document.createElement("span");
+    title.className = "poster-title";
+    title.textContent = job.title;
+    const meta = document.createElement("span");
+    meta.className = "poster-meta";
+    meta.textContent = folderLabel(job.folder ?? "");
+    link.append(art, title, meta);
+    item.append(link);
+    return item;
+  }));
 }
 
 async function refresh() {
@@ -227,8 +308,15 @@ async function refresh() {
       saveFolder.replaceChildren(...groups);
       saveFolder.value = names.includes(previous) ? previous : `${labels.categories.video}/${labels.unfiled}`;
     }
-    const transfers = jobs.filter(job => job.status !== "done");
-    empty.hidden = transfers.length > 0;
+    const active = jobs.filter(job => job.status !== "done");
+    transfers.hidden = active.length === 0;
+    jobsCount.textContent = active.length ? String(active.length) : "";
+    for (const job of jobs) {
+      const before = lastStatus.get(job.id);
+      if (before && before !== "done" && job.status === "done") finishedHere.add(job.id);
+      lastStatus.set(job.id, job.status);
+    }
+    renderRecent(jobs);
     const visible = new Set(jobs.map(job => job.id));
     for (const [id, row] of rows) {
       if (!visible.has(id)) {
@@ -236,7 +324,7 @@ async function refresh() {
         rows.delete(id);
       }
     }
-    renderRows(list, transfers);
+    renderRows(list, active);
     renderFolders();
   } catch {
     if (version !== requestVersion) return;
