@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/static/app.css">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="{{ t.app }}">
@@ -19,6 +20,7 @@
     <div class="topbar-inner">
       <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"></span><span>{{ t.app }}</span></a>
       <div class="topbar-actions">
+        <button id="notify" class="btn small" type="button" hidden>{{ t.notify }}</button>
         <a id="switch-host" class="btn small" href="#" hidden>{{ t.switch_host }}</a>
         {{ owner_link }}
       </div>

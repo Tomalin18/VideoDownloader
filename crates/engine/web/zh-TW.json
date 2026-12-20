@@ -100,5 +100,10 @@
   "shared_hint": "已帶入分享的網址，確認後按「加入下載」。",
   "watched_left": "剩 {minutes} 分鐘",
   "install_hint": "加到主畫面後可像 App 一樣開啟。",
-  "switch_host": "切換主機"
+  "switch_host": "切換主機",
+  "push_done": "下載完成",
+  "push_failed": "下載失敗",
+  "notify": "開啟通知",
+  "notify_on": "已開啟下載完成通知。",
+  "notify_denied": "通知已被封鎖，請在瀏覽器設定中允許。"
 }

@@ -8,6 +8,7 @@ pub mod files;
 mod http;
 pub mod media;
 mod net;
+pub mod push;
 pub mod supervisor;
 pub mod tools;
 
@@ -111,6 +112,8 @@ pub(crate) struct Engine {
     /// Files whose playback variants have been handled since start.
     prepared: Mutex<HashSet<String>>,
     stopping: AtomicBool,
+    /// Web Push identity of this host.
+    vapid: Option<push::Vapid>,
     /// One-time links moving a paired device to another address: nonce → (cookie, expiry).
     handoffs: Mutex<HashMap<String, (String, i64)>>,
 }
@@ -182,6 +185,10 @@ impl Engine {
                     job_id TEXT NOT NULL, position INTEGER NOT NULL, seconds REAL NOT NULL,
                     duration REAL NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(job_id, position)
                  );
+                 CREATE TABLE IF NOT EXISTS push (
+                    endpoint TEXT PRIMARY KEY, device_id TEXT NOT NULL, p256dh TEXT NOT NULL,
+                    auth TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
                  CREATE TABLE IF NOT EXISTS playback (
                     job_id TEXT NOT NULL, position INTEGER NOT NULL, variant TEXT, startup_ms INTEGER,
                     stalls INTEGER NOT NULL, stall_ms INTEGER NOT NULL, network TEXT, created_at INTEGER NOT NULL
@@ -222,6 +229,7 @@ impl Engine {
             library,
             stopping: AtomicBool::new(false),
             handoffs: Mutex::new(HashMap::new()),
+            vapid: push::Vapid::open(&settings.state),
         })
     }
 
@@ -403,12 +411,20 @@ impl Engine {
             }
             published = files::publish_files(&self.layout, &directory, &files, &folder, url).ok();
         }
+        let notice: Option<bool>;
         {
             let db = self.db.lock().unwrap();
             let mut queue = self.queue.lock().unwrap();
             queue.processes.remove(job_id);
             queue.progress.remove(job_id);
             let status = self.status(&db, job_id).unwrap_or_default();
+            notice = if published.is_some() {
+                Some(true)
+            } else if matches!(status.as_str(), "canceling" | "canceled" | "removing") || self.stopping.load(Ordering::SeqCst) {
+                None
+            } else {
+                Some(false)
+            };
             let _ = if let Some(names) = &published {
                 let title = Path::new(&names[0]).file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 let title = title.rsplit_once(" [").map_or(title, |(head, _)| head);
@@ -427,11 +443,49 @@ impl Engine {
             };
             queue.active.remove(job_id);
         }
+        if let Some(done) = notice {
+            let engine = self.clone();
+            let job_id = job_id.to_string();
+            let _ = std::thread::Builder::new().name("video-push".into()).spawn(move || engine.notify(&job_id, done));
+        }
         if published.is_some() {
             for name in &files {
                 let _ = std::fs::remove_file(directory.join(name));
             }
             let _ = std::fs::remove_dir(&directory);
+        }
+    }
+
+    /// Tells every subscribed device that a download finished or failed.
+    fn notify(&self, job_id: &str, done: bool) {
+        let Some(vapid) = &self.vapid else { return };
+        let (title, subscriptions) = {
+            let db = self.db.lock().unwrap();
+            let title: String = db.query_row("SELECT COALESCE(title, url) FROM jobs WHERE id=?1", params![job_id], |r| r.get(0))
+                .unwrap_or_default();
+            let mut statement = match db.prepare("SELECT endpoint, device_id, p256dh, auth FROM push") {
+                Ok(statement) => statement,
+                Err(_) => return,
+            };
+            let rows = statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))
+                .map(|rows| rows.flatten().collect::<Vec<_>>()).unwrap_or_default();
+            (title, rows)
+        };
+        let key = if done { "push_done" } else { "push_failed" };
+        let payload = serde_json::json!({
+            "title": self.locale[key].as_str().unwrap_or(""),
+            "body": title,
+            "url": if done { format!("/watch/{job_id}/0") } else { "/".to_string() },
+            "tag": job_id,
+        }).to_string();
+        let subject = self.public_url.clone().unwrap_or_else(|| "https://localhost".into());
+        for (endpoint, device, p256dh, auth) in subscriptions {
+            let active = self.devices.lock().unwrap().active(&device);
+            let gone = !active || matches!(push::send(vapid, &subject, &endpoint, &p256dh, &auth, payload.as_bytes(), video_core::devices::now()),
+                push::Sent::Gone);
+            if gone {
+                let _ = self.db.lock().unwrap().execute("DELETE FROM push WHERE endpoint=?1", params![endpoint]);
+            }
         }
     }
 

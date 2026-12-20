@@ -5491,6 +5491,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

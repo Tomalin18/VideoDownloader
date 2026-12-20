@@ -515,10 +515,48 @@ function prefillShared() {
 
 search.addEventListener("input", () => { if (labels) renderSearch(); });
 
+// "Download finished" notifications (browsers and home-screen web apps).
+function keyBytes(text) {
+  const raw = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (char) => char.charCodeAt(0));
+}
+
+async function setupNotifications() {
+  const button = document.querySelector("#notify");
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return;
+  const registration = await navigator.serviceWorker.register("/sw.js").catch(() => null);
+  const info = registration && await api("/api/push").catch(() => null);
+  if (!info || Notification.permission === "denied") return;
+  const current = await registration.pushManager.getSubscription();
+  if (current && info.endpoints.includes(current.endpoint)) return;
+  if (current && Notification.permission === "granted") {
+    await api("/api/push", current.toJSON()).catch(() => {});
+    return;
+  }
+  button.hidden = false;
+  button.addEventListener("click", async () => {
+    if (await Notification.requestPermission() !== "granted") {
+      feedback.textContent = labels.notify_denied;
+      return;
+    }
+    try {
+      const subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true, applicationServerKey: keyBytes(info.key),
+      });
+      await api("/api/push", subscription.toJSON());
+      button.hidden = true;
+      feedback.textContent = labels.notify_on;
+    } catch (error) {
+      feedback.textContent = labels[error.message] ?? labels.connection;
+    }
+  });
+}
+
 async function start() {
   try {
     labels = await api("/api/labels");
     prefillShared();
+    setupNotifications();
   } catch {
     setTimeout(start, 2500);
     return;

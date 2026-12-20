@@ -66,6 +66,9 @@ pub fn router(engine: Shared) -> Router {
         .route("/thumb/{job_id}/{position}", get(thumbnail))
         .route("/api/progress", post(save_progress))
         .route("/api/origins", get(origins))
+        .route("/api/push", get(push_key).post(push_subscribe))
+        .route("/api/push/unsubscribe", post(push_unsubscribe))
+        .route("/sw.js", get(service_worker))
         .route("/handoff/start", get(handoff_start))
         .route("/handoff", get(handoff))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "missing") })
@@ -159,7 +162,7 @@ fn admit(engine: &Engine, peer: IpAddr, request: &mut Request) -> Result<(), Res
     let device = engine.devices.lock().unwrap().authenticate(token.as_deref());
     let token = device.as_ref().and(token);
     let path = request.uri().path();
-    let public = matches!(path, "/pair" | "/handoff" | "/api/labels" | "/api/pairing/claim" | "/api/pairing/status" | "/manifest.webmanifest")
+    let public = matches!(path, "/pair" | "/handoff" | "/sw.js" | "/api/labels" | "/api/pairing/claim" | "/api/pairing/status" | "/manifest.webmanifest")
         || path.starts_with("/static/");
     if !public && device.is_none() {
         if path == "/" || path == "/devices" || path.starts_with("/watch/") {
@@ -601,7 +604,7 @@ async fn manifest(State(engine): State<Shared>) -> Response {
             { "src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
         ],
         // Android / desktop share sheet: shared links land in the add form.
-        "share_target": { "action": "/", "method": "GET", "params": { "title": "add_title", "text": "add_text", "url": "add" } }
+        "share_target": { "action": "/", "method": "GET", "enctype": "application/x-www-form-urlencoded", "params": { "title": "add_title", "text": "add_text", "url": "add" } }
     });
     ([(header::CONTENT_TYPE, "application/manifest+json")], body.to_string()).into_response()
 }
@@ -900,4 +903,46 @@ async fn handoff(State(engine): State<Shared>, Query(query): Query<HandoffQuery>
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     response
+}
+
+/// Service worker: shows notifications and opens the finished video when tapped.
+async fn service_worker() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/static/sw.js")).into_response()
+}
+
+async fn push_key(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
+    let Some(vapid) = &engine.vapid else { return error(StatusCode::SERVICE_UNAVAILABLE, "push_unavailable") };
+    let device = context.device.map(|d| d.id).unwrap_or_default();
+    let subscribed: Vec<String> = engine.db.lock().unwrap()
+        .prepare("SELECT endpoint FROM push WHERE device_id=?1")
+        .and_then(|mut s| s.query_map(rusqlite::params![device], |r| r.get(0)).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default();
+    Json(json!({ "key": vapid.public_key(), "endpoints": subscribed })).into_response()
+}
+
+async fn push_subscribe(State(engine): State<Shared>, Extension(context): Extension<Context>, Payload(body): Payload) -> Response {
+    let endpoint = body["endpoint"].as_str().unwrap_or("");
+    let p256dh = body["keys"]["p256dh"].as_str().unwrap_or("");
+    let auth = body["keys"]["auth"].as_str().unwrap_or("");
+    let short = |v: &str, max: usize| !v.is_empty() && v.len() <= max && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b));
+    if !crate::push::valid_endpoint(endpoint) || endpoint.len() > 1024 || !short(p256dh, 128) || !short(auth, 64) {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    }
+    let Some(device) = context.device else { return error(StatusCode::UNAUTHORIZED, "pairing_required") };
+    let saved = engine.db.lock().unwrap().execute(
+        "INSERT INTO push(endpoint, device_id, p256dh, auth, created_at) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(endpoint) DO UPDATE SET device_id=excluded.device_id, p256dh=excluded.p256dh, auth=excluded.auth",
+        rusqlite::params![endpoint, device.id, p256dh, auth, devices::now()],
+    );
+    match saved {
+        Ok(_) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "state_unwritable"),
+    }
+}
+
+async fn push_unsubscribe(State(engine): State<Shared>, Extension(context): Extension<Context>, Payload(body): Payload) -> Response {
+    let device = context.device.map(|d| d.id).unwrap_or_default();
+    let _ = engine.db.lock().unwrap().execute("DELETE FROM push WHERE endpoint=?1 AND device_id=?2",
+        rusqlite::params![body["endpoint"].as_str().unwrap_or(""), device]);
+    Json(json!({ "ok": true })).into_response()
 }
