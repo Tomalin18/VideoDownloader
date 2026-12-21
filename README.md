@@ -1,0 +1,158 @@
+<h1 align="center">
+  <img src="docs/assets/icon.png" alt="VideoDownloader" width="64" valign="middle" /> VideoDownloader
+</h1>
+
+<p align="center">
+  <a href="https://github.com/Tomalin18/VideoDownloader/releases/latest"><img src="https://img.shields.io/github/v/release/Tomalin18/VideoDownloader?style=flat&color=08C&label=release" alt="Latest release" /></a>
+  <a href="https://github.com/Tomalin18/VideoDownloader/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Tomalin18/VideoDownloader/ci.yml?style=flat&label=CI" alt="CI status" /></a>
+  <img src="https://img.shields.io/badge/Rust-1.92-08C?style=flat&logo=rust&logoColor=white" alt="Rust 1.92" />
+  <img src="https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20iOS-4493F8?style=flat-square" alt="支援平台：macOS、Windows、iOS" />
+</p>
+
+<h2 align="center">分享一下就存好，打開就能續看。</h2>
+
+<p align="center">
+  私人影片收藏服務。影片存在你自己的電腦，手機只負責串流。<br />
+  不用架伺服器、不碰 IP、憑證或 VPN。在家、在外都一樣快。
+</p>
+
+<h3 align="center"><a href="https://github.com/Tomalin18/VideoDownloader/releases/latest"><ins>下載 VideoDownloader</ins></a> &nbsp;·&nbsp; <a href="docs/PRD.md"><ins>產品規劃 →</ins></a></h3>
+
+## 功能
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 分享即收藏
+
+在手機任何 App 按「分享」，或貼上網址，送出就能離開。主機在背景下載、排隊、失敗重試；主機重開或斷線後會自己接著做。
+
+</td>
+<td width="50%" valign="top">
+
+### 片庫與續看
+
+首頁就是「繼續觀看」與「最近收藏」。依分類與作品整理，自動產生縮圖，每部影片記住看到哪裡，換裝置也能接著看。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### 任何手機都能順播
+
+瀏覽器不支援的格式（WebM、MKV、VP9、AV1）會在背景轉成相容版本；高位元率影片另備 720p 版本，行動網路也不卡。
+
+</td>
+<td width="50%" valign="top">
+
+### 掃碼配對，逐台管理
+
+手機掃 QR Code，主機確認後即可使用。每台裝置可隨時撤銷，所有連線都走 HTTPS，不開放未配對的存取。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### 直連優先，自動中繼
+
+同一網路或 Tailscale 下直接連到主機；連不到時自動改走中繼服務。使用者不需要知道網路怎麼走。
+
+</td>
+<td width="50%" valign="top">
+
+### 下載完成通知
+
+透過 Web Push 通知下載完成或失敗，點一下直接開始播放。手機網頁與 App 都支援。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### 主機 App 自己照顧自己
+
+常駐選單列／系統匣、開機自動啟動。yt-dlp 與 ffmpeg 自動安裝並每日更新；磁碟快滿時提醒並暫停新下載；App 本身也會自動更新。
+
+</td>
+<td width="50%" valign="top">
+
+### iPhone App
+
+原生分享選單入口、掃碼連線、多台主機切換。也可以直接把片庫網頁加入主畫面，當成 App 使用。
+
+</td>
+</tr>
+</table>
+
+## 安裝
+
+| 平台 | 方式 |
+| --- | --- |
+| macOS 13 以上 | 從 [Releases](https://github.com/Tomalin18/VideoDownloader/releases/latest) 下載 `.dmg`，拖進「應用程式」。已經過 Apple 簽章與公證。 |
+| Windows 10 / 11 | 從 [Releases](https://github.com/Tomalin18/VideoDownloader/releases/latest) 下載 `.exe` 安裝檔。 |
+| iPhone | 在 Safari 開啟主機的片庫網址，選「加入主畫面」。原生 App 準備中。 |
+
+第一次開啟主機 App 時，選一個存放影片的資料夾（外接硬碟也可以），再用「配對手機」掃 QR Code 即可開始使用。影片放在外接硬碟時，macOS 會詢問是否允許存取，請按「允許」。
+
+## 運作方式
+
+```
+ 手機（網頁 / iPhone App）
+        │  HTTPS
+        ▼
+ 直連（區網、Tailscale） ──失敗時──▶ Relay 中繼服務
+        │                                │
+        └───────────────┬────────────────┘
+                        ▼
+              主機 App（Mac / Windows）
+              └─ engine：下載佇列、片庫、串流、轉檔、配對
+                        │
+                        ▼
+                 你的硬碟（影片檔）
+```
+
+- 影片只存在主機的硬碟上，不經過任何雲端儲存。
+- Relay 只轉送加密連線，不保存影片內容。
+
+## 專案結構
+
+| 路徑 | 內容 |
+| --- | --- |
+| `crates/core` | 共用型別：設定、裝置與配對、權限 |
+| `crates/engine` | 核心服務：下載佇列（yt-dlp）、片庫、HTTP 串流、轉檔、Web Push、內建網頁 |
+| `crates/relay` | 中繼服務：通道、授權、用量計算、Stripe 訂閱 |
+| `apps/host` | Mac / Windows 主機 App（Tauri 2） |
+| `apps/mobile` | iPhone / Android App（Tauri 2），含 iOS 分享延伸功能 |
+| `deploy/relay` | Relay 部署範本（systemd、Caddy） |
+| `docs` | [產品規劃](docs/PRD.md)、[Relay 部署](docs/RELAY.md)、[發版流程](docs/RELEASE.md) |
+
+## 從原始碼建置
+
+需要 Rust 1.92 以上與 Tauri CLI（`cargo install tauri-cli --version "^2"`）。
+
+```sh
+# 測試
+cargo test --workspace
+
+# 只跑引擎（不含 App 外殼）
+VIDEO_STATE=/tmp/video-dev cargo run -p video-engine
+
+# 主機 App
+cd apps/host && cargo tauri dev
+
+# iPhone App（模擬器）
+cd apps/mobile && cargo tauri ios dev
+```
+
+開發時請設定獨立的 `VIDEO_STATE`，避免動到正式的下載佇列與裝置資料。
+
+## 發版
+
+推送 `v*` 標籤後，GitHub Actions 會建置 macOS（Universal，已簽章並公證）、Windows 安裝檔與 Relay 執行檔，並產生自動更新資訊，存成 Release 草稿。發佈草稿後，已安裝的主機 App 會在 6 小時內自動更新。詳見 [docs/RELEASE.md](docs/RELEASE.md)。
+
+## 使用規範
+
+本工具僅供下載你有權保存的內容。請遵守各網站的服務條款與當地著作權法規；本專案不提供 DRM 破解，也不支援公開分享或散布影片。
