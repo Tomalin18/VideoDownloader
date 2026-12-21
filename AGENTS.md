@@ -16,8 +16,20 @@ Rust workspace（根 `Cargo.toml`，edition 2021、rust-version 1.92，版本統
 # 整個 workspace（已驗證）
 cargo build --workspace --locked
 
-# 只跑引擎（不含 App 外殼），務必用獨立 state（已驗證可建置）
-VIDEO_STATE=/tmp/video-dev cargo run -p video-engine
+# 只跑引擎（不含 App 外殼）。務必完整隔離，否則會動到正式影片：
+# 未設 VIDEO_LIBRARY／VIDEO_VOLUME 時引擎預設片庫為 /Volumes/TomaSSD/Videos，
+# 未設 VIDEO_PORT 時預設 8765 埠（見 crates/engine/src/lib.rs 的 Settings::from_env
+# 與 crates/engine/src/files.rs 的 Layout::new）。因此只設 VIDEO_STATE 不夠——
+# 正式磁碟掛載且 8765 空閒時，開發引擎會接管正式影片，之後的管理／同步會改動實體檔案。
+# 一律另設獨立且預先建立的 VIDEO_LIBRARY、獨立 VIDEO_PORT、獨立 VIDEO_STATE：
+mkdir -p /tmp/reelden-dev-library
+VIDEO_STATE=/tmp/reelden-dev-state \
+VIDEO_LIBRARY=/tmp/reelden-dev-library \
+VIDEO_VOLUME=/tmp/reelden-dev-library \
+VIDEO_PORT=8766 VIDEO_BIND=127.0.0.1 \
+cargo run -p video-engine
+# （已驗證：引擎在 127.0.0.1:8766 啟動、state 建於 /tmp/reelden-dev-state，
+#   /Volumes/TomaSSD 全程未被觸碰。VIDEO_LIBRARY 會覆蓋 VIDEO_VOLUME，兩者都設是保險。）
 
 # 獨立引擎 release 二進位
 cargo build --release -p video-engine
@@ -49,14 +61,24 @@ CI（`.github/workflows/ci.yml`）在每次 push 與 PR 於 macOS／Windows／Li
 
 ## 發版（需老闆明確同意，見下方禁則）
 
-發版由 `.github/workflows/release.yml` 在推送 `v*` 標籤時觸發：建置 macOS（Universal，簽章＋公證）、Windows 安裝檔、Relay 執行檔，存成 **Release 草稿**。所需 secrets 與取得方式見 [docs/RELEASE.md](docs/RELEASE.md)；未設定的 secret 對應功能自動略過。
+發版由 `.github/workflows/release.yml` 在推送 `v*` 標籤時觸發：建置 macOS（Universal，簽章＋公證）、Windows 安裝檔、Relay 執行檔，存成 **Release 草稿**。所需 secrets 與取得方式見 [docs/RELEASE.md](docs/RELEASE.md)。並非所有 secret 都「缺了就自動略過」——取決於 config 與 workflow 怎麼寫：
 
-- macOS 簽章／公證：`APPLE_CERTIFICATE`、`APPLE_SIGNING_IDENTITY`、`APPLE_API_*` 等。
-- 自動更新：`TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)`、`VIDEO_UPDATER_PUBKEY`、`VIDEO_UPDATER_ENDPOINT`。
-- 連線服務：`VIDEO_RELAY_URL`、`VIDEO_RELAY_ACCESS`。
+- **更新簽章（必填，缺少即發版阻礙）**：`TAURI_SIGNING_PRIVATE_KEY`（＋ `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`）。`apps/host/tauri.release.conf.json` 固定 `createUpdaterArtifacts: true` 並內建 updater pubkey，`release.yml` 沒有在缺金鑰時關閉它的分支，所以用 `tauri.release.conf.json` 發版時缺這把私鑰會讓簽章失敗，不是自動略過。`docs/RELEASE.md` 舊稿把它寫成可略過，以程式與 config 為準。
+- **macOS 簽章／公證（可選，缺了會略過或留未簽章）**：`APPLE_CERTIFICATE`(`_PASSWORD`)、`APPLE_SIGNING_IDENTITY`、`APPLE_API_ISSUER`、`APPLE_API_KEY`、`APPLE_API_KEY_PATH_BASE64`。`mac-build.sh` 與 release 步驟以 `if [ -n "$APPLE_CERTIFICATE" ]` 判斷，缺了就不簽（ad hoc／未公證）。
+- **Windows 簽章（可選）**：`WINDOWS_CERTIFICATE`(`_PASSWORD`)；缺了 SmartScreen 會警告。
+- **連線服務（可選，烘進 App）**：`VIDEO_RELAY_URL`、`VIDEO_RELAY_ACCESS`。
+- **updater 端點／公鑰**：`VIDEO_UPDATER_PUBKEY`、`VIDEO_UPDATER_ENDPOINT` 控制 App 端是否啟用自我更新（見 `docs/RELEASE.md`）。
 
 ```sh
-# 本機簽章打包（需先設妥 docs/RELEASE.md 的環境變數；未驗證——需金鑰）
+# 本機簽章打包（需先設妥 docs/RELEASE.md 的環境變數；未驗證——需金鑰）。
+# 注意：單用 tauri.release.conf.json 只打包外殼，不含 Mac 原生片庫 helper
+# （Contents/Helpers/Reelden Library.app 只由 tauri.mac-helper.conf.json 宣告），
+# 因此這不等同完整 Mac 發版。與 CI 一致的完整 Mac 發版順序（見 release.yml）：
+MAC_SIGNING_IDENTITY="Developer ID Application: …" apps/ios/mac-build.sh   # 先建並簽 helper（universal）
+cd apps/host && cargo tauri build \
+  --target universal-apple-darwin \
+  --config tauri.mac-helper.conf.json --config tauri.release.conf.json      # 合併兩個 config、universal
+# 只要外殼、不要 helper（例如純功能自測）才用：
 cd apps/host && cargo tauri build --config tauri.release.conf.json
 
 # iPhone App 上傳 TestFlight（未驗證——需 App Store Connect 金鑰與 Xcode 登入）
@@ -73,7 +95,8 @@ Relay 部署（網域、wildcard 憑證、systemd／Caddy）見 [docs/RELAY.md](
 2. **發版（release）**：不要推送 `v*` 標籤、不要發佈 Release 草稿、不要觸發發版流程、不要手動上傳 TestFlight 或 App Store。
 3. **正式金流（Stripe）**：不要改動 Stripe 產品、價格、webhook、付款連結，或在正式模式對 Stripe 下任何寫入操作。測試一律用 Stripe sandbox／test mode。
 4. **簽章／公證金鑰**：不要產生、輪替、匯出、或以任何方式動到 Apple Developer ID／公證金鑰、Tauri 更新簽章金鑰、Relay 授權（Ed25519）簽章金鑰或 Windows Authenticode 憑證。
-5. **不要寫入任何金鑰或祕密**到 repo、log 或輸出（`.env`、`*.p12`、`*.p8`、private key、Stripe／relay secret 等）。`.env.example` 等範本只放佔位值。
+5. **祕密的任何處置都要老闆明確、個別授權。** 不只是「寫入」：讀取、使用、新增、更新、刪除、輪替、撤銷既有祕密都算，涵蓋 GitHub Actions Secrets、Relay access（`RELAY_ACCESS`／`VIDEO_RELAY_ACCESS`，見 `.github/workflows/release.yml`、`docs/RELAY.md`）、Stripe webhook secret 與金鑰等——這些未必屬於第 4 項的簽章金鑰。
+6. **絕不輸出或外洩祕密。** 不要把任何真實金鑰、token、憑證或祕密內容寫進 repo、log、終端輸出、PR／issue 或送往外部服務（`.env`、`*.p12`、`*.p8`、private key、Stripe／relay secret 等）；`.env.example` 等範本只放佔位值。**本節頂部「都要老闆同意」是指這些高風險動作在取得授權後才能做；它不代表、也永遠不代表「拿到一般任務授權後就能輸出或外洩祕密」——外洩祕密本身絕不允許。**
 
 其他慣例：從 `dev` 開 `feat/` 或 `fix/` 分支；不動 `main`；前端文案放語系檔；未經要求不新增測試檔或報告。
 

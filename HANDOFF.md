@@ -9,7 +9,7 @@
 ## 產品形態
 
 - **主機 App**（`apps/host`，Tauri 2，macOS／Windows）：常駐選單列／系統匣，內嵌 Rust 引擎，負責首次設定、監管服務、遠端連線與配對確認。
-- **iPhone App**（`apps/ios/Reelden`，SwiftUI＋AVKit）：原生片庫、播放器、分享選單收藏、掃碼配對、多主機切換。目前走 TestFlight。
+- **iPhone App**（`apps/ios/Reelden`，SwiftUI＋AVKit）：原生片庫、播放器、分享選單收藏、掃碼配對、多主機切換。發行走 TestFlight（實際上架／可測狀態見下方「進度與未完成事項」）。
 - **Mac 原生片庫視窗**（`apps/ios/Mac`，SwiftUI，macOS 14 以上）：與 iPhone 共用模型，打包進主機 App 的 `Contents/Helpers`，由選單列 App 自動登入開啟；更舊系統改開內嵌網頁片庫。
 - **Android 過渡版**（`apps/mobile`，Tauri 2）：僅開啟網頁版，尚無原生版（原生 Kotlin＋Media3 待排程，待確認）。
 - **內建網頁片庫**：引擎自帶，手機瀏覽器或加入主畫面即可使用，不需安裝 App。
@@ -40,7 +40,7 @@
 - `media` — ffmpeg／ffprobe：縮圖、`compat`（不相容格式轉 H.264/AAC MP4）、`compact`（高碼率轉 720p ~2.5 Mbps）；快取於 `<state>/media`，以路徑、大小、mtime 為鍵。
 - `net` — 位址檢查：允許的 peers、Host 名稱、安全下載 URL。
 - `sync` — 片庫與磁碟資料夾同步：Finder 中新增／刪除的分類、資料夾、影片自動反映。
-- `push` — Web Push 通知（VAPID RFC 8292、payload 加密 RFC 8291 aes128gcm），用系統 `curl` 送達，無帳號或第三方服務。
+- `push` — Web Push 通知（VAPID RFC 8292、payload 加密 RFC 8291 aes128gcm），用系統 `curl` 送達。不需另外註冊推播供應商帳號，但仍透過瀏覽器廠商的 Web Push 服務送達——程式白名單只允許 Apple、Google FCM、Mozilla、Windows 的 push 端點（`push.rs` 的 `PUSH_HOSTS`），並以 curl 向訂閱者的 endpoint 發送。
 - `supervisor` — 主機 App 內監管引擎：設定完成後啟動，設定變更或異常停止後重啟，離開時乾淨停止（進行中下載放回佇列）。狀態機：`NeedsSetup`／`Starting`／`Running`／`Restarting`／`Failed`／`Stopped`。
 - `tools` — 受管的 yt-dlp／ffmpeg（PRD M6）：電腦沒有時安裝到 `<state>/tools`，比對發佈者 SHA-256，yt-dlp 每日更新；`VIDEO_NO_TOOL_INSTALL=1` 關閉。
 - `main` — 獨立 `video-engine` 服務與 CLI：`serve`、`download [-o DIR] URL...`、`owner-link`（把本機瀏覽器配對為擁有者）。
@@ -50,14 +50,14 @@
 - `server` — relay 伺服器，跑在持有 `*.<domain>` wildcard 憑證的 TLS 終結器後。
 - `client` — 主機端通道：維持對 relay 的連線，把手機請求以可信 HTTPS proxy 身分轉給本機引擎。
 - `frame` — 通道框架：每個二進位 WebSocket 訊息為 `[stream u32][kind u8][payload]`（HEAD／DATA／END／RESET／信用額度）。
-- `license` — Pro 授權：`VDL1.<payload>.<signature>`（base64url，Ed25519 簽章），帶 plan、每月中繼額度與到期；主機連線時驗證，relay 無需逐次查表。
+- `license` — Pro 授權：`VDL1.<payload>.<signature>`（base64url，Ed25519 簽章），帶 plan、每月中繼額度與到期。簽章可離線驗證（無需向外部查詢），但 relay 仍會查本地帳號狀態：連線時檢查撤銷（`server.rs` 的 revoked），每個代理請求再查撤銷與用量（`store.rs` 保存帳號狀態），逾期或超額會擋下。
 - `billing` — Stripe 訂閱：Stripe 託管結帳與客戶入口，relay 只聽 webhook（`checkout.session.completed`／`invoice.paid`／`customer.subscription.deleted`／`charge.refunded`），把付費期間轉成簽章授權（+3 天寬限）。
 - `store` — 需跨重啟保存的狀態（帳號、每月流量、已處理付款事件），存成單一 JSON 檔。
 - `main` — `video-relay` 服務；`connect` 子命令讓無桌面環境的主機（伺服器、NAS）跑主機端；`license keygen`／`license issue` 供 beta 測試與客服。
 
 ## 資料流
 
-1. **收藏／下載**：手機（App 分享選單或網頁貼網址）送出 → 引擎 `/api/jobs` 建立任務，寫入 SQLite 佇列。最多 6 筆同時下載（`WORKERS = 6`），其餘排隊。`download` 跑 yt-dlp，進度回報 `/api/progress`。可停止、重試；移除未完成任務會清理暫存。
+1. **收藏／下載**：手機（App 分享選單或網頁貼網址）送出 → 引擎 `/api/jobs` 建立任務，寫入 SQLite 佇列。最多 6 筆同時下載（`WORKERS = 6`），其餘排隊。`download` 跑 yt-dlp；**下載進度**由 `GET /api/jobs` 回傳的每筆任務 `progress` 欄位讀取（不是 `/api/progress`——後者是 `POST` 播放續看進度）。可停止、重試；移除未完成任務會清理暫存。
 2. **發布**：完成後 `files` 將成品搬進片庫（分類／作品／影片），`media` 產生縮圖與必要的相容／低碼率版本。片庫磁碟可用空間低於 `MIN_FREE`（2 GB）時暫停新下載，低於 `LOW_FREE`（10 GB）時提示。
 3. **同步**：`sync` 定期掃描片庫資料夾，把 Finder 中新增或刪除的分類、資料夾、影片同步進紀錄。
 4. **瀏覽與播放**：`/`（片庫頁）、`/watch/<job>/<pos>`（播放頁）讀 `/stream/<job>/<pos>`（HTTP Range，可跳轉、按需讀取）；縮圖 `/thumb/...`；續看進度跨裝置同步；`/handoff` 支援一次性裝置交接（切換較快的連線位址不需重新配對）。
@@ -67,15 +67,15 @@
 
 ### HTTP 入口（engine）
 
-下載／片庫：`/api/labels`、`/api/jobs`、`/api/jobs/{job}`、`/api/jobs/{job}/{action}`、`/api/folders`、`/api/folders/{action}`、`/api/categories/{action}`、`/api/progress`、`/api/origins`。
-播放／檔案：`/files/{job}/{pos}`、`/watch/{job}/{pos}`、`/stream/{job}/{pos}`、`/thumb/{job}/{pos}`。
+下載／片庫：`/api/labels`、`/api/jobs`（含每筆任務的 `progress` 下載進度欄位）、`/api/jobs/{job}`、`/api/jobs/{job}/{action}`、`/api/folders`、`/api/folders/{action}`、`/api/categories/{action}`、`/api/origins`。
+播放／檔案：`/files/{job}/{pos}`、`/watch/{job}/{pos}`、`/stream/{job}/{pos}`、`/thumb/{job}/{pos}`、`POST /api/progress`（播放續看進度：`seconds`／`duration`）。
 配對／裝置：`/pair`、`/api/pairing/claim`、`/api/pairing/status`、`/api/pairing/invitations`、`/api/pairing/{invite}/{action}`、`/devices`、`/api/devices`、`/api/devices/{device}/revoke`。
 通知／PWA／交接：`/api/push`、`/api/push/unsubscribe`、`/manifest.webmanifest`、`/sw.js`、`/static/{name}`、`/handoff`、`/handoff/start`。
 
 ## 設定與狀態位置
 
 - 主機 App 設定寫在 `host.json`（`video-core::config`），使用者不手動編輯——由設定精靈與配對視窗產生。
-- 獨立引擎以 `VIDEO_*` 環境變數設定（見 `.env.example`）：`VIDEO_LIBRARY`／`VIDEO_VOLUME`、`VIDEO_BIND`、`VIDEO_PORT`、`VIDEO_STATE`、`VIDEO_PUBLIC_URL`、`VIDEO_EXTRA_ORIGINS`、`VIDEO_HOSTS`、`VIDEO_PEERS`、`VIDEO_TRUSTED_PROXY`，工具路徑覆寫 `VIDEO_YTDLP`／`VIDEO_BROWSER_PYTHON`／`VIDEO_DETECTOR`。**開發務必設獨立 `VIDEO_STATE`，不要動到正式佇列與裝置資料。**
+- 獨立引擎以 `VIDEO_*` 環境變數設定（見 `.env.example`）：`VIDEO_LIBRARY`／`VIDEO_VOLUME`、`VIDEO_BIND`、`VIDEO_PORT`、`VIDEO_STATE`、`VIDEO_PUBLIC_URL`、`VIDEO_EXTRA_ORIGINS`、`VIDEO_HOSTS`、`VIDEO_PEERS`、`VIDEO_TRUSTED_PROXY`，工具路徑覆寫 `VIDEO_YTDLP`／`VIDEO_BROWSER_PYTHON`／`VIDEO_DETECTOR`。預設值：未設 `VIDEO_VOLUME` 時為 `/Volumes/TomaSSD`、未設 `VIDEO_LIBRARY` 時片庫即該磁碟的 `Videos`（`VIDEO_LIBRARY` 會覆蓋 `VIDEO_VOLUME`）、未設 `VIDEO_PORT` 時為 `8765`（`crates/engine/src/lib.rs` 的 `Settings::from_env`、`crates/engine/src/files.rs` 的 `Layout::new`）。**開發務必完整隔離：另設獨立且預先建立的 `VIDEO_LIBRARY`、獨立 `VIDEO_PORT`、獨立 `VIDEO_STATE`。只設 `VIDEO_STATE` 不夠——正式磁碟掛載且 8765 空閒時，開發引擎會接管正式影片，之後的管理（`manage.rs`）與資料夾同步（`sync.rs` 會建立實體資料夾）會改動磁碟上的正式檔案。** 具體範例見 [AGENTS.md](AGENTS.md) 建置一節。
 - SQLite 佇列與 `devices.sqlite3` 相容舊 Python 版；媒體快取在 `<state>/media`、受管工具在 `<state>/tools`。
 
 ## 進度與未完成事項
@@ -86,8 +86,12 @@
 - **未完成／待確認**：
   - 需部署 Relay 才能驗證 M3（網域、wildcard 憑證、主機設定，見 [docs/RELAY.md](docs/RELAY.md)）。
   - Windows 實機驗收（Homebrew 的 Wine 已停用，需實機或 CI）。
-  - Apple Developer 帳號、TestFlight、原生 App 的 APNs 推播。
-  - iPhone 原生 App P1：APNs 推播、睡眠定時、手勢、離線下載、字幕。
+  - iPhone TestFlight 狀態（分開看，避免照搬互相矛盾的舊進度）：
+    - 歷史文件記載曾上傳（`docs/PRD.md` 的 M7 寫 0.2.0 已上傳 TestFlight、M8 記 Developer ID 簽章與公證已驗證）。
+    - **0.5.0 當前是否已在 TestFlight 處理完成／可測，本地查不到**——需查 App Store Connect 才能確認；程式只能證明下一次產生用 0.5.0（`apps/ios/generate.sh`、`project.yml`）且有上傳流程（`apps/ios/release.sh`），無法證明 0.5.0 現已在 TestFlight。
+    - 仍待：Apple Developer 帳號與發布流程的實機驗收。
+  - 原生 App 的 APNs 推播：未完成（M4／M7 P1）。
+  - iPhone 原生 App 其餘 P1：睡眠定時、手勢、離線下載、字幕。
   - Android 原生版（Kotlin＋Media3）待排程。
   - 手機實際起播時間、卡頓、跨網路表現仍待使用者驗收（待確認）。
   - 收費前的營運面：方案權限、付款成功／失敗、取消、退款、換機恢復、用量上限、客服、服務條款與隱私（見 PRD 第 10、12 節）。
