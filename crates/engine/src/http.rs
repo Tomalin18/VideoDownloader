@@ -254,20 +254,21 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
         let db = engine.db.lock().unwrap();
         let queue = engine.queue.lock().unwrap();
         let mut statement = db
-            .prepare("SELECT id,title,host,status,error,files,folder FROM jobs WHERE status != 'removing' ORDER BY rowid DESC")
+            .prepare("SELECT id,title,host,status,error,files,folder,kind FROM jobs WHERE status != 'removing' ORDER BY rowid DESC")
             .unwrap();
         let rows = statement.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?))
+                r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?))
         });
-        for (id, title, host, status, error, files, folder) in rows.into_iter().flatten().flatten() {
+        for (id, title, host, status, error, files, folder, kind) in rows.into_iter().flatten().flatten() {
             let files: Vec<String> = serde_json::from_str(&files).unwrap_or_default();
             let asset = match (&folder, files.as_slice()) {
                 (Some(folder), [only]) => Value::String(format!("{folder}/{only}")),
                 _ => Value::Null,
             };
             jobs.push(json!({
-                "id": id, "title": title, "host": host, "status": status, "error": error,
+                "id": id, "title": title, "host": host, "status": status, "error": error, "kind": kind,
                 "playable": files.iter().map(|f| files::playable(f)).collect::<Vec<_>>(),
                 "files": files, "folder": folder.unwrap_or_else(|| engine.unfiled().to_string()),
                 "asset": asset, "progress": queue.progress.get(&id).cloned(),
@@ -292,6 +293,7 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
             if let Some(source) = engine.layout.archived_file(&entry.file) {
                 jobs.push(json!({
                     "id": key, "title": entry.title, "host": "", "status": "done", "error": null, "progress": null,
+                    "kind": "video",
                     "files": [source.file_name().and_then(|n| n.to_str()).unwrap_or("")], "playable": [true],
                     "folder": entry.folder.clone().unwrap_or_else(|| engine.unfiled().to_string()), "asset": entry.file,
                 }));
@@ -371,8 +373,22 @@ async fn add_folder(State(engine): State<Shared>, Payload(payload): Payload) -> 
     (StatusCode::CREATED, Json(json!({ "folder": folder }))).into_response()
 }
 
+/// Maps the optional `audio` flag to the stored job kind.
+/// Absent, null or `false` means a normal video download; `true` means audio only;
+/// any other type is a bad request.
+fn requested_kind(payload: &Value) -> Result<&'static str, ()> {
+    match payload.get("audio") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok("video"),
+        Some(Value::Bool(true)) => Ok("audio"),
+        Some(_) => Err(()),
+    }
+}
+
 async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
     let Some(text) = payload.get("urls").and_then(Value::as_str) else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let Ok(kind) = requested_kind(&payload) else {
         return error(StatusCode::BAD_REQUEST, "invalid");
     };
     let mut urls: Vec<&str> = Vec::new();
@@ -416,14 +432,15 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     };
     for (url, address) in parsed {
         let _ = tx.execute(
-            "INSERT INTO jobs(id,url,title,host,status,folder,name) VALUES(?1,?2,?3,?4,'queued',?5,?6)",
+            "INSERT INTO jobs(id,url,title,host,status,folder,name,kind) VALUES(?1,?2,?3,?4,'queued',?5,?6,?7)",
             params![
                 devices::token(16),
                 url,
                 name.clone().unwrap_or_else(|| net::provisional_title(&address)),
                 address.host_str().unwrap_or(""),
                 folder,
-                name
+                name,
+                kind
             ],
         );
     }
@@ -965,6 +982,15 @@ mod tests {
         assert_eq!(byte_range("bytes=1000-", 1000), Some(Err(())));
         assert_eq!(byte_range("bytes=0-1,5-6", 1000), None);
         assert_eq!(escape("<a\"&'>"), "&lt;a&#34;&amp;&#39;&gt;");
+    }
+
+    #[test]
+    fn requested_kind_maps_audio_flag() {
+        assert_eq!(requested_kind(&json!({ "audio": true })), Ok("audio"));
+        assert_eq!(requested_kind(&json!({})), Ok("video"));
+        assert_eq!(requested_kind(&json!({ "audio": false })), Ok("video"));
+        assert_eq!(requested_kind(&json!({ "audio": null })), Ok("video"));
+        assert_eq!(requested_kind(&json!({ "audio": "yes" })), Err(()));
     }
 }
 

@@ -147,6 +147,33 @@ fn engine_error(code: &str) -> String {
     code.to_string()
 }
 
+/// Creates the `jobs` table and brings it up to the current columns, idempotently.
+/// `kind` is 'video' for a normal download or 'audio' for an audio-only one;
+/// existing rows (and any job added by an older client) default to 'video'.
+pub(crate) fn migrate_jobs(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL, host TEXT NOT NULL,
+            status TEXT NOT NULL, error TEXT, files TEXT NOT NULL DEFAULT '[]'
+         );",
+    )?;
+    let has_folder: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='folder'")?.exists([])?;
+    if !has_folder {
+        db.execute_batch("ALTER TABLE jobs ADD COLUMN folder TEXT")?;
+    }
+    // File name chosen when the download was added (otherwise the video title).
+    let has_name: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='name'")?.exists([])?;
+    if !has_name {
+        db.execute_batch("ALTER TABLE jobs ADD COLUMN name TEXT")?;
+    }
+    // Audio-only ('audio') versus full video ('video'); default keeps old data as video.
+    let has_kind: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='kind'")?.exists([])?;
+    if !has_kind {
+        db.execute_batch("ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'video'")?;
+    }
+    Ok(())
+}
+
 impl Engine {
     fn open(settings: &Settings) -> Result<Self, String> {
         let locale: Value = serde_json::from_str(LOCALE).map_err(|_| engine_error("locale"))?;
@@ -182,21 +209,7 @@ impl Engine {
         let db = Connection::open(settings.state.join("downloads.sqlite3")).map_err(|_| engine_error("state_unwritable"))?;
         db.busy_timeout(Duration::from_secs(10)).map_err(|_| engine_error("state_unwritable"))?;
         let setup = || -> rusqlite::Result<()> {
-            db.execute_batch(
-                "CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL, host TEXT NOT NULL,
-                    status TEXT NOT NULL, error TEXT, files TEXT NOT NULL DEFAULT '[]'
-                 );",
-            )?;
-            let has_folder: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='folder'")?.exists([])?;
-            if !has_folder {
-                db.execute_batch("ALTER TABLE jobs ADD COLUMN folder TEXT")?;
-            }
-            // File name chosen when the download was added (otherwise the video title).
-            let has_name: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='name'")?.exists([])?;
-            if !has_name {
-                db.execute_batch("ALTER TABLE jobs ADD COLUMN name TEXT")?;
-            }
+            migrate_jobs(&db)?;
             let existing: bool = db.prepare("SELECT 1 FROM sqlite_master WHERE name='folders'")?.exists([])?;
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY COLLATE NOCASE);
@@ -760,5 +773,38 @@ mod tests {
         assert_eq!(failure_reason(&["ERROR: This video is DRM protected".into()]), "protected");
         assert_eq!(failure_reason(&["ERROR: Unsupported URL: x".into()]), "unsupported");
         assert_eq!(failure_reason(&[]), "download_failed");
+    }
+
+    #[test]
+    fn migration_adds_kind_defaulting_to_video() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        migrate_jobs(&db).unwrap();
+        let has_kind: bool = db
+            .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='kind'")
+            .unwrap()
+            .exists([])
+            .unwrap();
+        assert!(has_kind, "jobs should have a kind column after migration");
+        db.execute("INSERT INTO jobs(id,url,title,host,status) VALUES('a','u','t','h','queued')", [])
+            .unwrap();
+        let kind: String = db.query_row("SELECT kind FROM jobs WHERE id='a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "video");
+    }
+
+    #[test]
+    fn migration_is_idempotent_and_backfills_old_rows() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        // A jobs table from before the kind column, holding an existing row.
+        db.execute_batch(
+            "CREATE TABLE jobs (id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
+             host TEXT NOT NULL, status TEXT NOT NULL, error TEXT, files TEXT NOT NULL DEFAULT '[]');",
+        )
+        .unwrap();
+        db.execute("INSERT INTO jobs(id,url,title,host,status) VALUES('old','u','t','h','done')", [])
+            .unwrap();
+        migrate_jobs(&db).unwrap();
+        migrate_jobs(&db).unwrap();
+        let kind: String = db.query_row("SELECT kind FROM jobs WHERE id='old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kind, "video");
     }
 }
