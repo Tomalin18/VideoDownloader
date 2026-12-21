@@ -30,6 +30,24 @@ fn open_shared(window: &tauri::WebviewWindow, link: &tauri::Url) {
     }
 }
 
+/// Remembers each host page the app opens, so the share sheet can send to it directly.
+fn remember_host(url: &tauri::Url) {
+    if url.scheme() != "https" {
+        return;
+    }
+    // `ShareBridge.swift` in the app target shares the host and its device cookie with the
+    // share extension. Looked up at run time: the Rust library is also linked on its own.
+    #[cfg(target_os = "ios")]
+    unsafe {
+        type Remember = unsafe extern "C" fn(*const std::os::raw::c_char);
+        let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"reelden_share_remember".as_ptr());
+        if let (false, Ok(origin)) = (symbol.is_null(), std::ffi::CString::new(url.origin().ascii_serialization())) {
+            // SAFETY: the symbol is the Swift function above; it copies the string before returning.
+            std::mem::transmute::<*mut std::ffi::c_void, Remember>(symbol)(origin.as_ptr());
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -46,7 +64,11 @@ pub fn run() {
             let url = tauri::WebviewUrl::App(start.into());
             // Matches the dark pages so no light strip shows under the home indicator.
             let mut window = tauri::WebviewWindowBuilder::new(app, "main", url)
-                .background_color(tauri::window::Color(9, 9, 11, 255));
+                .background_color(tauri::window::Color(9, 9, 11, 255))
+                .on_navigation(|url| {
+                    remember_host(url);
+                    true
+                });
             #[cfg(desktop)]
             {
                 window = window.title("Reelden").inner_size(420.0, 820.0);

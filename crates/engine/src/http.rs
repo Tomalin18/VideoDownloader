@@ -49,7 +49,7 @@ pub fn router(engine: Shared) -> Router {
         .route("/api/labels", get(labels))
         .route("/api/jobs", get(list_jobs).post(add_jobs))
         .route("/api/jobs/{job_id}/{action}", post(change_job))
-        .route("/api/folders", post(add_folder))
+        .route("/api/folders", get(list_folders).post(add_folder))
         .route("/files/{job_id}/{position}", get(download_file))
         .route("/watch/{job_id}/{position}", get(watch))
         .route("/stream/{job_id}/{position}", get(stream))
@@ -315,6 +315,19 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
         "free": free, "total": total, "low": free < crate::LOW_FREE, "full": free < crate::MIN_FREE,
     }));
     Json(json!({ "jobs": jobs, "folders": folders, "disk": mounted, "space": space })).into_response()
+}
+
+/// Folder choices for quick-add clients such as the iPhone share sheet.
+async fn list_folders(State(engine): State<Shared>) -> Response {
+    let folders: Vec<String> = {
+        let db = engine.db.lock().unwrap();
+        let mut statement = db.prepare("SELECT name FROM folders ORDER BY name COLLATE NOCASE").unwrap();
+        statement.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    };
+    Json(json!({
+        "folders": folders, "categories": engine.layout.categories, "unfiled": engine.unfiled(),
+        "disk": engine.layout.disk_ready(),
+    })).into_response()
 }
 
 async fn add_folder(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
