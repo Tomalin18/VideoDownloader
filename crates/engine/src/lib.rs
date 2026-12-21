@@ -147,6 +147,12 @@ fn engine_error(code: &str) -> String {
     code.to_string()
 }
 
+/// Whether a job's stored kind means an audio-only download. Only the exact
+/// 'audio' value qualifies, so legacy or unknown values stay normal videos.
+fn wants_audio(kind: &str) -> bool {
+    kind == "audio"
+}
+
 /// Creates the `jobs` table and brings it up to the current columns, idempotently.
 /// `kind` is 'video' for a normal download or 'audio' for an audio-only one;
 /// existing rows (and any job added by an older client) default to 'video'.
@@ -402,9 +408,9 @@ impl Engine {
             }
             let job = {
                 let db = self.db.lock().unwrap();
-                let job: Option<(String, String, Option<String>, Option<String>)> = db
-                    .query_row("SELECT id,url,folder,name FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                let job: Option<(String, String, Option<String>, Option<String>, String)> = db
+                    .query_row("SELECT id,url,folder,name,kind FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                     })
                     .optional()
                     .ok()
@@ -416,13 +422,13 @@ impl Engine {
                 job
             };
             match job {
-                Some((id, url, folder, name)) => self.run(&id, &url, folder, name),
+                Some((id, url, folder, name, kind)) => self.run(&id, &url, folder, name, wants_audio(&kind)),
                 None => std::thread::sleep(Duration::from_millis(500)),
             }
         }
     }
 
-    fn run(self: &Arc<Self>, job_id: &str, url: &str, folder: Option<String>, name: Option<String>) {
+    fn run(self: &Arc<Self>, job_id: &str, url: &str, folder: Option<String>, name: Option<String>, audio: bool) {
         let directory = self.layout.root.join(job_id);
         let folder = folder.unwrap_or_else(|| self.unfiled().to_string());
         let mut error = "download_failed";
@@ -447,7 +453,7 @@ impl Engine {
             }
             let mut errors: Vec<String> = Vec::new();
             let resolved_dir = files::resolve(&directory);
-            let success = download::download(&self.tools, url, name.as_deref(), &directory, false, &control, &mut |line| {
+            let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, &control, &mut |line| {
                 if let Some(current) = read_progress(line) {
                     self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
                 } else if let Some(path) = line.strip_prefix("已下載：") {
@@ -806,5 +812,14 @@ mod tests {
         migrate_jobs(&db).unwrap();
         let kind: String = db.query_row("SELECT kind FROM jobs WHERE id='old'", [], |r| r.get(0)).unwrap();
         assert_eq!(kind, "video");
+    }
+
+    #[test]
+    fn only_the_audio_kind_requests_audio_download() {
+        assert!(wants_audio("audio"));
+        assert!(!wants_audio("video"));
+        assert!(!wants_audio(""));
+        // Any unexpected/legacy value stays a normal video download.
+        assert!(!wants_audio("AUDIO"));
     }
 }
