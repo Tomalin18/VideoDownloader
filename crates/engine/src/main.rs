@@ -49,6 +49,7 @@ fn serve() -> ExitCode {
 fn download_cli(args: &[String]) -> ExitCode {
     let mut directory = PathBuf::from(std::env::var("VIDEO_VOLUME").unwrap_or_else(|_| "/Volumes/TomaSSD".into())).join("Videos");
     let mut urls = Vec::new();
+    let mut audio = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -56,6 +57,7 @@ fn download_cli(args: &[String]) -> ExitCode {
                 Some(dir) => directory = PathBuf::from(dir),
                 None => return usage(),
             },
+            "-x" | "--audio" => audio = true,
             "-h" | "--help" => return usage(),
             url => urls.push(url.to_string()),
         }
@@ -71,7 +73,7 @@ fn download_cli(args: &[String]) -> ExitCode {
             eprintln!("請提供有效的 HTTP 或 HTTPS 網址。");
             return ExitCode::from(2);
         }
-        ok &= download::download(&tools, &url, None, &directory, &control, &mut |line| println!("{line}"));
+        ok &= download::download(&tools, &url, None, &directory, audio, &control, &mut |line| println!("{line}"));
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
@@ -111,7 +113,7 @@ fn owner_link() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("用法：video-engine [download [-o 儲存資料夾] 網址… | owner-link]");
+    eprintln!("用法：video-engine [download [-o 儲存資料夾] [-x|--audio 只下載音訊] 網址… | owner-link]");
     ExitCode::from(2)
 }
 

@@ -51,6 +51,19 @@ fn is_video(name: &str) -> bool {
     Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_lowercase().as_str()))
 }
 
+/// Job kind for a file found on disk: `video` for video containers, `audio` for
+/// the directly-playable audio containers (m4a/mp3/aac), or `None` for anything
+/// else. Audio has no transcode path, so only playable audio types are adopted.
+fn import_kind(name: &str) -> Option<&'static str> {
+    if is_video(name) {
+        Some("video")
+    } else if crate::files::audio_type(Path::new(name)).is_some() {
+        Some("audio")
+    } else {
+        None
+    }
+}
+
 impl Engine {
     pub(crate) fn syncer(self: &Arc<Self>) {
         let mut pending = Pending::default();
@@ -82,7 +95,7 @@ impl Engine {
                     .filter_map(|file| {
                         let name = file.file_name().to_str()?.to_string();
                         let metadata = file.metadata().ok()?;
-                        (metadata.is_file() && is_video(&name)).then_some((name, metadata.len()))
+                        (metadata.is_file() && import_kind(&name).is_some()).then_some((name, metadata.len()))
                     })
                     .collect();
                 snapshot.folders.push((category.clone(), name, videos));
@@ -241,9 +254,10 @@ impl Engine {
                     continue;
                 }
                 let title = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name).to_string();
+                let kind = import_kind(name).unwrap_or("video");
                 let _ = db.execute(
-                    "INSERT INTO jobs(id,url,title,host,status,folder,files) VALUES(?1,'',?2,'','done',?3,?4)",
-                    params![devices::token(16), title, folder, serde_json::to_string(&[name]).unwrap_or_default()],
+                    "INSERT INTO jobs(id,url,title,host,status,folder,files,kind) VALUES(?1,'',?2,'','done',?3,?4,?5)",
+                    params![devices::token(16), title, folder, serde_json::to_string(&[name]).unwrap_or_default(), kind],
                 );
             }
         }
@@ -262,6 +276,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::OptionalExtension;
 
     #[test]
     fn decomposed_kana_match_composed() {
@@ -272,5 +287,116 @@ mod tests {
         assert_ne!(key("ハ\u{3099}"), key("パ"));
         assert_eq!(key("Anime"), key("anime"));
         assert_eq!(key("Cafe\u{301}"), key("Café"));
+    }
+
+    #[test]
+    fn import_kind_classifies_by_extension() {
+        assert_eq!(import_kind("clip.mp4"), Some("video"));
+        assert_eq!(import_kind("movie.MKV"), Some("video"), "case-insensitive video");
+        assert_eq!(import_kind("song.m4a"), Some("audio"));
+        assert_eq!(import_kind("track.MP3"), Some("audio"), "case-insensitive audio");
+        assert_eq!(import_kind("sound.aac"), Some("audio"));
+        assert_eq!(import_kind("cover.jpg"), None, "non-media is not adopted");
+        assert_eq!(import_kind("flac-not-supported.flac"), None, "only playable audio is adopted");
+        assert_eq!(import_kind("noext"), None);
+    }
+
+    /// Removes the throwaway dirs when the test ends.
+    struct TempDirs {
+        state: PathBuf,
+        library: PathBuf,
+    }
+
+    impl Drop for TempDirs {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.state);
+            let _ = fs::remove_dir_all(&self.library);
+        }
+    }
+
+    fn test_engine() -> (Arc<Engine>, TempDirs) {
+        let tag = devices::token(8);
+        let state = std::env::temp_dir().join(format!("reelden-sync-state-{tag}"));
+        let library = std::env::temp_dir().join(format!("reelden-sync-lib-{tag}"));
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&library).unwrap();
+        let settings = crate::Settings {
+            library: Some(library.clone()),
+            volume: library.clone(),
+            state: state.clone(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            peers: vec!["127.0.0.1".into()],
+            hosts: None,
+            public_url: None,
+            extra_origins: Vec::new(),
+            trusted_proxy: None,
+            detector: None,
+        };
+        (Arc::new(Engine::open(&settings).unwrap()), TempDirs { state, library })
+    }
+
+    /// An audio file dropped into the library by hand is imported as an audio job,
+    /// so it plays as audio and is not queued for a (pointless) video transcode.
+    #[test]
+    fn manually_added_audio_is_imported_with_audio_kind() {
+        let (engine, _dirs) = test_engine();
+        let mut pending = Pending::default();
+        // First pass creates the category and default folder directories.
+        engine.sync_library(&mut pending);
+        let folder = engine.unfiled();
+        let dir = engine.layout.safe_folder(&folder).unwrap();
+        assert!(dir.is_dir(), "the default folder should be created on disk");
+        fs::write(dir.join("song.mp3"), b"not-a-real-mp3-but-has-the-extension").unwrap();
+        // A file is adopted once its size holds steady across two passes.
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        let kind: Option<String> = engine.db.lock().unwrap()
+            .query_row("SELECT kind FROM jobs WHERE files LIKE '%song.mp3%'", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(kind.as_deref(), Some("audio"), "a hand-added mp3 must be stored as an audio job");
+    }
+
+    /// A file is adopted only after its size is stable for a pass, and exactly
+    /// once — later passes must not create duplicate jobs for the same file.
+    #[test]
+    fn audio_import_requires_a_stable_size_and_happens_once() {
+        let (engine, _dirs) = test_engine();
+        let mut pending = Pending::default();
+        engine.sync_library(&mut pending); // create the folders on disk
+        let dir = engine.layout.safe_folder(&engine.unfiled()).unwrap();
+        fs::write(dir.join("track.mp3"), b"some-audio-bytes").unwrap();
+        let count = || {
+            engine.db.lock().unwrap()
+                .query_row("SELECT count(*) FROM jobs WHERE files LIKE '%track.mp3%'", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        engine.sync_library(&mut pending); // first sight: size recorded, not imported yet
+        assert_eq!(count(), 0, "a freshly seen file is not imported until its size holds steady");
+        engine.sync_library(&mut pending); // size steady: imported
+        assert_eq!(count(), 1);
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        assert_eq!(count(), 1, "an already-imported file is not adopted a second time");
+    }
+
+    /// A zero-length file is adopted the same way a zero-length video would be
+    /// (its size is trivially stable). This asserts only the record and its kind,
+    /// not that an empty file can actually play.
+    #[test]
+    fn zero_length_audio_is_adopted_like_any_file() {
+        let (engine, _dirs) = test_engine();
+        let mut pending = Pending::default();
+        engine.sync_library(&mut pending);
+        let dir = engine.layout.safe_folder(&engine.unfiled()).unwrap();
+        fs::write(dir.join("empty.m4a"), b"").unwrap();
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        let kind: Option<String> = engine.db.lock().unwrap()
+            .query_row("SELECT kind FROM jobs WHERE files LIKE '%empty.m4a%'", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(kind.as_deref(), Some("audio"), "a zero-length m4a is adopted as an audio job, like any file");
     }
 }
