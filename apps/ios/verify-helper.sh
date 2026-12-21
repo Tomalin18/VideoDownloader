@@ -41,10 +41,29 @@ if [ ! -f "$plist" ]; then
   exit 1
 fi
 
+# A matching Info.plist version is not enough: the bundle must actually carry a
+# runnable binary. A helper whose Mach-O is missing or not executable is as
+# broken as a stale one (and is the same class of silent packaging failure this
+# guard exists to catch), so validate CFBundleExecutable -> Contents/MacOS/<exe>.
+exe=$(/usr/libexec/PlistBuddy -c "Print CFBundleExecutable" "$plist" 2>/dev/null || true)
+if [ -z "$exe" ]; then
+  echo "verify-helper: helper Info.plist has no CFBundleExecutable — malformed helper." >&2
+  exit 1
+fi
+binary="$helper/Contents/MacOS/$exe"
+if [ ! -f "$binary" ]; then
+  echo "verify-helper: helper binary '$binary' is missing — run apps/ios/mac-build.sh." >&2
+  exit 1
+fi
+if [ ! -x "$binary" ]; then
+  echo "verify-helper: helper binary '$binary' is not executable — broken helper." >&2
+  exit 1
+fi
+
 got=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$plist" 2>/dev/null || true)
 if [ "$got" != "$expected" ]; then
   echo "verify-helper: helper version '$got' != workspace version '$expected' — stale helper; run apps/ios/mac-build.sh." >&2
   exit 1
 fi
 
-echo "verify-helper: helper version '$got' matches the workspace."
+echo "verify-helper: helper $exe version '$got' matches the workspace and is executable."

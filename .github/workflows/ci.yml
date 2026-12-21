@@ -53,6 +53,7 @@ jobs:
   # tauri.mac-helper.conf.json). macOS-only: the test builds a .app with PlistBuddy.
   packaging-guard:
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: verify-helper staleness guard
