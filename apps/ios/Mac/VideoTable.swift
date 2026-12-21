@@ -18,8 +18,15 @@ struct VideoTable: View {
     @State private var preparing = false
     @State private var failure: String?
 
+    /// Row order by id, so the glow ring's layout order is an O(1) lookup instead of
+    /// a linear `firstIndex` per cell.
+    private var order: [Video.ID: Int] {
+        Dictionary(videos.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
     var body: some View {
-        Table(videos, selection: $selection) {
+        let order = order
+        return Table(videos, selection: $selection) {
             TableColumn("mac.column.name") { video in
                 HStack(spacing: 12) {
                     Thumbnail(video: video)
@@ -28,6 +35,11 @@ struct VideoTable: View {
                             if let fraction = video.fraction, !video.isFinished { WatchBar(fraction: fraction) }
                         }
                         .clipShape(.rect(cornerRadius: 5))
+                        // Thin ring on the thumbnail only (no glow); the status column
+                        // keeps the "preparing" text.
+                        .preparingGlow(active: !video.isPlayable, cornerRadius: 5, id: video.id,
+                                       order: order[video.id] ?? 0,
+                                       lineWidth: 1.5, glow: false)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(video.title).font(.body.weight(.medium)).lineLimit(2)
                         if showFolder {
@@ -142,7 +154,7 @@ struct WatchState: View {
         } else if let watched = video.watched, video.resume != nil {
             Text("mac.left \(max(1, Int((watched.duration - watched.seconds) / 60)))").foregroundStyle(Theme.secondary)
         } else if !video.isPlayable {
-            Text("library.preparing").foregroundStyle(Theme.secondary)
+            Text("library.preparing").foregroundStyle(Theme.accent.opacity(0.9))
         }
     }
 }

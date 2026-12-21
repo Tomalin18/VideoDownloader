@@ -39,8 +39,8 @@ struct HomeView: View {
             Text(title).font(.title3.bold()).padding(.horizontal)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(videos) { video in
-                        PlayButton(video: video) { VideoCard(video: video) }
+                    ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
+                        PlayButton(video: video) { VideoCard(video: video, order: index) }
                     }
                 }
                 .padding(.horizontal)

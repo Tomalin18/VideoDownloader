@@ -374,3 +374,80 @@ body.audio .watch-page video { grid-row: 2; aspect-ratio: auto; height: auto; ma
 #search-results .job-thumb::after, #search-results .status { display: none; }
 
 .count.warn { color: var(--danger, #f87171); }
+
+/* ---------- "Preparing" glow ring (shared look with the native apps) ----------
+   While the host is still preparing a playable copy (!playable), a comet runs
+   around the card/row like a snake: 2.4s/lap, a 30% (108°) tail fading up to the
+   head, a head-only outer glow. The ring is a decorative, aria-hidden element.
+   Light-mode values (head #c77f12, track .22, no glow) are noted for a future
+   light theme; the web is dark-only today. 1px = 1 CSS px as the native 1pt. */
+@property --glow-angle { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+
+#library .job.preparing, #search-results .job.preparing { position: relative; border-radius: 12px; }
+.poster.preparing .poster-art { position: relative; }
+
+/* Fallback that works everywhere: a plain static ring drawn as a border. Browsers
+   without the double-mask composite (needed to carve a border-only ring from a
+   filled box) keep just this — never a filled block or gradient slab. */
+.glow-ring {
+  position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 2;
+  border: 2px solid rgba(242, 185, 94, .5);
+}
+
+/* Upgrade to the animated ring only where mask-composite is supported. Everything
+   that relies on the carved band (track, comet, static/paused, reduce-motion
+   breath) lives inside, so unsupported browsers degrade to the static border. */
+@supports ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+  .glow-ring {
+    border: 0; padding: 2px;                 /* ring thickness */
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    background: rgba(242, 185, 94, .16);     /* static base track */
+  }
+  .glow-ring::after {
+    content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 2px;
+    --glow-angle: 0deg;                      /* normal initial value if @property is absent */
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask-composite: exclude;
+    /* The comet: a 108° tail fading from transparent up to the bright head, then
+       cut off sharply; it sweeps clockwise from the head angle. */
+    background: conic-gradient(from calc(var(--glow-angle) - 108deg),
+      rgba(242, 185, 94, 0) 0deg,
+      rgba(242, 185, 94, 1) 108deg,
+      rgba(242, 185, 94, 0) 108deg 360deg);
+    filter: drop-shadow(0 0 6px rgba(242, 185, 94, .25));
+    animation: glow-spin 2.4s linear infinite;
+    animation-delay: var(--glow-delay, 0s);
+  }
+  @keyframes glow-spin { to { --glow-angle: 360deg; } }
+
+  /* Past the 6-cap, or paused (offscreen / tab hidden): a plain static ring. */
+  .glow-ring.is-static, .glow-ring.is-paused { background: rgba(242, 185, 94, .5); }
+  .glow-ring.is-static::after, .glow-ring.is-paused::after { display: none; }
+
+  /* Animating the comet's angle needs the @property-registered --glow-angle;
+     without the CSS Properties & Values API the angle can't transition and the
+     comet would freeze mid-sweep. app.js adds .no-glow-anim to <html> when that
+     API is missing, so those browsers fall back to the full static ring (spec:
+     unsupported → static ring) instead of a stuck comet. Reduce-motion breathing
+     below animates opacity, which needs no @property, so it is left untouched. */
+  .no-glow-anim .glow-ring { background: var(--accent); opacity: .5; }
+  .no-glow-anim .glow-ring::after { display: none; }
+
+  @media (prefers-reduced-motion: reduce) {
+    /* Opacity-only breath, no motion. Only an eligible, visible ring breathes;
+       past the cap or paused stays static — overrides the global animation kill. */
+    .glow-ring::after { display: none; }
+    .glow-ring { background: var(--accent); opacity: 1; animation: glow-breathe 3s ease-in-out infinite !important; }
+    .glow-ring.is-static, .glow-ring.is-paused { background: var(--accent); opacity: .5; animation: none !important; }
+  }
+}
+@keyframes glow-breathe { 0%, 100% { opacity: .35; } 50% { opacity: .65; } }
+
+/* The visible "preparing" text keeps its place and turns accent (ring is decorative). */
+.poster.preparing .poster-meta { color: var(--accent); }
+.job-prep-tag { display: inline-flex; width: fit-content; margin-top: 4px; font-size: .72rem; font-weight: 600; letter-spacing: .02em; color: var(--accent); }

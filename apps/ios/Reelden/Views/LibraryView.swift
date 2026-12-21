@@ -48,8 +48,8 @@ struct LibraryView: View {
                 if results.isEmpty {
                     Text("library.no_results").foregroundStyle(Theme.secondary)
                 }
-                ForEach(results) { video in
-                    PlayButton(video: video) { VideoRow(video: video, showFolder: true) }
+                ForEach(Array(results.enumerated()), id: \.element.id) { index, video in
+                    PlayButton(video: video) { VideoRow(video: video, showFolder: true, order: index) }
                 }
             }
         }
@@ -127,8 +127,8 @@ struct FolderView: View {
             if videos.isEmpty {
                 Text("library.empty_folder").foregroundStyle(Theme.secondary)
             }
-            ForEach(videos) { video in
-                PlayButton(video: video) { VideoRow(video: video) }.tag(video.id)
+            ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
+                PlayButton(video: video) { VideoRow(video: video, order: index) }.tag(video.id)
             }
         }
         .environment(\.editMode, $editMode)

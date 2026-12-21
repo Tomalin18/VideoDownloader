@@ -7,15 +7,19 @@ import SwiftUI
 @main
 struct ReeldenMacApp: App {
     @State private var model = AppModel()
+    @State private var glow = GlowClock()
+    @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         Window(Text(verbatim: "Reelden"), id: "library") {
             MacRootView()
                 .environment(model)
+                .environment(\.glowClock, glow)
                 .frame(minWidth: 880, minHeight: 560)
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
                 .task { model.startPolling() }
+                .onChange(of: phase) { _, phase in glow.scenePaused = phase != .active }
         }
         .defaultSize(width: 1180, height: 760)
         .commands { LibraryCommands() }
