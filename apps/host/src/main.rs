@@ -311,6 +311,9 @@ fn copy_text(text: String) -> CommandResult<()> {
     Ok(())
 }
 
+/// Passed by the login item so a start at login stays quietly in the menu bar.
+const HIDDEN_FLAG: &str = "--hidden";
+
 fn show_window(app: &AppHandle, kind: &str) -> CommandResult<()> {
     let (width, height) = match kind {
         "setup" => (560.0, 640.0),
@@ -426,7 +429,7 @@ fn main() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().pubkey(key).build());
     }
     let app = builder
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec![HIDDEN_FLAG])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
@@ -453,9 +456,14 @@ fn main() {
             if !cfg!(debug_assertions) && std::env::var_os("VIDEO_STATE").is_none() && !marker.exists() {
                 let _ = app.autolaunch().enable();
                 let _ = std::fs::write(&marker, b"");
+            } else if app.autolaunch().is_enabled().unwrap_or(false) {
+                // Rewrites login items made before HIDDEN_FLAG existed.
+                let _ = app.autolaunch().enable();
             }
             build_tray(app.handle())?;
-            if !saved.is_complete() {
+            // Opened by hand: show the window. Started at login: stay in the menu bar.
+            let at_login = std::env::args().any(|arg| arg == HIDDEN_FLAG);
+            if !saved.is_complete() || !at_login {
                 let _ = show_window(app.handle(), "setup");
             }
             tauri::async_runtime::spawn(renew_license(app.handle().clone()));
@@ -478,6 +486,9 @@ fn main() {
         // Closing every window keeps the app in the menu bar / tray.
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         RunEvent::Exit => app.state::<Host>().engine.shutdown(),
+        // Opening the app again (Finder, Launchpad, Dock) brings its window back.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => { let _ = show_window(app, "setup"); }
         _ => {}
     });
 }
