@@ -3,6 +3,10 @@ on:
   push:
   pull_request:
 
+# CI only reads the repository; no job pushes or publishes.
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -29,6 +33,7 @@ jobs:
   # Xcode tests that `cargo test` does not run, so the guard needs its own macOS job.
   mac-library-tests:
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: xcodegen
