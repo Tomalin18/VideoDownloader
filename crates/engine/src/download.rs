@@ -297,6 +297,10 @@ mod tests {
             "audio mode prefers the copyable m4a stream but must fall back to `best` so audio can be \
              extracted from muxed-only sources (mp4 h264+aac) that expose no audio-only format"
         );
+        assert!(
+            audio.windows(2).any(|w| w == ["--audio-quality", "0"]),
+            "audio extraction pins the highest quality (0)"
+        );
         assert!(format_flags(false).is_empty(), "video mode adds no format/extract flags");
     }
 

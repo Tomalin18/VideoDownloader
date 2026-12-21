@@ -1053,37 +1053,58 @@ mod tests {
         Extension(Context { device: None, origin: "https://127.0.0.1".into(), token: None })
     }
 
-    /// P1-b: audio has no transcoded variants, so a `?q=compat` request (sent by
-    /// older iPhone builds that always ask by quality) must serve the original
-    /// m4a rather than 404.
+    /// Registers an active device in the engine's device store and returns a
+    /// Context carrying it, so `media()`'s per-stream device check passes and the
+    /// body actually streams (an absent/unknown device breaks the stream at once,
+    /// leaving the body empty, which is why byte assertions need a real device).
+    fn context_with_device(state: &std::path::Path) -> Extension<Context> {
+        let now = devices::now();
+        let id = devices::token(16);
+        let conn = rusqlite::Connection::open(state.join("devices.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO devices(id,name,role,token_hash,created_at,expires_at) VALUES(?1,'test','owner',?2,?3,?4)",
+            params![id, devices::token(16), now, now + 100_000],
+        ).unwrap();
+        let device = Device { id, name: "test".into(), role: "owner".into(), created_at: None, expires_at: now + 100_000 };
+        Extension(Context { device: Some(device), origin: "https://127.0.0.1".into(), token: None })
+    }
+
+    async fn body_bytes(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap().to_vec()
+    }
+
+    /// P1-b: audio has no transcoded variants, so a `?q=compat` request must serve
+    /// the original m4a (correct bytes, correct mime) rather than 404.
     #[tokio::test]
     async fn audio_quality_request_serves_the_original() {
-        let (engine, id, _dirs) = engine_with_file("song.m4a", "audio", b"fake-m4a-bytes");
+        let (engine, id, dirs) = engine_with_file("song.m4a", "audio", b"fake-m4a-bytes");
         let response = stream(
-            State(engine), context(), Params((id, "0".into())),
+            State(engine), context_with_device(&dirs.state), Params((id, "0".into())),
             Query(StreamQuery { q: Some("compat".into()) }), HeaderMap::new(),
         ).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
+        assert_eq!(body_bytes(response).await, b"fake-m4a-bytes".to_vec());
     }
 
-    /// Audio streaming must honour byte ranges so seeking works (206 Partial Content).
+    /// Audio streaming honours byte ranges (206 + Content-Range + the ranged bytes).
     #[tokio::test]
     async fn audio_stream_supports_range() {
-        let (engine, id, _dirs) = engine_with_file("song.m4a", "audio", b"0123456789");
+        let (engine, id, dirs) = engine_with_file("song.m4a", "audio", b"0123456789");
         let mut headers = HeaderMap::new();
         headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
         let response = stream(
-            State(engine), context(), Params((id, "0".into())),
+            State(engine), context_with_device(&dirs.state), Params((id, "0".into())),
             Query(StreamQuery { q: None }), headers,
         ).await;
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
         assert_eq!(response.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 0-3/10");
+        assert_eq!(body_bytes(response).await, b"0123".to_vec());
     }
 
-    /// The audio fallback must stay scoped to audio: a video whose compat copy is
-    /// not prepared still 404s on `?q=compat` (the client should check variants).
+    /// The audio fallback stays scoped to audio: a video whose compat copy is not
+    /// prepared still 404s on `?q=compat` (the client should check variants).
     #[tokio::test]
     async fn video_quality_request_without_variant_still_404s() {
         let (engine, id, _dirs) = engine_with_file("clip.webm", "video", b"fake-webm-bytes");
@@ -1092,6 +1113,55 @@ mod tests {
             Query(StreamQuery { q: Some("compat".into()) }), HeaderMap::new(),
         ).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// mp3 and aac stream with their own MIME type and bytes, not octet-stream.
+    #[tokio::test]
+    async fn audio_mime_types_for_mp3_and_aac() {
+        for (name, mime) in [("song.mp3", "audio/mpeg"), ("song.aac", "audio/aac")] {
+            let (engine, id, dirs) = engine_with_file(name, "audio", b"xyz");
+            let response = stream(
+                State(engine), context_with_device(&dirs.state), Params((id, "0".into())),
+                Query(StreamQuery { q: None }), HeaderMap::new(),
+            ).await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), mime, "{name}");
+            assert_eq!(body_bytes(response).await, b"xyz".to_vec(), "{name}");
+        }
+    }
+
+    /// A quality request combined with a Range still serves a ranged slice of the
+    /// original audio (206 + Content-Range), i.e. the fallback composes with ranges.
+    #[tokio::test]
+    async fn audio_quality_request_honours_range() {
+        let (engine, id, dirs) = engine_with_file("song.m4a", "audio", b"0123456789");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=2-5"));
+        let response = stream(
+            State(engine), context_with_device(&dirs.state), Params((id, "0".into())),
+            Query(StreamQuery { q: Some("compat".into()) }), headers,
+        ).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 2-5/10");
+        assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
+        assert_eq!(body_bytes(response).await, b"2345".to_vec());
+    }
+
+    /// `q` is only ever matched against the compat/compact whitelist (Variant::parse);
+    /// a path-like value cannot select a file. For audio it falls through to the
+    /// original and never reaches another path.
+    #[tokio::test]
+    async fn audio_quality_injection_is_ignored() {
+        let (engine, id, dirs) = engine_with_file("song.m4a", "audio", b"fake-m4a-bytes");
+        for q in ["compat/..", "../../etc/passwd", "compat/../../secret", "%2e%2e"] {
+            let response = stream(
+                State(engine.clone()), context_with_device(&dirs.state), Params((id.clone(), "0".into())),
+                Query(StreamQuery { q: Some(q.into()) }), HeaderMap::new(),
+            ).await;
+            assert_eq!(response.status(), StatusCode::OK, "{q}");
+            assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4", "{q}");
+            assert_eq!(body_bytes(response).await, b"fake-m4a-bytes".to_vec(), "{q}");
+        }
     }
 }
 

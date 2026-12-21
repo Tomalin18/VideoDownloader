@@ -357,4 +357,46 @@ mod tests {
             .unwrap();
         assert_eq!(kind.as_deref(), Some("audio"), "a hand-added mp3 must be stored as an audio job");
     }
+
+    /// A file is adopted only after its size is stable for a pass, and exactly
+    /// once — later passes must not create duplicate jobs for the same file.
+    #[test]
+    fn audio_import_requires_a_stable_size_and_happens_once() {
+        let (engine, _dirs) = test_engine();
+        let mut pending = Pending::default();
+        engine.sync_library(&mut pending); // create the folders on disk
+        let dir = engine.layout.safe_folder(&engine.unfiled()).unwrap();
+        fs::write(dir.join("track.mp3"), b"some-audio-bytes").unwrap();
+        let count = || {
+            engine.db.lock().unwrap()
+                .query_row("SELECT count(*) FROM jobs WHERE files LIKE '%track.mp3%'", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        engine.sync_library(&mut pending); // first sight: size recorded, not imported yet
+        assert_eq!(count(), 0, "a freshly seen file is not imported until its size holds steady");
+        engine.sync_library(&mut pending); // size steady: imported
+        assert_eq!(count(), 1);
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        assert_eq!(count(), 1, "an already-imported file is not adopted a second time");
+    }
+
+    /// A zero-length file is adopted the same way a zero-length video would be
+    /// (its size is trivially stable). This asserts only the record and its kind,
+    /// not that an empty file can actually play.
+    #[test]
+    fn zero_length_audio_is_adopted_like_any_file() {
+        let (engine, _dirs) = test_engine();
+        let mut pending = Pending::default();
+        engine.sync_library(&mut pending);
+        let dir = engine.layout.safe_folder(&engine.unfiled()).unwrap();
+        fs::write(dir.join("empty.m4a"), b"").unwrap();
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        let kind: Option<String> = engine.db.lock().unwrap()
+            .query_row("SELECT kind FROM jobs WHERE files LIKE '%empty.m4a%'", [], |r| r.get(0))
+            .optional()
+            .unwrap();
+        assert_eq!(kind.as_deref(), Some("audio"), "a zero-length m4a is adopted as an audio job, like any file");
+    }
 }
