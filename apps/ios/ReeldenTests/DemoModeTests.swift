@@ -11,8 +11,12 @@ final class DemoModeTests: XCTestCase {
 
     override func setUp() {
         super.setUp()
-        // Clear the shared demo inbox so the app-group drain tests are hermetic.
-        SharedStore.defaults.removeObject(forKey: Demo.Shared.inbox)
+        // Clear the per-file share inbox so the drain tests are hermetic.
+        if let dir = Demo.inboxDirectory() {
+            for file in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
         backend = DemoBackend()
     }
 
@@ -145,13 +149,66 @@ final class DemoModeTests: XCTestCase {
 
     func testRenameCategoryMovesVideosWithNoOrphans() async throws {
         let scenery = await sceneryFolder()
+        // This is the default category (it holds the unfiled folder), reachable from
+        // the category menu, so renaming it must carry unfiled and leave no orphans.
         let category = scenery.components(separatedBy: "/").first!
         let before = await backend.jobList().jobs.filter { $0.folder.hasPrefix(category + "/") }.count
         XCTAssertGreaterThan(before, 0)
         try await backend.renameCategory(category, to: "封面")
-        let list = await backend.jobList()
-        XCTAssertFalse(list.jobs.contains { $0.folder.hasPrefix(category + "/") }, "no video should keep the old category prefix")
-        XCTAssertEqual(list.jobs.filter { $0.folder.hasPrefix("封面/") }.count, before)
+        let list = await backend.folderList()
+        let jobs = await backend.jobList().jobs
+        XCTAssertFalse(jobs.contains { $0.folder.hasPrefix(category + "/") }, "no video should keep the old category prefix")
+        XCTAssertEqual(jobs.filter { $0.folder.hasPrefix("封面/") }.count, before)
+
+        // P2-1: the default folder must still exist after its category is renamed.
+        XCTAssertTrue(list.folders.contains(list.unfiled), "unfiled must point at an existing folder after the rename")
+        XCTAssertTrue(list.unfiled.hasPrefix("封面/"), "unfiled should have moved into the renamed category")
+        // P2-2: renaming must not create duplicate folder/category identifiers.
+        XCTAssertEqual(Set(list.folders).count, list.folders.count, "no duplicate folders")
+        XCTAssertEqual(Set(list.categories).count, list.categories.count, "no duplicate categories")
+        // A later "add to default" must land in a real folder, not an orphan.
+        await backend.add(url: "https://example.com/x", folder: list.unfiled, name: "之後新增")
+        let after = await backend.jobList()
+        let added = after.jobs.first { $0.title == "之後新增" }
+        XCTAssertEqual(added?.folder, list.unfiled)
+        XCTAssertTrue(after.folders.contains(added?.folder ?? ""), "the new job must not be an orphan")
+    }
+
+    func testRenameFolderToExistingNameIsRefusedAndKeepsState() async {
+        let unfiledLeaf = await backend.folderList().unfiled.components(separatedBy: "/").last!
+        let scenery = await sceneryFolder()
+        let foldersBefore = await backend.folderList().folders
+        do {
+            // Rename the scenery folder onto the (existing) default folder's name.
+            try await backend.renameFolder(scenery, to: unfiledLeaf)
+            XCTFail("renaming a folder onto an existing sibling should fail")
+        } catch let error as APIError {
+            XCTAssertEqual(error.code, "folder_exists")
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        let foldersAfter = await backend.folderList().folders
+        XCTAssertEqual(foldersAfter, foldersBefore, "state must be unchanged after a refused rename")
+        XCTAssertEqual(Set(foldersAfter).count, foldersAfter.count, "no duplicate folders")
+    }
+
+    func testRenameCategoryToExistingNameIsRefusedAndKeepsState() async {
+        let list = await backend.folderList()
+        let categories = list.categories
+        guard categories.count >= 2 else { return XCTFail("need two categories") }
+        let (first, second) = (categories[0], categories[1])
+        let foldersBefore = list.folders
+        do {
+            try await backend.renameCategory(second, to: first)
+            XCTFail("renaming a category onto an existing one should fail")
+        } catch let error as APIError {
+            XCTAssertEqual(error.code, "category_exists")
+        } catch {
+            XCTFail("unexpected error: \(error)")
+        }
+        let after = await backend.folderList()
+        XCTAssertEqual(after.categories, categories, "categories must be unchanged after a refused rename")
+        XCTAssertEqual(after.folders, foldersBefore, "folders must be unchanged after a refused rename")
     }
 
     func testEditRenamesAndMoves() async {
@@ -183,13 +240,24 @@ final class DemoModeTests: XCTestCase {
         XCTAssertTrue(added?.isActive ?? false)
     }
 
-    func testJobListDrainsSharedInboxAndClearsIt() async {
+    func testJobListDrainsPerFileInboxAndDeletesEachFile() async {
         let unfiled = await backend.folderList().unfiled
-        SharedStore.defaults.set([["url": "https://example.com/b", "folder": unfiled, "name": "分享進來的"]],
-                                 forKey: Demo.Shared.inbox)
+        // The extension writes one file per share; enqueue two to prove each is
+        // consumed independently (no shared read-modify-write).
+        Demo.enqueueShare(url: "https://example.com/b", folder: unfiled, name: "分享進來的")
+        Demo.enqueueShare(url: "https://example.com/c", folder: unfiled, name: "第二個分享")
         let list = await backend.jobList()
-        XCTAssertTrue(list.jobs.contains { $0.title == "分享進來的" }, "a queued share should appear in the library")
-        XCTAssertNil(SharedStore.defaults.array(forKey: Demo.Shared.inbox), "the inbox should be cleared after import")
+        XCTAssertTrue(list.jobs.contains { $0.title == "分享進來的" })
+        XCTAssertTrue(list.jobs.contains { $0.title == "第二個分享" }, "both queued shares should import")
+        let remaining = try? FileManager.default.contentsOfDirectory(at: Demo.inboxDirectory()!, includingPropertiesForKeys: nil)
+        XCTAssertEqual(remaining?.filter { $0.pathExtension == "json" }.count, 0, "each inbox file should be deleted after import")
+    }
+
+    func testDrainIsIdempotentAcrossRefreshes() async {
+        Demo.enqueueShare(url: "https://example.com/d", folder: await backend.folderList().unfiled, name: "只匯入一次")
+        _ = await backend.jobList()
+        let countAfterFirst = await backend.jobList().jobs.filter { $0.title == "只匯入一次" }.count
+        XCTAssertEqual(countAfterFirst, 1, "a share must import exactly once, not again on the next refresh")
     }
 
     func testBackendPublishesFoldersForTheExtension() async {
@@ -202,10 +270,20 @@ final class DemoModeTests: XCTestCase {
     // MARK: API wiring
 
     func testAPIForDemoHostReturnsDemoLibraryWithoutNetwork() async throws {
+        // Intercept every URL request so we can assert the demo API path makes none.
+        NetworkGuard.reset()
+        URLProtocol.registerClass(NetworkGuard.self)
+        defer { URLProtocol.unregisterClass(NetworkGuard.self) }
+
         let api = API(host: Demo.host)
         let list = try await api.jobs()
         XCTAssertFalse(list.jobs.isEmpty)
         XCTAssertTrue(list.jobs.contains { $0.isDone })
+        _ = try await api.folders()
+        try await api.add(url: "https://example.com/z", folder: list.unfiled ?? "", name: "n")
+        try? await api.deleteFolder(list.unfiled ?? "")
+
+        XCTAssertEqual(NetworkGuard.requestCount, 0, "demo API calls must make no network request")
     }
 
     func testDemoAssetUsesLocalFileNotNetwork() {
@@ -254,4 +332,24 @@ final class DemoModeTests: XCTestCase {
     private func folder(ofJob id: String) async -> String {
         await backend.jobList().jobs.first { $0.id == id }!.folder
     }
+}
+
+/// Counts (and blocks) every URL request, so a test can assert that a code path —
+/// here, the demo API — makes no network request at all.
+final class NetworkGuard: URLProtocol {
+    private static let lock = NSLock()
+    private static var count = 0
+
+    static func reset() { lock.lock(); count = 0; lock.unlock() }
+    static var requestCount: Int { lock.lock(); defer { lock.unlock() }; return count }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        lock.lock(); count += 1; lock.unlock()
+        return true
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+    }
+    override func stopLoading() {}
 }

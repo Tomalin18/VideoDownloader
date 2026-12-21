@@ -20,13 +20,16 @@ WHAT THE iPHONE APP DOES:
   the system player (AVPlayer) decodes and plays the video on the phone. The app
   keeps no offline copy.
 - Manage the library: send a link to download (from the Downloads tab or the share
-  extension), cancel/retry/remove downloads, and rename/move/delete videos and
-  folders. These are management actions sent to the user's computer.
+  extension), cancel/retry/remove downloads, rename/move/delete videos, and
+  create/rename/delete folders and categories. (Folders are organised, not moved —
+  only videos can be moved between folders.) These are management actions sent to
+  the user's computer.
 - The app contains NO media-extraction, download-to-device, or transcoding code.
-  It does not itself fetch or save video files on the phone. When the user shares
-  or pastes a link, the app hands that URL (plus a folder/name) to the user's own
-  computer; the fetching and any downloading happen on that computer, with the
-  user's own tools — not on the device.
+  It does not extract source media or download it for offline use, and keeps no
+  video file on the phone (playback is streamed and decoded on the fly). When the
+  user shares or pastes a link, the app hands that URL (plus a folder/name) to the
+  user's own computer; the fetching and any downloading happen on that computer,
+  with the user's own tools — not on the device.
 
 HOW TO REVIEW WITHOUT A COMPUTER (Demo mode):
 1. Launch the app. On the pairing screen, tap "先逛逛示範片庫" ("Explore the demo
@@ -67,9 +70,9 @@ request.
 
 ## 繁體中文（供老闆核對，不一定要貼）
 
-- Reelden 是連到使用者「自己電腦」的私人媒體客戶端。iPhone App 會**瀏覽、播放，也會管理**片庫（送連結下載、取消／重試／移除、影片與資料夾的改名／搬移／刪除）。
+- Reelden 是連到使用者「自己電腦」的私人媒體客戶端。iPhone App 會**瀏覽、播放，也會管理**片庫（送連結下載、取消／重試／移除；影片可改名／搬移／刪除；資料夾與分類可新增／改名／刪除——資料夾本身不搬移，只有影片能在資料夾間搬移）。
 - 影片是從使用者自己的電腦串流，由系統播放器（AVPlayer）**在手機上解碼播放**；App 不留離線副本。
-- App **沒有**自行擷取媒體、把影片下載到手機、或轉檔的程式碼。使用者分享／貼上網址時，App 只把網址（加上資料夾／檔名）交給使用者自己的電腦；抓取與下載在那台電腦、用使用者自己的工具進行。
+- App **沒有**自行擷取來源媒體、做離線下載、或轉檔的程式碼，手機上不留任何影片檔（播放是即時串流、邊播邊解碼）。使用者分享／貼上網址時，App 只把網址（加上資料夾／檔名）交給使用者自己的電腦；抓取與下載在那台電腦、用使用者自己的工具進行。
 - 審核員不必自備電腦：配對畫面點「先逛逛示範片庫」或輸入 `demo`。示範播放用 App 內建、完全在裝置上播放的樣本片段，示範模式不連網；分享擴充在示範模式下會把連結排入並在回到 App 後真的出現在片庫。
 - 連線：除了同網路／Tailscale 直連，主機可設定使用選用的 Relay 轉送。iPhone App 無分析、無廣告、無第三方 SDK、無 App 內帳號；Relay 如何轉送與（付費通道）如何按帳號計量，見隱私權政策。送審時 Relay 尚未部署。
 - 相機只用於掃描配對 QR Code。
@@ -81,7 +84,7 @@ request.
 
 | 備註中的說法 | 程式依據 | 核對 |
 |---|---|---|
-| App 會瀏覽、播放、管理（送連結、取消／重試／移除、改名／搬移／刪除） | `Views/DownloadsView.swift:18-28,146-162`、`Views/ManageViews.swift:64-110`、`Model/API.swift:134-177` | 相符 |
+| App 會瀏覽、播放、管理（送連結、取消／重試／移除；影片改名／搬移／刪除；資料夾與分類新增／改名／刪除，資料夾不搬移） | `Views/DownloadsView.swift:18-28,146-162`、`Views/ManageViews.swift:5-7,64-119,229-239`、`Model/API.swift:134-177` | 相符 |
 | 播放為串流，系統播放器在手機解碼，不留離線副本 | `Player/Player.swift:69,77,83`；`Model/API.swift` `asset` 用 `/stream` | 相符（AVPlayer 解碼；未見離線下載／永久保存） |
 | App 無擷取／下載到手機／轉檔程式碼；只把 URL 交給使用者的電腦 | iOS 目錄 grep 無 yt-dlp／解析／寫檔；`API.swift:134-138` 與 `ShareViewController.swift` 只送 URL／folder／name；下載在 `crates/engine/src/download.rs`（主機端） | 相符 |
 | 連線走 HTTPS，連到使用者的主機（可能經 Relay） | `Model/Pairing.swift:23` 要求 `https`；`API.swift` 以 `host.origin` 組 URL；`crates/core/src/config.rs` `origins()` 可把 relay 排前 | 相符（不再宣稱一定直連、開發者絕不經手） |

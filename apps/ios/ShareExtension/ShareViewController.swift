@@ -31,10 +31,10 @@ private struct Host {
 // Demo library bridge, so the share flow works end to end in demo mode (App Store
 // review) without a paired computer and without any network. Folders come from what
 // the app published to the app group (so folders the user created in the app appear
-// here too); the shared link is queued into the app group and imported by the app's
-// DemoBackend when the reviewer returns. Keys mirror Demo.Shared in the app.
+// here too); the shared link is queued as its own file in the app group and imported
+// by the app's DemoBackend when the reviewer returns. Keys/paths mirror Demo in the app.
 private enum DemoShare {
-    static let inboxKey = "demo.inbox"
+    static let group = "group.app.reelden.mobile"
     static let foldersKey = "demo.folders"
     static let categoriesKey = "demo.categories"
     static let unfiledKey = "demo.unfiled"
@@ -52,13 +52,19 @@ private enum DemoShare {
                        disk: true)
     }
 
-    static func enqueue(url: String, folder: String, name: String?, into defaults: UserDefaults?) {
-        guard let defaults else { return }
-        var pending = (defaults.array(forKey: inboxKey) as? [[String: String]]) ?? []
+    // One JSON file per share, so the extension and the app never write the same
+    // object concurrently (matches Demo.inboxDirectory / Demo.enqueueShare in the app).
+    static func enqueue(url: String, folder: String, name: String?) {
+        let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = base.appendingPathComponent("demo-inbox", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var entry = ["url": url, "folder": folder]
         if let name, !name.isEmpty { entry["name"] = name }
-        pending.append(entry)
-        defaults.set(pending, forKey: inboxKey)
+        let file = dir.appendingPathComponent(UUID().uuidString + ".json")
+        if let data = try? JSONSerialization.data(withJSONObject: entry) {
+            try? data.write(to: file, options: .atomic)
+        }
     }
 }
 
@@ -413,8 +419,7 @@ final class ShareViewController: UIViewController {
             // Queue into the app group; the app's DemoBackend imports it on return,
             // so the shared link really appears in the demo library.
             DemoShare.enqueue(url: shared.absoluteString, folder: folder,
-                              name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                              into: defaults)
+                              name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines))
             defaults?.set(folder, forKey: "lastFolder")
             defaults?.set(host.origin, forKey: "lastHost")
             spinner.stopAnimating()

@@ -42,12 +42,38 @@ enum Demo {
     }
 
     /// App-group keys shared with the share extension (see ShareViewController).
-    /// Namespaced so they never collide with real paired-host data.
+    /// Namespaced so they never collide with real paired-host data. These three are
+    /// single-writer (only the app writes; the extension reads), so a plain key is
+    /// safe. The share inbox is NOT a key — it is one file per share (see below) so
+    /// the app and the extension never write the same object concurrently.
     enum Shared {
-        static let inbox = "demo.inbox"       // [[url,folder,name]] pending from the share sheet
         static let folders = "demo.folders"   // [String]
         static let categories = "demo.categories" // [String]
         static let unfiled = "demo.unfiled"   // String
+    }
+
+    /// Directory in the app group holding one JSON file per queued share. The share
+    /// extension writes a uniquely named file; the app reads and deletes each file
+    /// independently, so two processes never mutate the same object (no read-modify
+    /// -write race on a shared array). Falls back to a temp dir only if the group
+    /// container is unavailable.
+    static func inboxDirectory() -> URL? {
+        let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SharedStore.group)
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dir = base.appendingPathComponent("demo-inbox", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Writes one share into the inbox as its own file (used by the share extension).
+    static func enqueueShare(url: String, folder: String, name: String?) {
+        guard let dir = inboxDirectory() else { return }
+        var entry = ["url": url, "folder": folder]
+        if let name, !name.isEmpty { entry["name"] = name }
+        let file = dir.appendingPathComponent(UUID().uuidString + ".json")
+        if let data = try? JSONSerialization.data(withJSONObject: entry) {
+            try? data.write(to: file, options: .atomic)
+        }
     }
 
     static func text(_ key: String, _ fallback: String) -> String {
@@ -68,7 +94,9 @@ actor DemoBackend {
     // Localised at init so a session's folders and jobs stay consistent.
     private let featured = Demo.text("demo.category.featured", "精選")
     private let lessons = Demo.text("demo.category.lessons", "教學")
-    private let unfiled: String
+    /// The default folder. Moves with its category when that category is renamed,
+    /// so a later "add to default" never lands in a folder that no longer exists.
+    private var unfiled: String
     private var categories: [String]
     private var folders: [String]
     private var jobs: [Job]
@@ -157,11 +185,16 @@ actor DemoBackend {
     }
 
     /// Renames a folder and moves its videos with it, like the host
-    /// (manage.rs rename_folder UPDATEs jobs.folder).
+    /// (manage.rs rename_folder UPDATEs jobs.folder). Refuses a name that already
+    /// exists in the same category (host: folder_exists), leaving everything as is.
     func renameFolder(_ folder: String, to name: String) throws {
         guard let index = folders.firstIndex(of: folder) else { return }
         let category = folder.components(separatedBy: "/").first ?? folder
         let renamed = "\(category)/\(name)"
+        if renamed == folder { return }
+        if !renamed.caseInsensitiveEquals(folder), folders.contains(where: { $0.caseInsensitiveEquals(renamed) }) {
+            throw APIError(code: "folder_exists", status: 409)
+        }
         folders[index] = renamed
         jobs = jobs.map { job in
             guard job.folder == folder else { return job }
@@ -184,12 +217,27 @@ actor DemoBackend {
         publishFolders()
     }
 
-    /// Renames a category across its folders and their videos (manage.rs rename_category).
+    /// Renames a category across its folders, their videos and the default folder
+    /// pointer (manage.rs rename_category UPDATEs folders, jobs and the `unfiled`
+    /// meta). Refuses a name already used by a category or a folder title
+    /// (host: category_exists), leaving everything as is.
     func renameCategory(_ category: String, to name: String) throws {
         guard let index = categories.firstIndex(of: category) else { return }
+        if name == category { return }
+        if !name.caseInsensitiveEquals(category) {
+            let folderTitles = folders.compactMap { $0.components(separatedBy: "/").last }
+            if categories.contains(where: { $0.caseInsensitiveEquals(name) })
+                || folderTitles.contains(where: { $0.caseInsensitiveEquals(name) }) {
+                throw APIError(code: "category_exists", status: 409)
+            }
+        }
         categories[index] = name
         let prefix = category + "/"
-        folders = folders.map { $0.hasPrefix(prefix) ? name + "/" + String($0.dropFirst(prefix.count)) : $0 }
+        let reprefix: (String) -> String = { $0.hasPrefix(prefix) ? name + "/" + String($0.dropFirst(prefix.count)) : $0 }
+        folders = folders.map(reprefix)
+        // Keep the default folder pointing at its (renamed) folder, so a later
+        // "add to default" doesn't orphan the new job.
+        unfiled = reprefix(unfiled)
         jobs = jobs.map { job in
             guard job.folder.hasPrefix(prefix) else { return job }
             return Self.moved(job, to: name + "/" + String(job.folder.dropFirst(prefix.count)))
@@ -219,11 +267,22 @@ actor DemoBackend {
         }
     }
 
+    /// Drains the share inbox: reads and deletes each file independently, so a share
+    /// the extension writes concurrently (a different file) is never lost or
+    /// double-imported.
     private func drainInbox() {
-        let defaults = SharedStore.defaults
-        guard let pending = defaults.array(forKey: Demo.Shared.inbox) as? [[String: String]], !pending.isEmpty else { return }
-        defaults.removeObject(forKey: Demo.Shared.inbox)
-        importShared(pending)
+        guard let dir = Demo.inboxDirectory(),
+              let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        else { return }
+        var entries: [[String: String]] = []
+        for file in files where file.pathExtension == "json" {
+            if let data = try? Data(contentsOf: file),
+               let entry = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+                entries.append(entry)
+            }
+            try? FileManager.default.removeItem(at: file)
+        }
+        if !entries.isEmpty { importShared(entries) }
     }
 
     /// Publishes the current folders so the share extension offers the same ones
@@ -271,5 +330,11 @@ actor DemoBackend {
                 host: "demo", status: "done", error: nil, files: ["lesson-2.mp4"], folder: intro,
                 progress: nil, variants: nil, watched: nil),
         ]
+    }
+}
+
+private extension String {
+    func caseInsensitiveEquals(_ other: String) -> Bool {
+        caseInsensitiveCompare(other) == .orderedSame
     }
 }

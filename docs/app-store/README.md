@@ -17,7 +17,7 @@
 ## 這次一起做的程式變更（都在同一個 PR）
 
 - **`apps/ios/Reelden/PrivacyInfo.xcprivacy`、`apps/ios/ShareExtension/PrivacyInfo.xcprivacy`**：隱私清單，依實際使用的 Required Reason API（`UserDefaults`：App 用 `CA92.1`＋`1C8F.1`，擴充功能只用 `1C8F.1`）與資料蒐集（無）填寫；Relay 的揭露見 `app-privacy.md`。由 `project.yml` 的 target 來源自動納入。
-- **示範模式（Demo mode）**：審核員不必自備電腦也能跑完整流程。進入方式：配對畫面點「先逛逛示範片庫」，或在貼上欄輸入 `demo`。示範片庫是裝置內建資料，播放用內建樣本片段（`apps/ios/Reelden/Demo/demo-sample.mp4`，本地產生，30 秒），**不連任何後端、不走中繼、不碰金流或金鑰**。分享擴充在示範模式下會把連結排入 App Group 並在回到 App 後真的加進片庫；刪除／改資料夾等管理行為與正式主機一致（含非空刪除限制）。可見文案走 i18n。程式：`apps/ios/Reelden/Model/Demo.swift`，測試：`apps/ios/ReeldenTests/DemoModeTests.swift`。
+- **示範模式（Demo mode）**：審核員不必自備電腦也能跑完整流程。進入方式：配對畫面點「先逛逛示範片庫」，或在貼上欄輸入 `demo`。示範片庫是裝置內建資料，播放用內建樣本片段（`apps/ios/Reelden/Demo/demo-sample.mp4`，本地產生，30 秒），**不連任何後端、不走中繼、不碰金流或金鑰**。分享擴充在示範模式下會把連結以獨立檔案排入 App Group，回到 App 後逐檔匯入片庫；刪除、資料夾／分類改名（含移動影片、更新預設資料夾、撞名拒絕）、非空刪除限制等管理行為比照正式主機的對應錯誤碼（非逐一位元組對照）。可見文案走 i18n。程式：`apps/ios/Reelden/Model/Demo.swift`，測試：`apps/ios/ReeldenTests/DemoModeTests.swift`。
 - **主機隔離**：進入示範或切換主機時，`AppModel` 以 generation 機制丟棄先前主機在途的回應，避免覆蓋。
 - **文案去品牌／收斂**：`Localizable.strings` 第 12 行移除 YouTube，並把「任何 App」收斂為「支援分享連結的 App」。
 
