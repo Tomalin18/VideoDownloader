@@ -80,7 +80,7 @@ CI（`.github/workflows/ci.yml`）在每次 push 與 PR 於 macOS／Windows／Li
 #   rustup target add aarch64-apple-darwin x86_64-apple-darwin
 # 公證金鑰：本機 CLI 用「已解碼的 .p8 檔路徑」APPLE_API_KEY_PATH，不是 CI 的
 # APPLE_API_KEY_PATH_BASE64；若手上是 base64，先解碼：
-#   base64 --decode AuthKey_base64.txt > AuthKey.p8
+#   base64 -D < AuthKey_base64.txt > AuthKey.p8   # macOS base64 用 -D 讀 stdin，不接受位置參數
 
 # 注意：單用 tauri.release.conf.json 只打包外殼，不含 Mac 原生片庫 helper
 # （Contents/Helpers/Reelden Library.app 只由 tauri.mac-helper.conf.json 宣告），
