@@ -170,6 +170,15 @@ function thumb(jobId, position) {
 // asserted in ReeldenTests/PreparingGlowTests): "demo-1/0"→0.008, "進撃/3"→0.373,
 // "😀"→1.312, "a"→0.097, "ab"→0.705, ""→0. `for..of` iterates code points, so a
 // non-BMP scalar (😀, U+1F600) hashes the same as Swift's unicodeScalars.
+// The comet sweep animates the @property-registered --glow-angle; a browser that
+// supports mask-composite but not the CSS Properties & Values API (older Safari /
+// Firefox) would otherwise freeze the comet mid-arc. CSS.registerProperty ships
+// alongside @property, so its absence flags that case: tag <html> and let the CSS
+// fall back to the full static ring (see .no-glow-anim in app.css).
+if (!(window.CSS && typeof CSS.registerProperty === "function")) {
+  document.documentElement.classList.add("no-glow-anim");
+}
+
 function glowPhaseSeconds(id) {
   let hash = 0;
   for (const char of id ?? "") hash = (hash * 31 + char.codePointAt(0)) >>> 0;
@@ -228,19 +237,30 @@ function glowRing(id) {
 }
 
 // A host element (card/row) enters or leaves the preparing state. Keeps the ring,
-// the observer registration and the scheduler in sync.
+// the observer registration and the scheduler in sync. "Ring exists" and "is
+// observed" are tracked separately: a cached row (the `rows` Map reuses the node)
+// can keep its ring and class while being swept off the observer after it leaves
+// the DOM, so re-adding it must re-observe even though the class is already set.
 function setPreparing(host, on, id) {
   const already = host.classList.contains("preparing");
   host.classList.toggle("preparing", on);
-  if (on && !already) {
-    (host.querySelector(".poster-art") ?? host).append(glowRing(id));
-    glowObserver.observe(host);
-    glowHosts.add(host);
-  } else if (!on && already) {
+  if (on) {
+    if (!host.querySelector(".glow-ring")) {
+      (host.querySelector(".poster-art") ?? host).append(glowRing(id));
+    }
+    // Register whenever not currently observed — this covers both the first time
+    // and a cached row re-added to the DOM after a sweep (where `already` is true).
+    if (!glowHosts.has(host)) {
+      host.dataset.glowInView = "";          // re-evaluated on the next observer tick
+      glowObserver.observe(host);
+      glowHosts.add(host);
+      scheduleGlows();
+    }
+  } else if (already) {
     unobserveGlow(host);
     host.querySelector(".glow-ring")?.remove();
+    scheduleGlows();
   }
-  if (on !== already) scheduleGlows();
 }
 
 document.addEventListener("visibilitychange", scheduleGlows);

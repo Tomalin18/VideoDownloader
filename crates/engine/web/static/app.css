@@ -429,6 +429,15 @@ body.audio .watch-page video { grid-row: 2; aspect-ratio: auto; height: auto; ma
   .glow-ring.is-static, .glow-ring.is-paused { background: rgba(242, 185, 94, .5); }
   .glow-ring.is-static::after, .glow-ring.is-paused::after { display: none; }
 
+  /* Animating the comet's angle needs the @property-registered --glow-angle;
+     without the CSS Properties & Values API the angle can't transition and the
+     comet would freeze mid-sweep. app.js adds .no-glow-anim to <html> when that
+     API is missing, so those browsers fall back to the full static ring (spec:
+     unsupported → static ring) instead of a stuck comet. Reduce-motion breathing
+     below animates opacity, which needs no @property, so it is left untouched. */
+  .no-glow-anim .glow-ring { background: var(--accent); opacity: .5; }
+  .no-glow-anim .glow-ring::after { display: none; }
+
   @media (prefers-reduced-motion: reduce) {
     /* Opacity-only breath, no motion. Only an eligible, visible ring breathes;
        past the cap or paused stays static — overrides the global animation kill. */
