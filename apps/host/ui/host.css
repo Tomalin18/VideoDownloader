@@ -31,6 +31,14 @@ button.primary:hover { background: var(--accent-strong); }
 button.danger { color: var(--danger); border-color: rgba(255, 122, 122, .35); }
 button.danger:hover { background: var(--danger-soft); }
 button:disabled { opacity: .4; cursor: default; }
+/* Working: spinner after the label; kept readable instead of dimmed. */
+button.busy { display: inline-flex; align-items: center; gap: 8px; }
+button.busy:disabled { opacity: .85; }
+button.busy::after {
+  content: ""; width: 12px; height: 12px; border-radius: 50%;
+  border: 2px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
 .feedback { min-height: 1.5em; margin-top: 8px; color: var(--danger); }
 .feedback.ok { color: var(--muted); }
 .qr { display: flex; justify-content: center; margin: 10px 0 6px; }
