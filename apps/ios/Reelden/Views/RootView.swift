@@ -4,7 +4,6 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    @State private var tab = 0
 
     var body: some View {
         @Bindable var model = model
@@ -13,13 +12,14 @@ struct RootView: View {
             switch model.connection {
             case .unpaired:
                 PairingView()
-            case .connecting where model.jobs.isEmpty:
-                ProgressView("connection.connecting")
             case .signedOut:
                 ProblemView(title: "connection.signed_out.title", message: "connection.signed_out.body", repair: true)
             case .offline where model.jobs.isEmpty:
                 ProblemView(title: "connection.offline.title", message: "connection.offline.body", repair: false)
             default:
+                // .ready, and .connecting (initial load or a host switch): keep the
+                // tabs so the home screen shows its title menu over a skeleton
+                // instead of replacing everything with a full-screen spinner.
                 tabs
             }
         }
@@ -30,7 +30,8 @@ struct RootView: View {
     }
 
     private var tabs: some View {
-        TabView(selection: $tab) {
+        @Bindable var model = model
+        return TabView(selection: $model.tab) {
             NavigationStack { HomeView() }
                 .tabItem { Label("tab.home", systemImage: "house.fill") }.tag(0)
             NavigationStack { LibraryView() }

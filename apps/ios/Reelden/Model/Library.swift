@@ -26,6 +26,9 @@ final class AppModel {
     private(set) var unfiled = ""
     /// Set by deep links and pairing pages; RootView shows the pairing flow.
     var pairingLink: String?
+    /// Selected bottom tab (0 home, 1 library, 2 downloads, 3 settings). Owned by
+    /// the model so the home host menu's "manage hosts" can jump to settings.
+    var tab = 0
 
     private var polling: Task<Void, Never>?
     /// Bumped whenever the current host changes. A `refresh()` captures it before
@@ -49,6 +52,7 @@ final class AppModel {
             return
         }
         let token = generation
+        let host = hosts.current
         do {
             let list = try await api.jobs()
             guard token == generation else { return }
@@ -63,13 +67,25 @@ final class AppModel {
                 unfiledFolder = info.unfiled
             }
             ingest(list, categories: categories, unfiled: unfiledFolder, token: token)
+            mark(host, .ok)
         } catch let error as APIError where error.status == 401 {
             guard token == generation else { return }
             connection = .signedOut
+            mark(host, .needsPairing)
         } catch {
             guard token == generation else { return }
             if connection != .ready || jobs.isEmpty { connection = .offline }
+            mark(host, .offline)
         }
+    }
+
+    /// Records the reachability of the host a refresh was talking to, but only for
+    /// a real (non-demo) host that is still the current one, so a late response
+    /// from a host we've since switched away from can't mislabel the new host.
+    @MainActor
+    private func mark(_ host: Host?, _ status: HostStatus) {
+        guard let host, !host.isDemo, host.origin == hosts.current?.origin else { return }
+        hosts.mark(host.origin, status)
     }
 
     /// Applies a fetched list only if the current host hasn't changed since the
