@@ -254,20 +254,21 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
         let db = engine.db.lock().unwrap();
         let queue = engine.queue.lock().unwrap();
         let mut statement = db
-            .prepare("SELECT id,title,host,status,error,files,folder FROM jobs WHERE status != 'removing' ORDER BY rowid DESC")
+            .prepare("SELECT id,title,host,status,error,files,folder,kind FROM jobs WHERE status != 'removing' ORDER BY rowid DESC")
             .unwrap();
         let rows = statement.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?))
+                r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?))
         });
-        for (id, title, host, status, error, files, folder) in rows.into_iter().flatten().flatten() {
+        for (id, title, host, status, error, files, folder, kind) in rows.into_iter().flatten().flatten() {
             let files: Vec<String> = serde_json::from_str(&files).unwrap_or_default();
             let asset = match (&folder, files.as_slice()) {
                 (Some(folder), [only]) => Value::String(format!("{folder}/{only}")),
                 _ => Value::Null,
             };
             jobs.push(json!({
-                "id": id, "title": title, "host": host, "status": status, "error": error,
+                "id": id, "title": title, "host": host, "status": status, "error": error, "kind": kind,
                 "playable": files.iter().map(|f| files::playable(f)).collect::<Vec<_>>(),
                 "files": files, "folder": folder.unwrap_or_else(|| engine.unfiled().to_string()),
                 "asset": asset, "progress": queue.progress.get(&id).cloned(),
@@ -292,6 +293,7 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
             if let Some(source) = engine.layout.archived_file(&entry.file) {
                 jobs.push(json!({
                     "id": key, "title": entry.title, "host": "", "status": "done", "error": null, "progress": null,
+                    "kind": "video",
                     "files": [source.file_name().and_then(|n| n.to_str()).unwrap_or("")], "playable": [true],
                     "folder": entry.folder.clone().unwrap_or_else(|| engine.unfiled().to_string()), "asset": entry.file,
                 }));
@@ -371,8 +373,22 @@ async fn add_folder(State(engine): State<Shared>, Payload(payload): Payload) -> 
     (StatusCode::CREATED, Json(json!({ "folder": folder }))).into_response()
 }
 
+/// Maps the optional `audio` flag to the stored job kind.
+/// Absent, null or `false` means a normal video download; `true` means audio only;
+/// any other type is a bad request.
+fn requested_kind(payload: &Value) -> Result<&'static str, ()> {
+    match payload.get("audio") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok("video"),
+        Some(Value::Bool(true)) => Ok("audio"),
+        Some(_) => Err(()),
+    }
+}
+
 async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
     let Some(text) = payload.get("urls").and_then(Value::as_str) else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let Ok(kind) = requested_kind(&payload) else {
         return error(StatusCode::BAD_REQUEST, "invalid");
     };
     let mut urls: Vec<&str> = Vec::new();
@@ -416,14 +432,15 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     };
     for (url, address) in parsed {
         let _ = tx.execute(
-            "INSERT INTO jobs(id,url,title,host,status,folder,name) VALUES(?1,?2,?3,?4,'queued',?5,?6)",
+            "INSERT INTO jobs(id,url,title,host,status,folder,name,kind) VALUES(?1,?2,?3,?4,'queued',?5,?6,?7)",
             params![
                 devices::token(16),
                 url,
                 name.clone().unwrap_or_else(|| net::provisional_title(&address)),
                 address.host_str().unwrap_or(""),
                 folder,
-                name
+                name,
+                kind
             ],
         );
     }
@@ -554,7 +571,7 @@ async fn download_file(State(engine): State<Shared>, Extension(context): Extensi
                        Params((job_id, position)): Params<(String, String)>, headers: HeaderMap) -> Response {
     match get_file(&engine, &job_id, &position) {
         Ok((source, _, _)) => {
-            let mime = files::video_type(&source).unwrap_or("application/octet-stream");
+            let mime = files::media_type(&source).unwrap_or("application/octet-stream");
             media(engine, device_id(&context), source, mime, true, &headers).await
         }
         Err(response) => response,
@@ -595,7 +612,7 @@ async fn watch(State(engine): State<Shared>, Params((job_id, position)): Params<
     };
     let position: usize = position.parse().unwrap_or(0);
     let ready = engine.media.ready(&source);
-    let original = files::video_type(&source).is_some();
+    let original = files::media_type(&source).is_some();
     if !original && !ready.contains(&Variant::Compat) {
         return error(StatusCode::NOT_FOUND, "missing");
     }
@@ -646,12 +663,18 @@ async fn stream(State(engine): State<Shared>, Extension(context): Extension<Cont
         Err(response) => return response,
     };
     if let Some(variant) = query.q.as_deref().and_then(Variant::parse) {
-        return match engine.media.variant_path(&source, variant).filter(|p| p.is_file()) {
-            Some(path) => media(engine, device_id(&context), path, "video/mp4", false, &headers).await,
-            None => error(StatusCode::NOT_FOUND, "missing"),
-        };
+        if let Some(path) = engine.media.variant_path(&source, variant).filter(|p| p.is_file()) {
+            return media(engine, device_id(&context), path, "video/mp4", false, &headers).await;
+        }
+        // Audio-only files never get transcoded variants, yet some clients (older
+        // iPhone builds) always request one; the original is already phone-friendly,
+        // so serve it instead of 404. Video keeps 404ing when its variant is absent.
+        if let Some(mime) = files::audio_type(&source) {
+            return media(engine, device_id(&context), source, mime, false, &headers).await;
+        }
+        return error(StatusCode::NOT_FOUND, "missing");
     }
-    match files::video_type(&source) {
+    match files::media_type(&source) {
         Some(mime) => media(engine, device_id(&context), source, mime, false, &headers).await,
         None => error(StatusCode::NOT_FOUND, "missing"),
     }
@@ -965,6 +988,180 @@ mod tests {
         assert_eq!(byte_range("bytes=1000-", 1000), Some(Err(())));
         assert_eq!(byte_range("bytes=0-1,5-6", 1000), None);
         assert_eq!(escape("<a\"&'>"), "&lt;a&#34;&amp;&#39;&gt;");
+    }
+
+    #[test]
+    fn requested_kind_maps_audio_flag() {
+        assert_eq!(requested_kind(&json!({ "audio": true })), Ok("audio"));
+        assert_eq!(requested_kind(&json!({})), Ok("video"));
+        assert_eq!(requested_kind(&json!({ "audio": false })), Ok("video"));
+        assert_eq!(requested_kind(&json!({ "audio": null })), Ok("video"));
+        assert_eq!(requested_kind(&json!({ "audio": "yes" })), Err(()));
+    }
+
+    /// Removes the throwaway dirs when the test ends (unlinking still-open files
+    /// is fine on the unix test hosts; best-effort elsewhere).
+    struct TempDirs {
+        state: PathBuf,
+        library: PathBuf,
+    }
+
+    impl Drop for TempDirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.state);
+            let _ = std::fs::remove_dir_all(&self.library);
+        }
+    }
+
+    /// Builds an engine over throwaway state/library dirs and plants one finished
+    /// job whose single file is `name` (written with `bytes`), returning the job id.
+    /// The file only needs the right extension: streaming checks the type by name.
+    /// The returned [`TempDirs`] cleans the dirs up when it is dropped.
+    fn engine_with_file(name: &str, kind: &str, bytes: &[u8]) -> (Shared, String, TempDirs) {
+        let tag = devices::token(8);
+        let state = std::env::temp_dir().join(format!("reelden-http-state-{tag}"));
+        let library = std::env::temp_dir().join(format!("reelden-http-lib-{tag}"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let settings = crate::Settings {
+            library: Some(library.clone()),
+            volume: library.clone(),
+            state: state.clone(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            peers: vec!["127.0.0.1".into()],
+            hosts: None,
+            public_url: None,
+            extra_origins: Vec::new(),
+            trusted_proxy: None,
+            detector: None,
+        };
+        let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
+        let folder = engine.unfiled();
+        let dir = engine.layout.safe_folder(&folder).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), bytes).unwrap();
+        let id = devices::token(16);
+        engine.db.lock().unwrap().execute(
+            "INSERT INTO jobs(id,url,title,host,status,folder,files,kind) VALUES(?1,'',?2,'','done',?3,?4,?5)",
+            params![id, name, folder, format!("[{:?}]", name), kind],
+        ).unwrap();
+        (engine, id, TempDirs { state, library })
+    }
+
+    fn context() -> Extension<Context> {
+        Extension(Context { device: None, origin: "https://127.0.0.1".into(), token: None })
+    }
+
+    /// Registers an active device in the engine's device store and returns a
+    /// Context carrying it, so `media()`'s per-stream device check passes and the
+    /// body actually streams (an absent/unknown device breaks the stream at once,
+    /// leaving the body empty, which is why byte assertions need a real device).
+    fn context_with_device(state: &std::path::Path) -> Extension<Context> {
+        let now = devices::now();
+        let id = devices::token(16);
+        let conn = rusqlite::Connection::open(state.join("devices.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO devices(id,name,role,token_hash,created_at,expires_at) VALUES(?1,'test','owner',?2,?3,?4)",
+            params![id, devices::token(16), now, now + 100_000],
+        ).unwrap();
+        let device = Device { id, name: "test".into(), role: "owner".into(), created_at: None, expires_at: now + 100_000 };
+        Extension(Context { device: Some(device), origin: "https://127.0.0.1".into(), token: None })
+    }
+
+    async fn body_bytes(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap().to_vec()
+    }
+
+    /// P1-b: audio has no transcoded variants, so a `?q=compat` request must serve
+    /// the original m4a (correct bytes, correct mime) rather than 404.
+    #[tokio::test]
+    async fn audio_quality_request_serves_the_original() {
+        let (engine, id, dirs) = engine_with_file("song.m4a", "audio", b"fake-m4a-bytes");
+        let response = stream(
+            State(engine), context_with_device(&dirs.state), Params((id, "0".into())),
+            Query(StreamQuery { q: Some("compat".into()) }), HeaderMap::new(),
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
+        assert_eq!(body_bytes(response).await, b"fake-m4a-bytes".to_vec());
+    }
+
+    /// Audio streaming honours byte ranges (206 + Content-Range + the ranged bytes).
+    #[tokio::test]
+    async fn audio_stream_supports_range() {
+        let (engine, id, dirs) = engine_with_file("song.m4a", "audio", b"0123456789");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        let response = stream(
+            State(engine), context_with_device(&dirs.state), Params((id, "0".into())),
+            Query(StreamQuery { q: None }), headers,
+        ).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
+        assert_eq!(response.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 0-3/10");
+        assert_eq!(body_bytes(response).await, b"0123".to_vec());
+    }
+
+    /// The audio fallback stays scoped to audio: a video whose compat copy is not
+    /// prepared still 404s on `?q=compat` (the client should check variants).
+    #[tokio::test]
+    async fn video_quality_request_without_variant_still_404s() {
+        let (engine, id, _dirs) = engine_with_file("clip.webm", "video", b"fake-webm-bytes");
+        let response = stream(
+            State(engine), context(), Params((id, "0".into())),
+            Query(StreamQuery { q: Some("compat".into()) }), HeaderMap::new(),
+        ).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// mp3 and aac stream with their own MIME type and bytes, not octet-stream.
+    #[tokio::test]
+    async fn audio_mime_types_for_mp3_and_aac() {
+        for (name, mime) in [("song.mp3", "audio/mpeg"), ("song.aac", "audio/aac")] {
+            let (engine, id, dirs) = engine_with_file(name, "audio", b"xyz");
+            let response = stream(
+                State(engine), context_with_device(&dirs.state), Params((id, "0".into())),
+                Query(StreamQuery { q: None }), HeaderMap::new(),
+            ).await;
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), mime, "{name}");
+            assert_eq!(body_bytes(response).await, b"xyz".to_vec(), "{name}");
+        }
+    }
+
+    /// A quality request combined with a Range still serves a ranged slice of the
+    /// original audio (206 + Content-Range), i.e. the fallback composes with ranges.
+    #[tokio::test]
+    async fn audio_quality_request_honours_range() {
+        let (engine, id, dirs) = engine_with_file("song.m4a", "audio", b"0123456789");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=2-5"));
+        let response = stream(
+            State(engine), context_with_device(&dirs.state), Params((id, "0".into())),
+            Query(StreamQuery { q: Some("compat".into()) }), headers,
+        ).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 2-5/10");
+        assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
+        assert_eq!(body_bytes(response).await, b"2345".to_vec());
+    }
+
+    /// `q` is only ever matched against the compat/compact whitelist (Variant::parse);
+    /// a path-like value cannot select a file. For audio it falls through to the
+    /// original and never reaches another path.
+    #[tokio::test]
+    async fn audio_quality_injection_is_ignored() {
+        let (engine, id, dirs) = engine_with_file("song.m4a", "audio", b"fake-m4a-bytes");
+        for q in ["compat/..", "../../etc/passwd", "compat/../../secret", "%2e%2e"] {
+            let response = stream(
+                State(engine.clone()), context_with_device(&dirs.state), Params((id.clone(), "0".into())),
+                Query(StreamQuery { q: Some(q.into()) }), HeaderMap::new(),
+            ).await;
+            assert_eq!(response.status(), StatusCode::OK, "{q}");
+            assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4", "{q}");
+            assert_eq!(body_bytes(response).await, b"fake-m4a-bytes".to_vec(), "{q}");
+        }
     }
 }
 

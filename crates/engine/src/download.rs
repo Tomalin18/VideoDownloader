@@ -214,6 +214,21 @@ fn options(directory: &Path, template: &str) -> Vec<OsString> {
     .collect()
 }
 
+/// yt-dlp format selection. Audio-only prefers the AAC-in-m4a stream (which
+/// yt-dlp copies without re-encoding), then any audio-only stream, and finally
+/// falls back to `best` so audio can still be extracted from muxed-only sources
+/// (an mp4 carrying h264+aac with no separate audio format) rather than failing
+/// with "Requested format is not available". `-x` extracts to m4a either way, so
+/// every result plays in Safari and AVPlayer. Video mode adds nothing, keeping
+/// yt-dlp's default behaviour unchanged.
+fn format_flags(audio: bool) -> Vec<&'static str> {
+    if audio {
+        vec!["-f", "bestaudio[ext=m4a]/bestaudio/best", "-x", "--audio-format", "m4a", "--audio-quality", "0"]
+    } else {
+        Vec::new()
+    }
+}
+
 fn needs_browser(lines: &[String]) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
@@ -225,7 +240,8 @@ fn needs_browser(lines: &[String]) -> bool {
 /// Downloads `url` into `directory`. yt-dlp runs first; if it cannot find a
 /// video before starting, the browser detector looks for the player's media URL.
 /// `name` (from [`chosen_name`]) replaces the video title in the file name.
-pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, control: &Control, on_line: &mut dyn FnMut(&str)) -> bool {
+/// `audio` requests an audio-only download (m4a); see [`format_flags`].
+pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, control: &Control, on_line: &mut dyn FnMut(&str)) -> bool {
     if let Some(tool) = tools.missing() {
         on_line(&format!("ERROR: 缺少 {tool}"));
         return false;
@@ -237,6 +253,7 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
     let _ = std::fs::write(&marker, b"");
     let mut args = options(directory, &named(name, NAME_SUFFIX));
+    args.extend(format_flags(audio).into_iter().map(OsString::from));
     args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
     args.extend([marker.as_os_str().to_owned(), "--".into(), url.into()]);
     let mut seen = Vec::new();
@@ -261,6 +278,102 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     let digest = hex::encode(Sha256::digest(url.as_bytes()));
     let template = named(name, &format!("[browser-{}].%(ext)s", &digest[..16]));
     let mut args = options(directory, &template);
+    args.extend(format_flags(audio).into_iter().map(OsString::from));
     args.extend(["--".into(), media.trim().into()]);
     step(tools, &ytdlp, &args, control, true, on_line).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_only_selects_and_extracts_m4a() {
+        let audio = format_flags(true);
+        assert!(audio.contains(&"-x"), "audio mode must extract audio");
+        assert!(audio.windows(2).any(|w| w == ["--audio-format", "m4a"]), "audio mode must standardise on m4a");
+        assert!(
+            audio.windows(2).any(|w| w == ["-f", "bestaudio[ext=m4a]/bestaudio/best"]),
+            "audio mode prefers the copyable m4a stream but must fall back to `best` so audio can be \
+             extracted from muxed-only sources (mp4 h264+aac) that expose no audio-only format"
+        );
+        assert!(
+            audio.windows(2).any(|w| w == ["--audio-quality", "0"]),
+            "audio extraction pins the highest quality (0)"
+        );
+        assert!(format_flags(false).is_empty(), "video mode adds no format/extract flags");
+    }
+
+    /// Offline end-to-end check: a muxed-only source (video+audio in one mp4, no
+    /// separate audio-only format) must still yield an extracted `.m4a`. The old
+    /// `bestaudio[ext=m4a]/bestaudio` selector fails such sources with "Requested
+    /// format is not available"; the `/best` fallback fixes it. Gated on local
+    /// ffmpeg/ffprobe/yt-dlp; served over loopback so no network is used.
+    #[test]
+    fn audio_is_extracted_from_a_muxed_only_source() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let tools = Tools::detect(None, None);
+        if tools.missing().is_some() {
+            eprintln!("skipping: ffmpeg/ffprobe/yt-dlp not installed");
+            return;
+        }
+        let Some(ffmpeg) = tools.find("ffmpeg") else {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("reelden-muxed-{}", video_core::devices::token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A tiny clip carrying both a video and an audio track in one file, so the
+        // only way to get audio is to extract it from the muxed `best` format.
+        let muxed = dir.join("muxed.mp4");
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15:duration=1",
+                   "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                   "-c:v", "libx264", "-c:a", "aac", "-shortest"])
+            .arg(&muxed)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(made && muxed.is_file(), "ffmpeg should produce a muxed test clip");
+        let bytes = std::fs::read(&muxed).unwrap();
+
+        // Minimal loopback HTTP/1.0 server: yt-dlp's generic extractor treats a
+        // direct video/mp4 response as a single muxed format.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = [0u8; 2048];
+                let _ = stream.read(&mut head);
+                let is_head = head.starts_with(b"HEAD");
+                let header = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                if stream.write_all(header.as_bytes()).is_ok() && !is_head {
+                    let _ = stream.write_all(&bytes);
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/muxed.mp4");
+        let out = dir.join("out");
+        let control = Control::default();
+        let ok = download(&tools, &url, Some("clip"), &out, true, &control, &mut |_| {});
+        assert!(ok, "audio-only download of a muxed source should succeed");
+        let produced: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            produced.iter().any(|name| name.ends_with(".m4a")),
+            "expected an extracted .m4a, found {produced:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -54,6 +54,8 @@ impl Variant {
 #[derive(Debug, Clone, Default)]
 pub struct Probe {
     pub web_friendly: bool,
+    /// A real video stream (not just attached cover art). Audio-only files are false.
+    pub has_video: bool,
     pub bitrate: Option<u64>,
     pub height: Option<u64>,
     pub duration: Option<f64>,
@@ -167,6 +169,7 @@ impl Media {
         let container_ok = format.contains("mp4") || format.contains("mov");
         Some(Probe {
             web_friendly: container_ok && video_ok && audio_ok,
+            has_video: video.is_some(),
             bitrate: number(&info["format"]["bit_rate"]).map(|b| b as u64),
             height: video.and_then(|v| v["height"].as_u64()),
             duration: number(&info["format"]["duration"]),
@@ -175,6 +178,10 @@ impl Media {
 
     /// Which variants this file should get.
     pub fn wanted(&self, probe: &Probe) -> Vec<Variant> {
+        // Audio-only files have no video stream to transcode or shrink.
+        if !probe.has_video {
+            return Vec::new();
+        }
         let mut wanted = Vec::new();
         if !probe.web_friendly {
             wanted.push(Variant::Compat);
@@ -306,6 +313,30 @@ mod tests {
         assert!(media.probe(&copy).unwrap().web_friendly);
         let thumb = media.thumbnail(&source).unwrap();
         assert!(fs::metadata(thumb).unwrap().len() > 500);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Needs ffmpeg/ffprobe on PATH (Homebrew); skipped otherwise.
+    #[test]
+    fn audio_only_file_needs_no_transcode() {
+        let tools = crate::download::Tools::detect(None, None);
+        let (Some(ffmpeg), Some(ffprobe)) = (tools.find("ffmpeg"), tools.find("ffprobe")) else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("video-media-{}", video_core::devices::token(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("clip.m4a");
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "aac"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let media = Media::new(Some(ffmpeg), Some(ffprobe), &dir);
+        let probe = media.probe(&source).unwrap();
+        assert!(!probe.has_video, "audio-only file has no video stream");
+        assert!(media.wanted(&probe).is_empty(), "audio-only file must not be queued for transcode");
         let _ = fs::remove_dir_all(dir);
     }
 }
