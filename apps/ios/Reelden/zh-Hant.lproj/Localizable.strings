@@ -9,7 +9,7 @@
 "home.recent" = "最近加入";
 "home.downloading" = "下載中";
 "home.empty.title" = "片庫還是空的";
-"home.empty.body" = "在任何 App 按「分享」→ Reelden，或在「下載」頁貼上網址，影片會存到你的電腦。";
+"home.empty.body" = "在支援分享連結的 App 按「分享」→ Reelden，或在「下載」頁貼上網址，影片會存到你的電腦。";
 "home.see_all" = "全部";
 
 /* Library */
@@ -133,6 +133,19 @@
 "pair.camera_denied" = "無法使用相機。請到「設定」允許 Reelden 使用相機，或改貼上配對連結。";
 "pair.demo" = "先逛逛示範片庫";
 "pair.demo.hint" = "不需要電腦，載入內建的示範影片先看看介面。";
+
+/* Demo library sample content (shared by the app and the share extension via stable keys) */
+"demo.video.default" = "示範影片";
+"demo.video.downloading" = "正在下載的影片";
+"demo.video.sunset" = "海邊的日落";
+"demo.video.city" = "城市縮時";
+"demo.video.lesson1" = "入門教學 第1集";
+"demo.video.lesson2" = "入門教學 第2集";
+"demo.category.featured" = "精選";
+"demo.category.lessons" = "教學";
+"demo.folder.unfiled" = "未整理";
+"demo.folder.scenery" = "風景";
+"demo.folder.intro" = "入門";
 
 /* Settings */
 "settings.hosts" = "電腦";

@@ -154,12 +154,12 @@ struct API {
     }
 
     func renameFolder(_ folder: String, to name: String) async throws {
-        if host.isDemo { return await DemoBackend.shared.renameFolder(folder, to: name) }
+        if host.isDemo { return try await DemoBackend.shared.renameFolder(folder, to: name) }
         try await send(request("/api/folders/rename", method: "POST", body: ["folder": folder, "name": name]))
     }
 
     func deleteFolder(_ folder: String) async throws {
-        if host.isDemo { return await DemoBackend.shared.deleteFolder(folder) }
+        if host.isDemo { return try await DemoBackend.shared.deleteFolder(folder) }
         try await send(request("/api/folders/delete", method: "POST", body: ["folder": folder]))
     }
 
@@ -169,12 +169,12 @@ struct API {
     }
 
     func renameCategory(_ category: String, to name: String) async throws {
-        if host.isDemo { return await DemoBackend.shared.renameCategory(category, to: name) }
+        if host.isDemo { return try await DemoBackend.shared.renameCategory(category, to: name) }
         try await send(request("/api/categories/rename", method: "POST", body: ["category": category, "name": name]))
     }
 
     func deleteCategory(_ category: String) async throws {
-        if host.isDemo { return await DemoBackend.shared.deleteCategory(category) }
+        if host.isDemo { return try await DemoBackend.shared.deleteCategory(category) }
         try await send(request("/api/categories/delete", method: "POST", body: ["category": category]))
     }
 
@@ -203,8 +203,10 @@ struct API {
     /// Player item for a video; AVPlayer sends the device cookie with every range request.
     func asset(_ video: Video, quality: Quality) -> AVURLAsset {
         // Demo mode plays a bundled local clip; nothing is streamed from the network.
-        if host.isDemo, let url = Demo.sampleVideoURL {
-            return AVURLAsset(url: url)
+        // Fail closed: if the clip is somehow missing, use a local placeholder path
+        // (playback fails) rather than falling back to the sentinel demo origin.
+        if host.isDemo {
+            return AVURLAsset(url: Demo.sampleVideoURL ?? Demo.missingSampleURL)
         }
         var path = "/stream/\(video.job.id)/\(video.position)"
         if quality == .compact, video.variants.contains("compact") {

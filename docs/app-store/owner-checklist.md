@@ -35,6 +35,15 @@
 13. 回答 **出口合規** 問題：App 只用 HTTPS 標準加密 → 可宣告豁免（project.yml 已設 `ITSAppUsesNonExemptEncryption = false`）。
 14. 選好剛上傳的 build，確認版本、年齡分級（Age Rating 問卷，照實填；無成人內容），**然後按「提交以供審核」**。
 
+## D2. Relay（連線服務）上線前 — 一定要先決定並據實申報
+
+送審盤點時 **Relay 尚未部署**，目前的 App Privacy 申報是以「直連，或沒有由開發者營運並留存資料的 Relay」為前提。在你實際部署或啟用 Relay（讓手機可經由它連到主機）之前：
+
+17b. 決定 **Relay 由誰營運**（你自己／第三方供應商／由使用者自管）。
+17c. 決定 Relay **保存哪些資料、保存多久**。現況：付費通道會按帳號記錄當月轉送位元組量（`crates/relay/src/store.rs` 的 `usage`），並保存帳號／Stripe 顧客／工作階段紀錄；影片內容不保存。確認日誌是否另外記 IP／request 路徑，以及保存期限。
+17d. 依上述**更新 App Store Connect 的 App Privacy 申報**與兩份 `PrivacyInfo.xcprivacy`、隱私權政策。若由開發者營運並留存帳號流量，至少要申報 Identifiers（帳號／User ID）與 Usage Data（用途 App Functionality），並據實說明是否連結身分。細節見 [`app-privacy.md`](app-privacy.md)。
+17e. 金流：Relay 的付費訂閱走 Stripe（`crates/relay`），這是主機／Relay 端，不在 iPhone App 內；不要把任何金鑰寫進 repo。
+
 ## E. 送審後
 
 15. 留意 **Resolution Center**。若被以 Guideline 5.2.3 等拒絕，依 [`review-risk.md`](review-risk.md) 的腳本回覆、申請通話或向 App Review Board 申訴。

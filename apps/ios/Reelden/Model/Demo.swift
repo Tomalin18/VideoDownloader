@@ -6,6 +6,10 @@
 // this in-memory store instead of making any request. Playback uses a bundled
 // sample clip (`demo-sample.mp4`), generated locally, not downloaded from anywhere.
 // Demo mode touches no backend, no relay, no payment and no credentials.
+//
+// The sample library behaves like the real host (crates/engine/src/manage.rs):
+// deleting a video removes it, renaming a folder/category moves its videos, and
+// deleting a non-empty folder/category is refused with the host's error code.
 
 import AVFoundation
 import Foundation
@@ -16,6 +20,10 @@ enum Demo {
     static let token = "demo"
     static var host: Host { Host(origin: origin, token: token) }
 
+    /// Length of the bundled sample clip, in seconds. Seed watch positions stay
+    /// within this so the demo's "continue watching" seeks to a valid point.
+    static let sampleSeconds: Double = 30
+
     /// Entry points a reviewer can use from the pairing screen's paste field.
     static func isTrigger(_ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -25,6 +33,25 @@ enum Demo {
     /// The bundled sample clip every demo video plays (local file, no network).
     static var sampleVideoURL: URL? {
         Bundle.main.url(forResource: "demo-sample", withExtension: "mp4")
+    }
+
+    /// A local (non-network) placeholder used when the sample clip is missing, so
+    /// demo playback fails closed instead of falling back to the sentinel origin.
+    static var missingSampleURL: URL {
+        URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("reelden-demo-missing.mp4")
+    }
+
+    /// App-group keys shared with the share extension (see ShareViewController).
+    /// Namespaced so they never collide with real paired-host data.
+    enum Shared {
+        static let inbox = "demo.inbox"       // [[url,folder,name]] pending from the share sheet
+        static let folders = "demo.folders"   // [String]
+        static let categories = "demo.categories" // [String]
+        static let unfiled = "demo.unfiled"   // String
+    }
+
+    static func text(_ key: String, _ fallback: String) -> String {
+        NSLocalizedString(key, value: fallback, comment: "")
     }
 }
 
@@ -38,33 +65,44 @@ extension Host {
 actor DemoBackend {
     static let shared = DemoBackend()
 
+    // Localised at init so a session's folders and jobs stay consistent.
+    private let featured = Demo.text("demo.category.featured", "精選")
+    private let lessons = Demo.text("demo.category.lessons", "教學")
+    private let unfiled: String
     private var categories: [String]
     private var folders: [String]
-    private let unfiled = "精選/未整理"
     private var jobs: [Job]
     private var counter = 100
 
     init() {
-        categories = ["精選", "教學"]
-        folders = ["精選/未整理", "精選/風景", "教學/入門"]
-        jobs = DemoBackend.seed()
+        let featured = self.featured
+        let lessons = self.lessons
+        unfiled = "\(featured)/\(Demo.text("demo.folder.unfiled", "未整理"))"
+        let scenery = "\(featured)/\(Demo.text("demo.folder.scenery", "風景"))"
+        let intro = "\(lessons)/\(Demo.text("demo.folder.intro", "入門"))"
+        categories = [featured, lessons]
+        folders = [unfiled, scenery, intro]
+        jobs = DemoBackend.seed(unfiled: unfiled, scenery: scenery, intro: intro)
+        publishFolders()
     }
 
     // MARK: Reads
 
     func jobList() -> JobList {
-        JobList(jobs: jobs, folders: folders, categories: categories, unfiled: unfiled, disk: true)
+        drainInbox()
+        return JobList(jobs: jobs, folders: folders, categories: categories, unfiled: unfiled, disk: true)
     }
 
     func folderList() -> FolderList {
-        FolderList(folders: folders, categories: categories, unfiled: unfiled, disk: true)
+        drainInbox()
+        return FolderList(folders: folders, categories: categories, unfiled: unfiled, disk: true)
     }
 
     // MARK: Writes
 
     func add(url: String, folder: String, name: String?) {
         counter += 1
-        let title = (name?.isEmpty == false ? name! : "示範影片")
+        let title = (name?.isEmpty == false) ? name! : Demo.text("demo.video.default", "示範影片")
         jobs.insert(
             Job(id: "demo-\(counter)", title: title, host: "demo", status: "queued",
                 error: nil, files: ["\(title).mp4"], folder: folders.contains(folder) ? folder : unfiled,
@@ -74,6 +112,10 @@ actor DemoBackend {
 
     func change(_ id: String, _ action: String) {
         switch action {
+        case "delete":
+            // The video UI sends "delete" for a finished video; remove it outright,
+            // like the host (crates/engine/src/http.rs change_job "delete").
+            jobs.removeAll { $0.id == id }
         case "cancel", "remove":
             jobs.removeAll { $0.id == id && $0.status != "done" }
         case "retry":
@@ -110,32 +152,93 @@ actor DemoBackend {
         let full = "\(category)/\(name)"
         if !categories.contains(category) { categories.append(category) }
         if !folders.contains(full) { folders.append(full) }
+        publishFolders()
         return full
     }
 
-    func renameFolder(_ folder: String, to name: String) {
+    /// Renames a folder and moves its videos with it, like the host
+    /// (manage.rs rename_folder UPDATEs jobs.folder).
+    func renameFolder(_ folder: String, to name: String) throws {
         guard let index = folders.firstIndex(of: folder) else { return }
         let category = folder.components(separatedBy: "/").first ?? folder
-        folders[index] = "\(category)/\(name)"
+        let renamed = "\(category)/\(name)"
+        folders[index] = renamed
+        jobs = jobs.map { job in
+            guard job.folder == folder else { return job }
+            return Self.moved(job, to: renamed)
+        }
+        publishFolders()
     }
 
-    func deleteFolder(_ folder: String) {
+    /// Deletes an empty folder; refuses a non-empty one with the host's error code.
+    func deleteFolder(_ folder: String) throws {
+        if jobs.contains(where: { $0.folder == folder }) {
+            throw APIError(code: "folder_not_empty", status: 409)
+        }
         folders.removeAll { $0 == folder }
+        publishFolders()
     }
 
     func addCategory(_ name: String) {
         if !categories.contains(name) { categories.append(name) }
+        publishFolders()
     }
 
-    func renameCategory(_ category: String, to name: String) {
+    /// Renames a category across its folders and their videos (manage.rs rename_category).
+    func renameCategory(_ category: String, to name: String) throws {
         guard let index = categories.firstIndex(of: category) else { return }
         categories[index] = name
-        folders = folders.map { $0.hasPrefix(category + "/") ? name + String($0.dropFirst(category.count)) : $0 }
+        let prefix = category + "/"
+        folders = folders.map { $0.hasPrefix(prefix) ? name + "/" + String($0.dropFirst(prefix.count)) : $0 }
+        jobs = jobs.map { job in
+            guard job.folder.hasPrefix(prefix) else { return job }
+            return Self.moved(job, to: name + "/" + String(job.folder.dropFirst(prefix.count)))
+        }
+        publishFolders()
     }
 
-    func deleteCategory(_ category: String) {
+    /// Deletes a category with no folders; refuses one that still has folders.
+    func deleteCategory(_ category: String) throws {
+        let prefix = category + "/"
+        if folders.contains(where: { $0.hasPrefix(prefix) }) {
+            throw APIError(code: "category_not_empty", status: 409)
+        }
         categories.removeAll { $0 == category }
-        folders.removeAll { $0.hasPrefix(category + "/") }
+        publishFolders()
+    }
+
+    // MARK: Share-sheet inbox (from the extension, via the app group)
+
+    /// Imports links the share extension queued while in demo mode, so they show up
+    /// in the library after the reviewer returns to the app. Test seam.
+    func importShared(_ entries: [[String: String]]) {
+        for entry in entries {
+            guard let url = entry["url"] else { continue }
+            let name = entry["name"]
+            add(url: url, folder: entry["folder"] ?? unfiled, name: name?.isEmpty == true ? nil : name)
+        }
+    }
+
+    private func drainInbox() {
+        let defaults = SharedStore.defaults
+        guard let pending = defaults.array(forKey: Demo.Shared.inbox) as? [[String: String]], !pending.isEmpty else { return }
+        defaults.removeObject(forKey: Demo.Shared.inbox)
+        importShared(pending)
+    }
+
+    /// Publishes the current folders so the share extension offers the same ones
+    /// (including any the user created in the app). Keyed, so no divergence from
+    /// re-translating in the extension.
+    private func publishFolders() {
+        let defaults = SharedStore.defaults
+        defaults.set(folders, forKey: Demo.Shared.folders)
+        defaults.set(categories, forKey: Demo.Shared.categories)
+        defaults.set(unfiled, forKey: Demo.Shared.unfiled)
+    }
+
+    private static func moved(_ job: Job, to folder: String) -> Job {
+        Job(id: job.id, title: job.title, host: job.host, status: job.status, error: job.error,
+            files: job.files, folder: folder, progress: job.progress, variants: job.variants, watched: job.watched)
     }
 
     private func replace(_ id: String, _ transform: (Job) -> Job) {
@@ -145,25 +248,27 @@ actor DemoBackend {
 
     // MARK: Seed library
 
-    private static func seed() -> [Job] {
+    private static func seed(unfiled: String, scenery: String, intro: String) -> [Job] {
         let now = Int64(Date().timeIntervalSince1970)
+        // Watch positions stay inside the sample clip (Demo.sampleSeconds).
+        let partial = (Demo.sampleSeconds / 3).rounded()   // a resumable position, < 95% of length
         return [
-            Job(id: "demo-running", title: "正在下載的影片", host: "demo", status: "running",
-                error: nil, files: [], folder: "精選/未整理",
+            Job(id: "demo-running", title: Demo.text("demo.video.downloading", "正在下載的影片"),
+                host: "demo", status: "running", error: nil, files: [], folder: unfiled,
                 progress: Job.Download(bytes: 48_000_000, percent: 42), variants: nil, watched: nil),
-            Job(id: "demo-sunset", title: "海邊的日落", host: "demo", status: "done",
-                error: nil, files: ["海邊的日落.mp4"], folder: "精選/風景",
+            Job(id: "demo-sunset", title: Demo.text("demo.video.sunset", "海邊的日落"),
+                host: "demo", status: "done", error: nil, files: ["sunset.mp4"], folder: scenery,
                 progress: nil, variants: nil,
-                watched: ["0": Job.Watched(seconds: 120, duration: 360, updated_at: now - 60)]),
-            Job(id: "demo-city", title: "城市縮時", host: "demo", status: "done",
-                error: nil, files: ["城市縮時.mp4"], folder: "精選/風景",
+                watched: ["0": Job.Watched(seconds: partial, duration: Demo.sampleSeconds, updated_at: now - 60)]),
+            Job(id: "demo-city", title: Demo.text("demo.video.city", "城市縮時"),
+                host: "demo", status: "done", error: nil, files: ["city.mp4"], folder: scenery,
                 progress: nil, variants: nil, watched: nil),
-            Job(id: "demo-lesson-1", title: "入門教學 第1集", host: "demo", status: "done",
-                error: nil, files: ["入門教學 第1集.mp4"], folder: "教學/入門",
+            Job(id: "demo-lesson-1", title: Demo.text("demo.video.lesson1", "入門教學 第1集"),
+                host: "demo", status: "done", error: nil, files: ["lesson-1.mp4"], folder: intro,
                 progress: nil, variants: nil,
-                watched: ["0": Job.Watched(seconds: 300, duration: 300, updated_at: now - 3600)]),
-            Job(id: "demo-lesson-2", title: "入門教學 第2集", host: "demo", status: "done",
-                error: nil, files: ["入門教學 第2集.mp4"], folder: "教學/入門",
+                watched: ["0": Job.Watched(seconds: Demo.sampleSeconds, duration: Demo.sampleSeconds, updated_at: now - 3600)]),
+            Job(id: "demo-lesson-2", title: Demo.text("demo.video.lesson2", "入門教學 第2集"),
+                host: "demo", status: "done", error: nil, files: ["lesson-2.mp4"], folder: intro,
                 progress: nil, variants: nil, watched: nil),
         ]
     }

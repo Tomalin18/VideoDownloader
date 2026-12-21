@@ -28,13 +28,38 @@ private struct Host {
     var isDemo: Bool { origin == "https://demo.reelden.app" }
 }
 
-// Demo library mirrored from DemoBackend, so the share flow works end to end in
-// demo mode (App Store review) without a paired computer and without any network.
+// Demo library bridge, so the share flow works end to end in demo mode (App Store
+// review) without a paired computer and without any network. Folders come from what
+// the app published to the app group (so folders the user created in the app appear
+// here too); the shared link is queued into the app group and imported by the app's
+// DemoBackend when the reviewer returns. Keys mirror Demo.Shared in the app.
 private enum DemoShare {
-    static let folders = ["精選/未整理", "精選/風景", "教學/入門"]
-    static let categories = ["精選", "教學"]
-    static let unfiled = "精選/未整理"
-    static var list: Folders { Folders(folders: folders, categories: categories, unfiled: unfiled, disk: true) }
+    static let inboxKey = "demo.inbox"
+    static let foldersKey = "demo.folders"
+    static let categoriesKey = "demo.categories"
+    static let unfiledKey = "demo.unfiled"
+
+    static func list(_ defaults: UserDefaults?) -> Folders {
+        let featured = text("demo.category.featured", "精選")
+        let lessons = text("demo.category.lessons", "教學")
+        let seedUnfiled = "\(featured)/\(text("demo.folder.unfiled", "未整理"))"
+        let seedFolders = [seedUnfiled,
+                           "\(featured)/\(text("demo.folder.scenery", "風景"))",
+                           "\(lessons)/\(text("demo.folder.intro", "入門"))"]
+        return Folders(folders: defaults?.stringArray(forKey: foldersKey) ?? seedFolders,
+                       categories: defaults?.stringArray(forKey: categoriesKey) ?? [featured, lessons],
+                       unfiled: defaults?.string(forKey: unfiledKey) ?? seedUnfiled,
+                       disk: true)
+    }
+
+    static func enqueue(url: String, folder: String, name: String?, into defaults: UserDefaults?) {
+        guard let defaults else { return }
+        var pending = (defaults.array(forKey: inboxKey) as? [[String: String]]) ?? []
+        var entry = ["url": url, "folder": folder]
+        if let name, !name.isEmpty { entry["name"] = name }
+        pending.append(entry)
+        defaults.set(pending, forKey: inboxKey)
+    }
 }
 
 private struct Folders: Decodable {
@@ -299,9 +324,10 @@ final class ShareViewController: UIViewController {
         sendButton.isEnabled = false
         status(nil)
         if host.isDemo {
-            let list = DemoShare.list
+            let list = DemoShare.list(defaults)
             unfiled = list.unfiled
-            folder = list.unfiled
+            let remembered = defaults?.string(forKey: "lastFolder")
+            folder = list.folders.contains(remembered ?? "") ? remembered : list.unfiled
             updateFolderMenu(list)
             sendButton.isEnabled = true
             return
@@ -384,6 +410,11 @@ final class ShareViewController: UIViewController {
         spinner.startAnimating()
         status(nil)
         if host.isDemo {
+            // Queue into the app group; the app's DemoBackend imports it on return,
+            // so the shared link really appears in the demo library.
+            DemoShare.enqueue(url: shared.absoluteString, folder: folder,
+                              name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              into: defaults)
             defaults?.set(folder, forKey: "lastFolder")
             defaults?.set(host.origin, forKey: "lastHost")
             spinner.stopAnimating()
