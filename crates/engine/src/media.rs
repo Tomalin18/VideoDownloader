@@ -117,6 +117,31 @@ impl Media {
         Some(self.dir.join(format!("{}.{}.mp4", Self::key(path)?, variant.name())))
     }
 
+    /// Keeps the prepared versions and thumbnail of a file that was renamed or moved (`old` is its previous key).
+    pub fn carry(&self, old: &str, path: &Path) {
+        let Some(new) = Self::key(path) else { return };
+        if new == old {
+            return;
+        }
+        for suffix in Self::suffixes() {
+            let _ = fs::rename(self.dir.join(format!("{old}.{suffix}")), self.dir.join(format!("{new}.{suffix}")));
+        }
+    }
+
+    /// Removes the prepared versions and thumbnail of a file about to be deleted.
+    pub fn forget(&self, path: &Path) {
+        let Some(key) = Self::key(path) else { return };
+        for suffix in Self::suffixes() {
+            let _ = fs::remove_file(self.dir.join(format!("{key}.{suffix}")));
+        }
+    }
+
+    fn suffixes() -> Vec<String> {
+        let mut suffixes = vec!["jpg".to_string()];
+        suffixes.extend([Variant::Compat, Variant::Compact].map(|v| format!("{}.mp4", v.name())));
+        suffixes
+    }
+
     /// Variants already prepared for this file.
     pub fn ready(&self, path: &Path) -> Vec<Variant> {
         [Variant::Compat, Variant::Compact]

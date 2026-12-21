@@ -21,6 +21,9 @@ final class AppModel {
     private(set) var jobs: [Job] = []
     private(set) var folders: [String] = []
     private(set) var diskReady = true
+    /// The host's categories and default folder (from /api/folders).
+    private(set) var categoryNames: [String] = []
+    private(set) var unfiled = ""
     /// Set by deep links and pairing pages; RootView shows the pairing flow.
     var pairingLink: String?
 
@@ -46,6 +49,10 @@ final class AppModel {
             folders = list.folders
             diskReady = list.disk
             connection = .ready
+            if categoryNames.isEmpty, let info = try? await api.folders() {
+                categoryNames = info.categories
+                unfiled = info.unfiled
+            }
         } catch let error as APIError where error.status == 401 {
             connection = .signedOut
         } catch {
@@ -75,6 +82,7 @@ final class AppModel {
     func switchTo(_ host: Host) async {
         hosts.select(host)
         jobs = []
+        categoryNames = []
         connection = .connecting
         await refresh()
     }
@@ -83,6 +91,7 @@ final class AppModel {
     func paired(_ host: Host) async {
         hosts.save(host)
         jobs = []
+        categoryNames = []
         connection = .connecting
         await refresh()
     }
@@ -91,6 +100,7 @@ final class AppModel {
     func forget(_ host: Host) async {
         hosts.remove(host)
         jobs = []
+        categoryNames = []
         connection = hosts.current == nil ? .unpaired : .connecting
         await refresh()
     }
@@ -114,7 +124,7 @@ final class AppModel {
 
     /// Top-level categories (the part before "/"), in the host's order.
     var categories: [String] {
-        var seen: [String] = []
+        var seen: [String] = categoryNames
         for folder in folders {
             let category = folder.components(separatedBy: "/").first ?? folder
             if !seen.contains(category) { seen.append(category) }
@@ -148,6 +158,20 @@ final class AppModel {
     }
 
     // MARK: Changes
+
+    /// Runs a library change and refreshes; returns a message to show if it failed.
+    @MainActor
+    func change(_ work: (API) async throws -> Void) async -> String? {
+        guard let api else { return errorMessage(URLError(.notConnectedToInternet)) }
+        do {
+            try await work(api)
+            await refresh()
+            return nil
+        } catch {
+            await refresh()
+            return errorMessage(error)
+        }
+    }
 
     @MainActor
     func markWatched(_ video: Video, _ watched: Bool) async {

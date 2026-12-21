@@ -37,6 +37,7 @@ function render(state) {
     if (t(`errors.${code}`) !== `errors.${code}`) $("relay-status").textContent = t(`errors.${code}`);
   }
   $("pair").disabled = !(config.library && (config.public_url || config.relay));
+  $("open-library").disabled = $("pair").disabled;
 }
 
 async function refresh() {
@@ -98,6 +99,7 @@ $("install-update").addEventListener("click", () => run($("install-update"), asy
 $("install").addEventListener("click", () => invoke("open_external", { url: "https://tailscale.com/download" }));
 $("approve").addEventListener("click", () => approvalLink && invoke("open_external", { url: approvalLink }));
 $("pair").addEventListener("click", () => invoke("open_window", { kind: "pair" }));
+$("open-library").addEventListener("click", () => invoke("open_window", { kind: "library" }));
 
 loadLabels().then(() => {
   document.title = t("windows.setup");
