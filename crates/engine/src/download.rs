@@ -310,49 +310,113 @@ pub fn tool_version(program: &Path) -> Option<String> {
     Some(version)
 }
 
-/// Runs `<program> --version` with a hard deadline. Returns `None` on spawn
-/// failure, non-zero/empty output, or timeout; on timeout the child is killed
-/// and reaped so no zombie survives. Output is read only after the child exits
-/// and capped, so a chatty or stuck tool cannot flood memory or wedge the wait.
+/// Runs `<program> --version` under a single hard deadline and returns its first
+/// output line, or `None` on spawn failure, a non-zero exit, empty output, or
+/// timeout.
+///
+/// The whole operation is bounded, with three failure modes handled explicitly:
+/// - **stdout is drained concurrently** into a 64 KiB-capped buffer (reading on
+///   past the cap, discarding the overflow) so a tool that prints more than a pipe
+///   buffer can hold still runs to completion instead of blocking on a full pipe
+///   and being mistaken for stuck;
+/// - the child is spawned in **its own process group**, and on timeout the whole
+///   group is killed — so a `--version` that forks a grandchild holding stdout open
+///   (while the direct child has already exited) cannot keep the pipe, and the read
+///   cannot outlive the deadline;
+/// - the drained output is collected with a timed receive, so even a wedged reader
+///   thread never blocks the caller past the deadline.
 fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
+    const CAP: usize = 64 * 1024;
     let arg = if program.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("ffmpeg") || n.contains("ffprobe")) {
         "-version"
     } else {
         "--version"
     };
-    let mut child = Command::new(program)
-        .arg(arg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut command = Command::new(program);
+    command.arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // New process group led by the child, so the whole tree can be killed at once.
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
+    let pid = child.id();
+    let stdout = child.stdout.take();
+
+    // Drain stdout on a dedicated thread, bounded but always reading to EOF so the
+    // pipe can never fill and wedge the child; hand the bytes back over a channel.
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match out.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => {
+                        if buf.len() < CAP {
+                            let room = CAP - buf.len();
+                            buf.extend_from_slice(&chunk[..k.min(room)]);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+
+    // Wait for exit or the deadline.
     let deadline = Instant::now() + timeout;
+    let mut status = None;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(s)) => {
+                status = Some(s);
+                break;
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+            Err(_) => break,
         }
     }
-    let mut buf = Vec::new();
-    if let Some(out) = child.stdout.take() {
-        let _ = out.take(64 * 1024).read_to_end(&mut buf);
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    // Kill the whole group so any lingering writer (the child or a grandchild still
+    // holding stdout) is gone and the drain thread reaches EOF promptly, then reap.
+    kill_process_group(pid);
+    let _ = child.wait();
+
+    // Collect the drained bytes within the remaining budget (the group kill makes
+    // EOF prompt); never block the caller past the deadline.
+    let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
+    let buf = rx.recv_timeout(remaining).unwrap_or_default();
+
+    // Only a clean, timely exit is trusted — a non-zero or timed-out probe is `None`
+    // (and so is never cached by the caller).
+    if !status?.success() {
+        return None;
     }
     let text = String::from_utf8_lossy(&buf);
     text.lines().next().map(|line| line.trim().to_string()).filter(|s| !s.is_empty())
 }
+
+/// Kills the process group led by `pid` (SIGKILL). On non-unix this is a no-op;
+/// the direct child is handled by [`std::process::Child::kill`] on the caller side.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    // Safety: killpg is a simple signal syscall; a stale pgid merely yields ESRCH.
+    unsafe {
+        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {
@@ -449,32 +513,74 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A tool whose `--version` never returns must not hang the caller: the
-    /// probe is killed at the deadline and reports `None` promptly. This is the
-    /// guarantee that keeps a wedged yt-dlp from freezing the DB/queue lock.
+    #[cfg(unix)]
+    fn version_script(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("reelden-ver-{}-{name}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join(name);
+        let mut f = std::fs::File::create(&script).unwrap();
+        write!(f, "{body}").unwrap();
+        f.set_permissions(std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, script)
+    }
+
+    /// A tool whose `--version` never returns must not hang the caller: the probe
+    /// is killed at the deadline and reports `None` promptly. This is the guarantee
+    /// that keeps a wedged yt-dlp from freezing the DB/queue lock.
     #[test]
     #[cfg(unix)]
     fn tool_version_times_out_on_a_stuck_tool() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("reelden-ver-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let script = dir.join("stuck-tool");
-        {
-            let mut f = std::fs::File::create(&script).unwrap();
-            // Ignores any argument (including --version) and hangs well past the deadline.
-            writeln!(f, "#!/bin/sh\nsleep 30").unwrap();
-            f.set_permissions(std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let (dir, script) = version_script("stuck", "#!/bin/sh\nsleep 30\n");
         let started = Instant::now();
         let got = tool_version_within(&script, Duration::from_millis(200));
         let elapsed = started.elapsed();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, None, "a stuck --version yields no version string");
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "the probe must return near the 200ms deadline, not block; took {elapsed:?}"
+        assert!(elapsed < Duration::from_secs(3), "must return near the 200ms deadline; took {elapsed:?}");
+    }
+
+    /// The direct process prints a line and exits, but a backgrounded grandchild
+    /// keeps stdout open. The probe must return the line at once (killing the group),
+    /// never block until the grandchild dies.
+    #[test]
+    #[cfg(unix)]
+    fn tool_version_does_not_block_on_a_grandchild_holding_stdout() {
+        let (dir, script) = version_script("grandchild", "#!/bin/sh\nsleep 30 &\necho 'yt-dlp 1.2.3'\nexit 0\n");
+        let started = Instant::now();
+        let got = tool_version_within(&script, Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.as_deref(), Some("yt-dlp 1.2.3"), "the printed version is returned");
+        assert!(elapsed < Duration::from_secs(3), "must not wait for the grandchild; took {elapsed:?}");
+    }
+
+    /// A tool that prints far more than a pipe buffer then exits cleanly must not be
+    /// mistaken for stuck: concurrent draining keeps the pipe from filling.
+    #[test]
+    #[cfg(unix)]
+    fn tool_version_handles_output_larger_than_the_pipe() {
+        let (dir, script) = version_script(
+            "chatty",
+            "#!/bin/sh\necho 'yt-dlp 9.9.9'\nhead -c 200000 /dev/zero | tr '\\0' x\nexit 0\n",
         );
+        let started = Instant::now();
+        let got = tool_version_within(&script, Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.as_deref(), Some("yt-dlp 9.9.9"), "a chatty-but-finishing tool still reports its version");
+        assert!(elapsed < Duration::from_secs(3), "draining keeps it from blocking; took {elapsed:?}");
+    }
+
+    /// A non-zero exit is not trusted: its output must be discarded (and so never
+    /// cached), even if it printed something version-looking.
+    #[test]
+    #[cfg(unix)]
+    fn tool_version_rejects_a_nonzero_exit() {
+        let (dir, script) = version_script("failing", "#!/bin/sh\necho 'fake 1.0'\nexit 1\n");
+        let got = tool_version_within(&script, Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, None, "a tool that exits non-zero yields no version");
     }
 }

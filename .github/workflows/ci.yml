@@ -37,3 +37,5 @@ jobs:
         run: node crates/engine/web/tests/glow-reattach.test.mjs
       - name: Download failure reason/retry presentation test
         run: node crates/engine/web/tests/failure-reason.test.mjs
+      - name: Diagnostics dialog layout regression test
+        run: node crates/engine/web/tests/diagnostics-dialog.test.mjs

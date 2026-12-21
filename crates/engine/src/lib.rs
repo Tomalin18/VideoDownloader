@@ -191,6 +191,28 @@ pub(crate) fn migrate_jobs(db: &Connection) -> rusqlite::Result<()> {
     if !has_diagnostics {
         db.execute_batch("ALTER TABLE jobs ADD COLUMN diagnostics TEXT")?;
     }
+    // Re-mask any diagnostics already on disk with the current, stronger rules, so a
+    // log written by an earlier engine (whose masking may have let a secret through)
+    // cannot keep it. Masking is idempotent, so re-running this on already-clean rows
+    // is harmless; the retention cap keeps the row count small.
+    remask_existing_diagnostics(db)?;
+    Ok(())
+}
+
+/// Re-applies [`diagnostics::mask`] to every stored diagnostic log. A secret that an
+/// older, weaker mask left in the database is scrubbed on the next startup.
+fn remask_existing_diagnostics(db: &Connection) -> rusqlite::Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = db.prepare("SELECT id, diagnostics FROM jobs WHERE diagnostics IS NOT NULL")?;
+        let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, log) in rows {
+        let masked = diagnostics::mask(&log);
+        if masked != log {
+            db.execute("UPDATE jobs SET diagnostics=?1 WHERE id=?2", params![masked, id])?;
+        }
+    }
     Ok(())
 }
 
@@ -520,7 +542,10 @@ impl Engine {
                 }
                 diag.blank();
                 diag.note(format!("嘗試 {n}/{}", total_retries + 1));
-                let mut errors: Vec<String> = Vec::new();
+                // A bounded error buffer: the most recent lines plus one representative
+                // per permanent category, so a decisive early signal is never buried and
+                // the buffer cannot grow on a flood of identical errors.
+                let mut errors = diagnostics::ErrorLog::new(12);
                 let mut files: Vec<String> = Vec::new();
                 let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, &control, &mut diag, &mut |line| {
                     if let Some(current) = read_progress(line) {
@@ -531,27 +556,21 @@ impl Engine {
                             files.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
                         }
                     } else if line.contains("Playwright") || line.contains("加密媒體") || line.to_ascii_lowercase().contains("error:") {
-                        // Mask before truncating: a secret that straddles the 500-char
-                        // cut must be redacted while it is still whole, never left half
-                        // in the kept portion where the per-line cap could strip the
-                        // marker the mask rules key on.
+                        // Mask before truncating: the stored line is redacted while whole,
+                        // so the per-line 500-char cap can never split a secret and leave
+                        // its tail behind.
                         errors.push(diagnostics::mask(line).chars().take(500).collect());
-                        // Keep the buffer bounded to the most recent lines, but never
-                        // drop one that carries a permanent signal (login/removed/DRM/…):
-                        // otherwise a trailing burst of 403s would bury an earlier,
-                        // decisive "sign in to confirm your age" and the job would be
-                        // retried instead of failed.
-                        diagnostics::retain_recent(&mut errors, 12);
                     }
                 });
                 if success && !files.is_empty() {
                     final_files = files;
                     return retry::Step::Done;
                 }
-                let failure = diagnostics::classify(&errors);
+                let error_lines = errors.lines();
+                let failure = diagnostics::classify(&error_lines);
                 reason = failure.code;
                 diag.note(format!("  → {}（{}）", failure.code, if failure.retryable { "暫時，將重試" } else { "永久" }));
-                for line in &errors {
+                for line in &error_lines {
                     diag.note(format!("  {line}"));
                 }
                 if failure.retryable {
@@ -673,7 +692,12 @@ impl Engine {
             match std::fs::remove_dir_all(&directory) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!("warning: 無法清除工作目錄 {}：{error}", directory.display()),
+                // Mask the message: the temp path carries the home-directory user
+                // name, and the I/O error can echo a path too.
+                Err(error) => eprintln!(
+                    "warning: {}",
+                    diagnostics::mask(&format!("無法清除工作目錄 {}：{error}", directory.display()))
+                ),
             }
         }
     }
@@ -965,6 +989,24 @@ mod tests {
     }
 
     #[test]
+    fn migration_remasks_existing_diagnostics() {
+        // A log stored by an earlier engine still holds a raw secret. Re-running the
+        // migration (every startup) must scrub it with the current, stronger rules.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        migrate_jobs(&db).unwrap();
+        db.execute(
+            "INSERT INTO jobs(id,url,title,host,status,error,diagnostics) \
+             VALUES('old','u','t','h','failed','login','Cookie: fake-token-old\n--password fake-pw-old')",
+            [],
+        )
+        .unwrap();
+        migrate_jobs(&db).unwrap();
+        let d: String = db.query_row("SELECT diagnostics FROM jobs WHERE id='old'", [], |r| r.get(0)).unwrap();
+        assert!(!d.contains("fake-token-old"), "old cookie secret must be scrubbed: {d}");
+        assert!(!d.contains("fake-pw-old"), "old password secret must be scrubbed: {d}");
+    }
+
+    #[test]
     fn prune_diagnostics_keeps_only_the_most_recent_failed_logs() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         migrate_jobs(&db).unwrap();
@@ -1191,6 +1233,72 @@ mod tests {
             let _ = canceller.join();
             let (status, _error, _diag) = job_row(&fx.engine, &id);
             assert!(status == "canceled" || status == "canceling", "a cancel during retry settles as canceled, got {status}");
+        }
+
+        /// The end-to-end guarantee: a secret printed on the tool's stderr must never
+        /// reach the stored `jobs.diagnostics`, in any of its shapes.
+        #[test]
+        fn a_secret_in_tool_output_never_reaches_the_database() {
+            let err = "ERROR: auth failed password=fake-token-aaa cookie=fake-sid-bbb \
+                       Authorization: Bearer fake-bearer-ccc https://u:fake-pw-ddd@h/x";
+            let fx = fixture(99, false, err, "0");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, _error, diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "failed");
+            let log = diag.expect("a failed job stores a diagnostic log");
+            for secret in ["fake-token-aaa", "fake-sid-bbb", "fake-bearer-ccc", "fake-pw-ddd"] {
+                assert!(!log.contains(secret), "secret `{secret}` leaked into the database: {log}");
+            }
+        }
+
+        /// A real failing run must enforce the diagnostics retention cap, not just the
+        /// unit-tested helper: with the cap-worth of older logs already present, the
+        /// run writes its own and prunes the oldest, leaving exactly the cap stored.
+        #[test]
+        fn a_failing_run_prunes_to_the_retention_cap() {
+            let fx = fixture(99, false, "ERROR: Video unavailable", "0");
+            // Seed DIAGNOSTICS_KEEP older failed jobs, each with a log (lower rowids).
+            {
+                let db = fx.engine.db.lock().unwrap();
+                for i in 0..DIAGNOSTICS_KEEP {
+                    db.execute(
+                        "INSERT INTO jobs(id,url,title,host,status,error,diagnostics) \
+                         VALUES(?1,'u','t','h','failed','removed','old log')",
+                        params![format!("seed{i}")],
+                    )
+                    .unwrap();
+                }
+            }
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let kept: i64 = fx
+                .engine
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM jobs WHERE diagnostics IS NOT NULL", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept, DIAGNOSTICS_KEEP, "the run must prune stored logs down to the cap");
+            // The newest failure (this run) is among those kept.
+            let (_s, _e, diag) = job_row(&fx.engine, &id);
+            assert!(diag.is_some(), "the just-failed job keeps its log");
+        }
+
+        /// The collector is case-insensitive: a tool that prints a lowercase `error:`
+        /// line is still captured and classified (not dropped, which would misclassify
+        /// the job as a generic failure).
+        #[test]
+        fn lowercase_error_line_is_collected_and_classified() {
+            let fx = fixture(99, false, "error: Video unavailable. This video has been removed", "0");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, error, _diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "failed");
+            assert_eq!(error.as_deref(), Some("removed"), "a lowercase error line must still be collected and classified");
         }
     }
 }

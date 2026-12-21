@@ -180,6 +180,19 @@ mod tests {
     }
 
     #[test]
+    fn schedule_adds_real_jitter() {
+        // The backoff must not be a fixed value: many calls produce more than one
+        // distinct delay, so simultaneously-throttled jobs don't retry in lockstep.
+        // (Removing the jitter would make every call equal and fail this.)
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..500 {
+            seen.insert(schedule(1, &BASE_DELAYS));
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        assert!(seen.len() > 1, "schedule must add jitter, got a single value {seen:?}");
+    }
+
+    #[test]
     fn schedule_stays_within_base_and_twenty_percent() {
         // Every real retry's jittered delay sits in [base, base + 20%].
         for n in 1..=3u32 {

@@ -265,8 +265,10 @@ dialog label + select, dialog label + input { margin-bottom: 14px; }
 /* Diagnostics dialog: the log can hold very long single lines (a 1000-char URL)
    and many of them. Keep it in its own bounded, scrollable box with wrapping, so
    the dialog itself never scrolls sideways and the title, reason and the
-   copy/close buttons stay on screen regardless of log width or height. */
-#diagnostics-dialog {
+   copy/close buttons stay on screen regardless of log width or height.
+   The flex layout is scoped to [open] so it does not override the user agent's
+   `display: none` for a closed <dialog> (which would leave it visible when shut). */
+#diagnostics-dialog[open] {
   display: flex; flex-direction: column;
   padding: 24px; gap: 12px; max-height: min(82vh, 680px);
 }

@@ -13,9 +13,11 @@
 //!   masked string capped at [`MAX_LOG`] bytes, keeping the head and tail.
 
 use regex::Regex;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
 
 /// Upper bound for a stored diagnostic log. Kept small: it is a per-job aid, not
 /// a full transcript. When exceeded the head and tail are kept and the middle is
@@ -90,36 +92,77 @@ pub fn classify(lines: &[String]) -> Failure {
     Failure::permanent("download_failed")
 }
 
-/// Whether a single error line, on its own, carries a *permanent* failure signal
-/// (DRM, disk full, login/age/region, removed, not-found). The engine's per-job
-/// error buffer keeps only the most recent lines; it uses this so an early, decisive
-/// signal — e.g. "Sign in to confirm your age" followed by a burst of trailing 403s —
-/// is pinned and still reaches [`classify`] instead of being dropped and mistaken
-/// for an intermittent 403.
-pub fn is_permanent_signal(line: &str) -> bool {
+/// The permanent failure category a single line carries on its own, if any: DRM(0),
+/// disk full(1), login/age/region(2), removed(3), not-found(4). Used to pin one
+/// decisive early error without unbounded growth.
+pub fn permanent_category(line: &str) -> Option<u8> {
     static PATTERNS: OnceLock<Patterns> = OnceLock::new();
     let p = PATTERNS.get_or_init(Patterns::new);
     let text = line.to_lowercase();
-    p.drm.is_match(&text)
-        || p.disk_full.is_match(&text)
-        || p.login.is_match(&text)
-        || p.removed.is_match(&text)
-        || p.not_found.is_match(&text)
+    if p.drm.is_match(&text) {
+        Some(0)
+    } else if p.disk_full.is_match(&text) {
+        Some(1)
+    } else if p.login.is_match(&text) {
+        Some(2)
+    } else if p.removed.is_match(&text) {
+        Some(3)
+    } else if p.not_found.is_match(&text) {
+        Some(4)
+    } else {
+        None
+    }
 }
 
-/// Caps `buffer` to at most `max` of its most recent lines, but never drops an
-/// earlier line that carries a permanent signal ([`is_permanent_signal`]). This
-/// keeps the error buffer bounded during a long, noisy failure while guaranteeing
-/// a decisive early error (login/age/removed/DRM) still reaches [`classify`].
-pub fn retain_recent(buffer: &mut Vec<String>, max: usize) {
-    if buffer.len() <= max {
-        return;
+const PERMANENT_CATEGORIES: usize = 5;
+
+/// A bounded accumulator of error lines for one job.
+///
+/// It keeps the most recent `max_recent` lines plus, for each permanent category,
+/// the first line that carried it — so a decisive early signal ("Sign in to confirm
+/// your age") still reaches [`classify`] after a trailing burst of 403s, while the
+/// buffer stays bounded (`max_recent + 5`) no matter how many lines stream in. This
+/// replaces an earlier approach that pinned *every* permanent line and grew without
+/// limit on a flood of identical errors.
+#[derive(Default)]
+pub struct ErrorLog {
+    recent: VecDeque<String>,
+    pinned: Vec<String>,
+    seen: [bool; PERMANENT_CATEGORIES],
+    max_recent: usize,
+}
+
+impl ErrorLog {
+    pub fn new(max_recent: usize) -> Self {
+        Self { recent: VecDeque::new(), pinned: Vec::new(), seen: [false; PERMANENT_CATEGORIES], max_recent }
     }
-    let recent_start = buffer.len() - max;
-    let mut kept: Vec<String> =
-        buffer[..recent_start].iter().filter(|l| is_permanent_signal(l)).cloned().collect();
-    kept.extend_from_slice(&buffer[recent_start..]);
-    *buffer = kept;
+
+    pub fn push(&mut self, line: String) {
+        if let Some(cat) = permanent_category(&line) {
+            let idx = cat as usize;
+            if !self.seen[idx] {
+                self.seen[idx] = true;
+                self.pinned.push(line.clone());
+            }
+        }
+        self.recent.push_back(line);
+        while self.recent.len() > self.max_recent {
+            self.recent.pop_front();
+        }
+    }
+
+    /// The pinned representatives (not already in the recent window) followed by the
+    /// recent window, in order — what [`classify`] and the diagnostic log should see.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out: Vec<String> =
+            self.pinned.iter().filter(|p| !self.recent.contains(p)).cloned().collect();
+        out.extend(self.recent.iter().cloned());
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.recent.is_empty() && self.pinned.is_empty()
+    }
 }
 
 struct Patterns {
@@ -154,93 +197,373 @@ impl Patterns {
     }
 }
 
-/// Masks secrets in `text` for display and copying. The cleanup is structured
-/// and conservative: the text is first percent-decoded and shell-unescaped so a
-/// secret cannot hide behind `%74oken=` or `'\''`-escaping, then each shape a
-/// credential can take — URL userinfo, HTTP headers (including a folded value on
-/// the next line), bearer/basic tokens, credential CLI flags, JSON fields and
-/// `key=value` parameters whose key names a secret — is redacted. User-identifying
-/// details (the home-directory user name wherever it appears, an email address,
-/// the machine's `.local` name) are removed too. Public and private IPs are kept
-/// on purpose: they help diagnose a LAN and are not themselves a secret.
+/// Masks secrets in `text` for display and copying.
+///
+/// The strategy is deliberately conservative — a secret feature, so over-masking
+/// is preferred to a leak — and works line by line:
+///
+/// 1. The whole text is first *prepared*: full-width/compatibility forms folded to
+///    ASCII (NFKC), zero-width characters stripped, and indented continuation lines
+///    unfolded onto the line they continue.
+/// 2. Each line is normalised *for detection only* (`\uXXXX` and percent escapes
+///    decoded, up to three passes) so a key hidden behind `%2574oken` or `pass\u0077ord`
+///    is still recognised.
+/// 3. If a line carries a secret — URL userinfo, an HTTP credential header, a
+///    `bearer`/`basic` scheme, a credential CLI flag, or any `key=`/`key:` whose key
+///    name contains a sensitive word at a word boundary — the value is removed. The
+///    value runs to its quote, delimiter or (for headers / uncertain cases) the end
+///    of the line, and a dangling `key:`/`key=` makes the following line a value too.
+///    Only lines with a secret are rewritten; a line without one is emitted verbatim,
+///    so a non-secret `title=100%25%20done` is never re-encoded and `design=`/`monkey=`
+///    are never mistaken for `sig`/`key`.
+/// 4. Identity (home-directory user name anywhere, email, `.local` host) is removed
+///    from every line. Public and private IPs are kept on purpose.
 pub fn mask(text: &str) -> String {
-    // 1) Normalise so an encoded or shell-escaped secret becomes a plain one the
-    //    rules below can see: `key%3DS`/`%74oken=S` decode to `key=S`/`token=S`,
-    //    and a shell single-quote escape (`'\''`) that splices a quoted value is
-    //    joined back together.
-    let mut out = percent_decode_lossy(text).replace("'\\''", "");
+    let user = home_user(text);
+    let user_re = user.as_deref().filter(|n| n.chars().count() >= 3).and_then(|n| {
+        Regex::new(&format!(r"(?i)\b{}\b", regex::escape(n))).ok()
+    });
 
-    // The home user name, captured before the path rules rewrite it, so the same
-    // name can be scrubbed everywhere else it appears (other volumes, an email
-    // local-part, a bare mention).
-    let user = home_user(&out);
-
-    for (re, replacement) in rules() {
-        out = re.replace_all(&out, *replacement).into_owned();
+    let mut out: Vec<String> = Vec::new();
+    // Carries a secret from the line that introduced it onto the lines that continue
+    // its value: `Header` redacts the following indented continuation lines, `Dangling`
+    // redacts exactly the next line (a `key:` / `key=` / flag with its value wrapped
+    // onto the next line, indented or not).
+    let mut pending = Continuation::None;
+    for raw in text.split('\n') {
+        let indented = raw.starts_with(' ') || raw.starts_with('\t');
+        let line = match pending {
+            Continuation::Dangling => {
+                pending = if indented { Continuation::Header } else { Continuation::None };
+                "<redacted>".to_string()
+            }
+            Continuation::Header if indented => "<redacted>".to_string(),
+            _ => {
+                pending = Continuation::None;
+                let norm = normalize_for_detection(raw);
+                let (redacted, end, changed) = redact_line(&norm);
+                if changed {
+                    pending = end;
+                    redacted
+                } else {
+                    // No secret on this line: keep it verbatim (no re-encoding, so a
+                    // non-secret title=100%25%20done or full-width text is unchanged).
+                    raw.to_string()
+                }
+            }
+        };
+        out.push(mask_identity(&line, user_re.as_ref()));
     }
+    out.join("\n")
+}
 
-    if let Some(name) = user {
-        // Skip very short names: too likely to be a common word and over-redact.
-        if name.chars().count() >= 3 {
-            if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&name))) {
-                out = re.replace_all(&out, "<user>").into_owned();
+/// How a redacted value continues past the end of its line.
+#[derive(Clone, Copy, PartialEq)]
+enum Continuation {
+    None,
+    /// A `key:` / `key=` / credential flag whose value is on the next line.
+    Dangling,
+    /// A header whose value ran to end of line; indented continuation lines follow.
+    Header,
+}
+
+/// Key-name words that mark a value as a credential. A key token is sensitive when
+/// one of its `[A-Za-z0-9]+` sub-words (split on `_`, `-`, `.`, `[`, `]`) equals one
+/// of these — a *whole-word* match, so `api_key`/`x-auth-token` hit but `design`,
+/// `monkey` and `signal` do not.
+const SENSITIVE_WORDS: &[&str] = &[
+    "password", "passwd", "pass", "pwd", "token", "secret", "cookie", "cookies",
+    "authorization", "authentication", "auth", "bearer", "basic", "sig", "signature",
+    "sign", "msig", "lsig", "key", "apikey", "session", "sid", "credential",
+    "credentials", "pot", "hmac", "policy",
+];
+
+fn is_zero_width(c: char) -> bool {
+    matches!(c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{180E}')
+}
+
+/// Normalises one line for *detection only* (the result is used verbatim as output
+/// solely for lines a secret was found on, so a non-secret line's full-width text and
+/// percent-encoding are never rewritten): fold full-width / compatibility forms to
+/// ASCII (NFKC) and drop zero-width characters, decode `\uXXXX` escapes, then
+/// percent-decode up to three times so a double- or triple-encoded key is revealed.
+fn normalize_for_detection(line: &str) -> String {
+    let folded: String = line.nfkc().filter(|c| !is_zero_width(*c)).collect();
+    let mut s = decode_unicode_escapes(&folded);
+    for _ in 0..3 {
+        let decoded = percent_decode_lossy(&s);
+        if decoded == s {
+            break;
+        }
+        s = decoded;
+    }
+    s
+}
+
+fn decode_unicode_escapes(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 6 <= chars.len() && chars[i + 1] == 'u' {
+            let hex: String = chars[i + 2..i + 6].iter().collect();
+            if hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                    i += 6;
+                    continue;
+                }
             }
         }
+        out.push(chars[i]);
+        i += 1;
     }
     out
 }
 
-/// The sensitive key fragments: a `key=value` parameter or JSON field whose key
-/// *contains* one of these (case-insensitively) is redacted.
-const SECRET_KEY: &str = r"signature|sig|sign|msig|lsig|token|access_token|refresh_token|apikey|api_key|key|authorization|auth|hmac|pot|secret|password|passwd|pwd|session|sid|cookie|credential|bearer|policy|expires?";
+/// Redacts secrets in a single (already normalised) line. Returns the rewritten
+/// line, how a value continues onto following lines, and whether anything changed.
+fn redact_line(line: &str) -> (String, Continuation, bool) {
+    // URL userinfo first: scheme://user:pass@host.
+    let with_userinfo = userinfo_re().replace_all(line, "${1}<redacted>@");
+    let changed_userinfo = with_userinfo != line;
+    let (scanned, end, changed_scan) = scan_redact(&with_userinfo);
+    (scanned, end, changed_userinfo || changed_scan)
+}
 
-/// The ordered redaction rules, applied to the normalised text.
-fn rules() -> &'static [(Regex, &'static str)] {
-    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        let re = |s: &str| Regex::new(s).unwrap();
-        vec![
-            // URL userinfo: https://user:pass@host.
-            (re(r"(?i)(https?://)[^\s/:@]+:[^\s/@]+@"), "${1}<redacted>@"),
-            // HTTP credential headers, value to the end of the argument/line, plus
-            // any folded continuation lines (indented) that carry the rest.
-            (
-                re(r#"(?i)(authorization|proxy-authorization|www-authenticate|x-auth-token|set-cookie|cookie|x-api-key)([ \t]*:[ \t]*)[^\r\n'"]*(?:\r?\n[ \t]+[^\r\n]*)*"#),
-                "${1}${2}<redacted>",
-            ),
-            // Bearer / Basic token standing on its own (not already in a header).
-            (re(r#"(?i)\b(bearer|basic)[ \t]+[^\s'"]+"#), "${1} <redacted>"),
-            // Credential CLI flags whose value is the next token. A long flag is
-            // redacted when its name contains a secret word (so --signature,
-            // --ap-password, --client-secret, … all match) or is one of the
-            // identity flags that have no secret word of their own.
-            (
-                re(&format!(
-                    r#"(?i)(--[\w-]*(?:{SECRET_KEY}|username|user|pass|client-id|netrc-cmd)[\w-]*[ =])[^\s'"]+"#
-                )),
-                "${1}<redacted>",
-            ),
-            (re(r#"(?im)(^|\s)(-[up][ =])[^\s'"]+"#), "${1}${2}<redacted>"),
-            // JSON field whose key names a secret.
-            (
-                re(&format!(r#"(?i)("[^"]*(?:{SECRET_KEY})[^"]*"\s*:\s*)("(?:[^"\\]|\\.)*"|[^,}}\s]+)"#)),
-                "${1}\"<redacted>\"",
-            ),
-            // key=value parameter (query string, cookie, bare) whose key names a
-            // secret. The video id (v=, id=) has no secret word, so it is kept.
-            (
-                re(&format!(r#"(?i)([?&;,\s"'(]|^)([\w.\-\[\]]*(?:{SECRET_KEY})[\w.\-\[\]]*)(=)[^&#\s'")]*"#)),
-                "${1}${2}${3}<redacted>",
-            ),
-            // Email address.
-            (re(r"(?i)\b[\w.+%-]+@[\w.-]+\.[a-z]{2,}\b"), "<email>"),
-            // The machine's own mDNS name.
-            (re(r"(?i)\b[\w-]+\.local\b"), "<host>.local"),
-            // Home-directory user name on macOS/Linux and Windows.
-            (re(r"(?i)(/Users/|/home/)[^/\s]+"), "${1}<user>"),
-            (re(r"(?i)(\\Users\\)[^\\\s]+"), "${1}<user>"),
-        ]
-    })
+fn userinfo_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(https?://)[^\s/:@]+:[^\s/@]+@").unwrap())
+}
+
+/// The core scanner: walks the line, and whenever a sensitive key token appears at
+/// a token boundary, removes its value.
+fn scan_redact(line: &str) -> (String, Continuation, bool) {
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut changed = false;
+    let mut end = Continuation::None;
+    while i < n {
+        let boundary = i == 0 || is_key_boundary(chars[i - 1]);
+        if boundary && (chars[i].is_alphanumeric() || chars[i] == '-') {
+            if let Some(key_end) = read_key(&chars, i) {
+                let token: String = chars[i..key_end].iter().collect();
+                if is_sensitive_key(&token) {
+                    // Find an inline separator (= or :), allowing a closing key quote.
+                    let mut sep = skip_ws(&chars, key_end);
+                    if sep < n && (chars[sep] == '"' || chars[sep] == '\'') {
+                        let after = skip_ws(&chars, sep + 1);
+                        if after < n && (chars[after] == '=' || chars[after] == ':') {
+                            sep = after;
+                        }
+                    }
+                    if sep < n && (chars[sep] == '=' || chars[sep] == ':') {
+                        let sep_char = chars[sep];
+                        out.extend(chars[i..=sep].iter());
+                        changed = true;
+                        let value = skip_ws(&chars, sep + 1);
+                        out.extend(chars[sep + 1..value].iter());
+                        if value >= n {
+                            end = Continuation::Dangling;
+                            i = n;
+                        } else if chars[value] == '"' || chars[value] == '\'' {
+                            let q = chars[value];
+                            let close = scan_quoted(&chars, value);
+                            out.push(q);
+                            out.push_str("<redacted>");
+                            if close >= value + 2 && chars[close - 1] == q {
+                                out.push(q);
+                            }
+                            end = Continuation::None;
+                            i = close;
+                        } else if sep_char == ':' {
+                            // Header value: runs to end of line, continuations may follow.
+                            out.push_str("<redacted>");
+                            end = Continuation::Header;
+                            i = n;
+                        } else {
+                            let stop = scan_unquoted_value(&chars, value);
+                            out.push_str("<redacted>");
+                            end = Continuation::None;
+                            i = stop;
+                        }
+                        continue;
+                    }
+                    // No inline separator.
+                    out.extend(chars[i..key_end].iter());
+                    if is_scheme(&token) {
+                        // `Bearer <token>` / `Basic <token>`: redact the rest of the line.
+                        out.push(' ');
+                        out.push_str("<redacted>");
+                        changed = true;
+                        end = Continuation::Header;
+                        i = n;
+                        continue;
+                    }
+                    if chars[i] == '-' {
+                        // A credential flag: its value is the next whitespace-separated token.
+                        let value = skip_ws(&chars, key_end);
+                        if value > key_end && value < n && chars[value] != '-' {
+                            out.extend(chars[key_end..value].iter());
+                            let stop = if chars[value] == '"' || chars[value] == '\'' {
+                                let q = chars[value];
+                                let close = scan_quoted(&chars, value);
+                                out.push(q);
+                                out.push_str("<redacted>");
+                                if close >= value + 2 && chars[close - 1] == q {
+                                    out.push(q);
+                                }
+                                close
+                            } else {
+                                out.push_str("<redacted>");
+                                scan_unquoted_value(&chars, value)
+                            };
+                            changed = true;
+                            end = Continuation::None;
+                            i = stop;
+                            continue;
+                        }
+                        // Flag with no value on this line: the value is on the next.
+                        changed = true;
+                        end = Continuation::Dangling;
+                        i = key_end;
+                        continue;
+                    }
+                    // A bare sensitive word with no value form (e.g. "password required"):
+                    // leave it, so plain prose is not mangled.
+                    i = key_end;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    (out, end, changed)
+}
+
+fn is_key_boundary(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, '"' | '\'' | '{' | '[' | '(' | ',' | ';' | '&' | '?' | '#' | '|' | '/')
+}
+
+fn skip_ws(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && (chars[i] == ' ' || chars[i] == '\t') {
+        i += 1;
+    }
+    i
+}
+
+/// Reads a key token starting at `i` (leading `-`/`--`, then word chars, `.`, `-`,
+/// `[`, `]`; stray `\` that split a key are skipped). Returns the end index, or None.
+fn read_key(chars: &[char], i: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = i;
+    while j < n && chars[j] == '-' {
+        j += 1;
+    }
+    let body_start = j;
+    while j < n {
+        let c = chars[j];
+        if c == '\\' {
+            j += 1;
+            continue;
+        }
+        if c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '[' | ']') {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if j > body_start {
+        Some(j)
+    } else {
+        None
+    }
+}
+
+/// The index just past the closing quote (or end of line if unterminated).
+fn scan_quoted(chars: &[char], start: usize) -> usize {
+    let q = chars[start];
+    let mut k = start + 1;
+    while k < chars.len() {
+        if chars[k] == '\\' && q == '"' && k + 1 < chars.len() {
+            k += 2;
+            continue;
+        }
+        if chars[k] == q {
+            return k + 1;
+        }
+        k += 1;
+    }
+    chars.len()
+}
+
+/// The index where an unquoted value ends: at unescaped whitespace or a delimiter.
+/// A backslash escapes the next character (so `fake\ token` is one value).
+fn scan_unquoted_value(chars: &[char], start: usize) -> usize {
+    let mut k = start;
+    while k < chars.len() {
+        let c = chars[k];
+        if c == '\\' && k + 1 < chars.len() {
+            k += 2;
+            continue;
+        }
+        if c.is_whitespace() || matches!(c, '&' | ';' | ',' | ')' | ']' | '}') {
+            break;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// Whether a key token names a credential. Matches the short yt-dlp flags `-u`/`-p`,
+/// or any token one of whose alphanumeric sub-words is in [`SENSITIVE_WORDS`].
+fn is_sensitive_key(token: &str) -> bool {
+    if token == "-u" || token == "-p" {
+        return true;
+    }
+    let cleaned = token.trim_start_matches('-').replace('\\', "").to_ascii_lowercase();
+    cleaned
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| !word.is_empty() && SENSITIVE_WORDS.contains(&word))
+}
+
+fn is_scheme(token: &str) -> bool {
+    let c = token.trim_start_matches('-').replace('\\', "").to_ascii_lowercase();
+    c == "bearer" || c == "basic"
+}
+
+/// Removes identity details (email, `.local` host, home-directory user name) from a
+/// line. Public and private IPs are intentionally left untouched.
+fn mask_identity(line: &str, user_re: Option<&Regex>) -> String {
+    let mut s = identity_email().replace_all(line, "<email>").into_owned();
+    s = identity_local().replace_all(&s, "<host>.local").into_owned();
+    s = identity_unix_home().replace_all(&s, "${1}<user>").into_owned();
+    s = identity_win_home().replace_all(&s, "${1}<user>").into_owned();
+    if let Some(re) = user_re {
+        s = re.replace_all(&s, "<user>").into_owned();
+    }
+    s
+}
+
+fn identity_email() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b[\w.+%-]+@[\w.-]+\.[a-z]{2,}\b").unwrap())
+}
+fn identity_local() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b[\w-]+\.local\b").unwrap())
+}
+fn identity_unix_home() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(/Users/|/home/)[^/\s]+").unwrap())
+}
+fn identity_win_home() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(\\Users\\)[^\\\s]+").unwrap())
 }
 
 /// The home-directory user name, if a `/Users/<u>`, `/home/<u>` or `\Users\<u>`
@@ -252,8 +575,7 @@ fn home_user(text: &str) -> Option<String> {
 }
 
 /// Decodes `%XX` escapes to bytes (invalid escapes are left as-is), then returns
-/// a lossy UTF-8 string. Used so a percent-encoded secret or separator is seen in
-/// plain form before masking.
+/// a lossy UTF-8 string. One pass; [`normalize_for_detection`] repeats it.
 fn percent_decode_lossy(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -334,12 +656,32 @@ impl Diagnostics {
         self.lines.push(String::new());
     }
 
-    /// Records a command about to run: the program and its arguments, verbatim.
+    /// Records a command about to run, masked as it enters memory (never stored
+    /// verbatim): only the executable's file name and the flag *names* are kept;
+    /// every flag value and positional argument is redacted, since any of them can
+    /// carry a credential (a `--password`, a cookie, an auth header, a signed URL)
+    /// and it is not worth guessing which.
     pub fn command(&mut self, program: &Path, args: &[OsString]) {
-        let mut rendered = format!("$ {}", program.display());
+        let exe = program
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.display().to_string());
+        let mut rendered = format!("$ {}", shell_quote(&exe));
         for arg in args {
+            let s = arg.to_string_lossy();
             rendered.push(' ');
-            rendered.push_str(&shell_quote(&arg.to_string_lossy()));
+            if s.starts_with('-') {
+                // A flag: keep the name; redact an inline `=value`.
+                match s.split_once('=') {
+                    Some((flag, _)) => {
+                        rendered.push_str(&shell_quote(flag));
+                        rendered.push_str("=<redacted>");
+                    }
+                    None => rendered.push_str(&shell_quote(&s)),
+                }
+            } else {
+                rendered.push_str("<redacted>");
+            }
         }
         self.lines.push(rendered);
     }
@@ -495,32 +837,51 @@ mod tests {
     }
 
     #[test]
-    fn early_login_survives_a_trailing_403_burst() {
-        // The real cause arrives first, then 13 transient 403s. The error buffer
-        // keeps only the most recent lines, so without pinning the login signal is
-        // lost and the job is wrongly retried. retain_recent must preserve it.
-        let mut buffer: Vec<String> = Vec::new();
-        buffer.push("ERROR: Sign in to confirm your age".to_string());
+    fn error_log_pins_early_permanent_signal_past_a_403_burst() {
+        // The real cause arrives first, then 13 transient 403s. The recent window
+        // keeps only 12 lines, so without pinning the login signal is lost and the
+        // job is wrongly retried. ErrorLog pins one representative per category.
+        let mut log = ErrorLog::new(12);
+        log.push("ERROR: Sign in to confirm your age".to_string());
         for _ in 0..13 {
-            buffer.push("ERROR: HTTP Error 403: Forbidden".to_string());
-            retain_recent(&mut buffer, 12);
+            log.push("ERROR: HTTP Error 403: Forbidden".to_string());
         }
+        let lines = log.lines();
         assert!(
-            buffer.iter().any(|l| l.contains("Sign in to confirm your age")),
-            "the permanent login line must be pinned, got {buffer:?}"
+            lines.iter().any(|l| l.contains("Sign in to confirm your age")),
+            "the permanent login line must be pinned, got {lines:?}"
         );
-        let f = classify(&buffer);
+        let f = classify(&lines);
         assert_eq!(f.code, "login", "an early login signal decides even behind a 403 burst");
         assert!(!f.retryable);
     }
 
     #[test]
-    fn retain_recent_drops_old_transient_lines() {
-        // With no permanent signal, the buffer stays capped at the most recent lines.
-        let mut buffer: Vec<String> = (0..20).map(|i| format!("ERROR: transient line {i}")).collect();
-        retain_recent(&mut buffer, 12);
-        assert_eq!(buffer.len(), 12, "no permanent signal: cap to the recent window");
-        assert!(buffer[0].contains("line 8"), "oldest kept is line 8, got {:?}", buffer[0]);
+    fn error_log_stays_bounded_under_a_flood_of_permanent_lines() {
+        // A thousand identical permanent errors must not grow the buffer: one
+        // representative is pinned, the rest fall out of the recent window.
+        let mut log = ErrorLog::new(12);
+        for _ in 0..1000 {
+            log.push("ERROR: Private video. Sign in if you've been granted access".to_string());
+        }
+        assert!(
+            log.lines().len() <= 12 + 5,
+            "buffer is bounded by recent window + categories, got {}",
+            log.lines().len()
+        );
+        assert_eq!(classify(&log.lines()).code, "login");
+    }
+
+    #[test]
+    fn error_log_drops_old_transient_lines() {
+        // With no permanent signal, only the most recent `max` lines are kept.
+        let mut log = ErrorLog::new(12);
+        for i in 0..20 {
+            log.push(format!("ERROR: transient line {i}"));
+        }
+        let lines = log.lines();
+        assert_eq!(lines.len(), 12, "no permanent signal: cap to the recent window");
+        assert!(lines[0].contains("line 8"), "oldest kept is line 8, got {:?}", lines[0]);
     }
 
     #[test]
@@ -687,15 +1048,18 @@ mod tests {
                 .map(|(i, c)| if (bits >> (i % 31)) & 1 == 1 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() })
                 .collect()
         };
-        // Each format places a `{key}={secret}` relationship in a different shape.
+        // 7 keys × 8 formats = 56 cells. Each format places a `{key}={secret}`
+        // relationship in a different shape — including a double-encoded separator,
+        // double-/single-quoted values and a quoted flag value — so a format the
+        // scanner misses fails the matrix.
         let formats: [fn(&str) -> String; 8] = [
             |k| format!("https://x/v?id=1&{k}=SYNTHSECRET&n=2"),
-            |k| format!("https://x/v?{k}=SYNTHSECRET"),
             |k| format!("cookie; {k}=SYNTHSECRET; path=/"),
-            |k| format!("opts {k}=SYNTHSECRET end"),
-            |k| format!("{k}=SYNTHSECRET"),
             |k| format!(r#"{{"{k}":"SYNTHSECRET"}}"#),
-            |k| format!("https://x/v?{k}%3DSYNTHSECRET"),
+            |k| format!("https://x/v?{k}%253DSYNTHSECRET"),
+            |k| format!(r#"https://x/v?{k}="SYNTHSECRET""#),
+            |k| format!("{k}='SYNTHSECRET'"),
+            |k| format!(r#"--{k} "SYNTHSECRET""#),
             |k| format!("--{k} SYNTHSECRET"),
         ];
         for key in keys {
@@ -706,5 +1070,50 @@ mod tests {
                 assert!(!masked.contains(SECRET), "fuzz leak key=`{cased}` input=`{input}` -> `{masked}`");
             }
         }
+    }
+
+    /// The formats the second QA review found still leaking. All use `fake-*`
+    /// placeholders; after masking none may survive.
+    #[test]
+    fn mask_covers_round_two_formats() {
+        let samples = [
+            // Quoted CLI values.
+            r#"yt-dlp --password "fake-token-xxx" https://x/v"#,
+            "yt-dlp --password 'fake-token-xxx'",
+            "password='fake-token-xxx'",
+            r#"--cookies "fake-token-xxx""#,
+            // Backslash-split key, unicode-escaped key, zero-width split key.
+            r#"--pass\word fake-token-xxx"#,
+            r#"{"pass\u0077ord":"fake-token-xxx"}"#,
+            // Double / triple percent-encoding.
+            "https://x/v?%2574oken%253Dfake-token-xxx",
+            // No-indent header continuation (value on the next, non-indented line).
+            "Authorization:\nfake-token-xxx",
+            // Full-width key and full-width separator.
+            "ｐａｓｓｗｏｒｄ＝fake-token-xxx",
+            "Authorization：fake-token-xxx",
+            // Backslash-escaped space inside the value: the whole value is one token.
+            "--password fake\\ token-xxx",
+            // Quoted query parameter values.
+            r#"https://x/v?key="fake-token-xxx""#,
+            "https://x/v?key='fake-token-xxx'",
+        ];
+        for s in samples {
+            let masked = mask(s);
+            assert!(!masked.contains("fake-token-xxx"), "leaked secret in `{s}` -> `{masked}`");
+            assert!(!masked.contains("fake"), "value fragment left behind in `{s}` -> `{masked}`");
+        }
+    }
+
+    /// Masking must not over-redact: a key that merely *contains* a sensitive
+    /// substring (design⊃sig, monkey⊃key, signal⊃sig) is not a secret, and a
+    /// non-secret percent-encoded value is never rewritten.
+    #[test]
+    fn mask_does_not_over_redact_non_secret_keys() {
+        for s in ["design=fake-value", "monkey=fake-value", "signal=fake-value", "passage=fake-value"] {
+            assert_eq!(mask(s), s, "non-secret key wrongly redacted: {s}");
+        }
+        // A non-secret value keeps its original encoding, not a decoded rewrite.
+        assert_eq!(mask("title=100%25%20done"), "title=100%25%20done");
     }
 }
