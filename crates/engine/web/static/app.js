@@ -47,6 +47,12 @@ const saveFolderEdit = document.querySelector("#save-folder-edit");
 const deleteFolderButton = document.querySelector("#delete-folder");
 let editing = null;
 const rows = new Map();
+// Remember the audio-only choice across sessions (like the watch-page quality),
+// defaulting to off, and keep it set after submitting so a run of audio-only
+// downloads stays audio. The choice applies to every URL in that submission.
+const AUDIO_KEY = "audio-only";
+audioOnly.checked = localStorage.getItem(AUDIO_KEY) === "1";
+audioOnly.addEventListener("change", () => localStorage.setItem(AUDIO_KEY, audioOnly.checked ? "1" : "0"));
 // Inside the phone app: offer going back to its start page to pair another host.
 if (/\bVideoDownloaderApp\//.test(navigator.userAgent)) {
   const switchHost = document.querySelector("#switch-host");
@@ -169,10 +175,13 @@ function posterItem(job, position, extra) {
   const play = document.createElement("span");
   play.className = "poster-play";
   play.append(icon(playable ? "play" : "save", playable));
-  // Audio has no thumbnail; show the folder initial and an audio badge instead.
+  // Audio has no thumbnail; show a centred music glyph (not a folder initial,
+  // which would look like a folder card) plus an audio badge.
   if (job.kind === "audio") {
     art.classList.add("audio");
-    art.append(initial, play);
+    const glyph = icon("music");
+    glyph.classList.add("poster-audio-glyph");
+    art.append(glyph, play);
     const badge = document.createElement("span");
     badge.className = "badge-audio";
     badge.append(icon("music"), document.createTextNode(labels.audio_badge ?? ""));
@@ -225,8 +234,29 @@ function updateJob(job) {
   row.querySelector("h3").textContent = job.title;
   const thumbBox = row.querySelector(".job-thumb");
   thumbBox.style.setProperty("--hue", hueOf(job.folder ?? job.title));
-  thumbBox.classList.toggle("audio", job.kind === "audio");
-  if (job.status === "done" && !thumbBox.firstChild && job.kind !== "audio" && job.playable?.[0]) thumbBox.append(thumb(job.id, 0));
+  const isAudio = job.kind === "audio";
+  thumbBox.classList.toggle("audio", isAudio);
+  // A small music glyph in the thumb corner (SVG, not a bare ♪ char), kept clear
+  // of the centred spinner; paired with a readable text tag for screen readers.
+  let thumbAudio = thumbBox.querySelector(".thumb-audio");
+  if (isAudio && !thumbAudio) {
+    thumbAudio = icon("music");
+    thumbAudio.classList.add("thumb-audio");
+    thumbBox.append(thumbAudio);
+  } else if (!isAudio && thumbAudio) {
+    thumbAudio.remove();
+  }
+  const info = row.querySelector(".job-info");
+  let audioTag = info.querySelector(".job-audio-tag");
+  if (isAudio && !audioTag) {
+    audioTag = document.createElement("span");
+    audioTag.className = "job-audio-tag";
+    audioTag.textContent = labels.audio_badge ?? "";
+    info.insertBefore(audioTag, row.querySelector(".error"));
+  } else if (!isAudio && audioTag) {
+    audioTag.remove();
+  }
+  if (job.status === "done" && !thumbBox.querySelector("img") && !isAudio && job.playable?.[0]) thumbBox.append(thumb(job.id, 0));
   const error = row.querySelector(".error");
   error.hidden = !job.error;
   error.textContent = labels[job.error] ?? "";
@@ -534,7 +564,6 @@ form.addEventListener("submit", async event => {
   try {
     await api("/api/jobs", {urls: input.value, folder: saveFolder.value, audio: audioOnly.checked});
     input.value = "";
-    audioOnly.checked = false;
     feedback.textContent = "";
   } catch (error) {
     feedback.textContent = labels[error.message] ?? labels.connection;

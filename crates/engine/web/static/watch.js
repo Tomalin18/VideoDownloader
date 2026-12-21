@@ -8,7 +8,24 @@ const {job, position, src} = video.dataset;
 const variants = (video.dataset.variants || "").split(",").filter(Boolean);
 const original = video.dataset.original === "1";
 // Audio-only items have no picture; mark the page so the player shows art.
-document.body.classList.toggle("audio", video.dataset.kind === "audio");
+const isAudio = video.dataset.kind === "audio";
+document.body.classList.toggle("audio", isAudio);
+if (isAudio) {
+  // The picture-in-picture and full-screen controls are meaningless for audio.
+  video.disablePictureInPicture = true;
+  video.setAttribute("controlsList", "nofullscreen");
+  // Tint the art with the same content-derived hue as this item's library poster
+  // (same HUES/hueOf as app.js). The displayed folder un-spaces back to its path.
+  const HUES = [28, 352, 268, 212, 172, 12, 236, 300, 196, 44];
+  const hueOf = (text) => {
+    let hash = 0;
+    for (const char of text ?? "") hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+    return HUES[hash % HUES.length];
+  };
+  const folder = document.querySelector(".watch-meta span")?.textContent?.trim().replaceAll(" / ", "/");
+  const hue = hueOf(folder || video.getAttribute("aria-label") || "");
+  document.querySelector(".player")?.style.setProperty("--hue", hue);
+}
 const QUALITY_KEY = "video-quality";
 let resumeAt = Number(video.dataset.resume) || 0;
 let requestedAt = 0;

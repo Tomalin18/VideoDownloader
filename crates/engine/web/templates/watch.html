@@ -14,6 +14,7 @@
   <main class="watch-page">
     <nav><a class="btn small" href="{{ back_url }}">‹ {{ t.back }}</a></nav>
     <div class="player">
+      <svg class="audio-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Zm10-2a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z"/></svg>
       <video id="player" controls playsinline preload="metadata" aria-label="{{ title }}"
              data-src="{{ stream_url }}" data-job="{{ job_id }}" data-position="{{ position }}"
              data-resume="{{ resume }}" data-variants="{{ variants }}" data-original="{{ original }}"

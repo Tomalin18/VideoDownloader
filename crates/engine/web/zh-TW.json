@@ -3,7 +3,7 @@
   "urls": "影片網址",
   "placeholder": "貼上網址，每行一個",
   "add": "加入下載",
-  "audio_only": "只要音訊",
+  "audio_only": "只下載音訊",
   "audio_badge": "音訊",
   "jobs": "下載中",
   "empty": "目前沒有下載項目",
