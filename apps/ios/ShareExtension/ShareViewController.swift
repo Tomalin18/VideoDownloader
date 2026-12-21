@@ -24,6 +24,17 @@ private struct Host {
     let origin: String
     let token: String
     var name: String { URL(string: origin)?.host ?? origin }
+    // Matches Demo.origin in the app; the share sheet answers locally and never dials it.
+    var isDemo: Bool { origin == "https://demo.reelden.app" }
+}
+
+// Demo library mirrored from DemoBackend, so the share flow works end to end in
+// demo mode (App Store review) without a paired computer and without any network.
+private enum DemoShare {
+    static let folders = ["精選/未整理", "精選/風景", "教學/入門"]
+    static let categories = ["精選", "教學"]
+    static let unfiled = "精選/未整理"
+    static var list: Folders { Folders(folders: folders, categories: categories, unfiled: unfiled, disk: true) }
 }
 
 private struct Folders: Decodable {
@@ -287,6 +298,14 @@ final class ShareViewController: UIViewController {
         folderButton.isEnabled = false
         sendButton.isEnabled = false
         status(nil)
+        if host.isDemo {
+            let list = DemoShare.list
+            unfiled = list.unfiled
+            folder = list.unfiled
+            updateFolderMenu(list)
+            sendButton.isEnabled = true
+            return
+        }
         do {
             let (data, response) = try await URLSession.shared.data(for: request(host, path: "/api/folders"))
             switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
@@ -364,6 +383,12 @@ final class ShareViewController: UIViewController {
         folderButton.isEnabled = false
         spinner.startAnimating()
         status(nil)
+        if host.isDemo {
+            defaults?.set(folder, forKey: "lastFolder")
+            defaults?.set(host.origin, forKey: "lastHost")
+            spinner.stopAnimating()
+            return done()
+        }
         var request = request(host, path: "/api/jobs")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

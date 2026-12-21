@@ -24,19 +24,25 @@ struct Thumbnail: View {
 
     private static let cache = NSCache<NSString, PlatformImage>()
 
+    private var isDemo: Bool { model.hosts.current?.isDemo ?? false }
+
     var body: some View {
         // Always 16:9; other shapes fill and crop.
         Theme.surface
             .aspectRatio(16 / 9, contentMode: .fit)
             .overlay {
-                if let image {
+                if isDemo {
+                    // Demo mode never fetches thumbnails over the network; a stable
+                    // per-title gradient keeps the sample library looking populated.
+                    DemoThumbnail(title: video.title)
+                } else if let image {
                     Image(platformImage: image).resizable().scaledToFill()
                 } else {
                     Image(systemName: "film").font(.title2).foregroundStyle(Theme.secondary.opacity(0.5))
                 }
             }
             .clipped()
-        .task(id: video.id) { await load() }
+        .task(id: video.id) { if !isDemo { await load() } }
     }
 
     private func load() async {
@@ -50,6 +56,21 @@ struct Thumbnail: View {
               let loaded = PlatformImage(data: data) else { return }
         Self.cache.setObject(loaded, forKey: key)
         image = loaded
+    }
+}
+
+/// A stable coloured gradient with a film glyph, used as the demo library's artwork.
+struct DemoThumbnail: View {
+    let title: String
+
+    var body: some View {
+        let hue = Double(abs(title.hashValue) % 360) / 360
+        LinearGradient(colors: [Color(hue: hue, saturation: 0.5, brightness: 0.55),
+                                Color(hue: hue, saturation: 0.6, brightness: 0.3)],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+            .overlay {
+                Image(systemName: "film").font(.title2).foregroundStyle(.white.opacity(0.65))
+            }
     }
 }
 

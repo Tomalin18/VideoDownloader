@@ -14,6 +14,16 @@ settings:
     MARKETING_VERSION: ${REELDEN_VERSION}
     CURRENT_PROJECT_VERSION: ${REELDEN_BUILD}
     TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  Reelden:
+    build:
+      targets:
+        Reelden: all
+        ReeldenTests: [test]
+    test:
+      targets:
+        - ReeldenTests
+      gatherCoverageData: false
 targets:
   Reelden:
     type: application
@@ -58,6 +68,17 @@ targets:
         com.apple.security.application-groups: [group.app.reelden.mobile]
     dependencies:
       - target: ShareExtension
+  ReeldenTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ReeldenTests
+    dependencies:
+      - target: Reelden
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.reelden.mobile.tests
+        GENERATE_INFOPLIST_FILE: YES
   ShareExtension:
     type: app-extension
     platform: iOS

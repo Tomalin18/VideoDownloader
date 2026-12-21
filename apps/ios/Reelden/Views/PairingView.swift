@@ -89,6 +89,14 @@ struct PairingView: View {
                 .buttonBorderShape(.roundedRectangle(radius: 12))
             }
             .onSubmit { use(pasted) }
+            Button {
+                Task { await model.paired(Demo.host) }
+            } label: {
+                Label("pair.demo", systemImage: "play.rectangle.on.rectangle")
+            }
+            .buttonStyle(SecondaryButtonStyle())
+            .padding(.top, 10)
+            Text("pair.demo.hint").font(.caption).foregroundStyle(Theme.secondary)
         }
     }
 
@@ -129,6 +137,11 @@ struct PairingView: View {
 
     private func use(_ text: String) {
         message = nil
+        // A reviewer (or anyone) can type "demo" to open the built-in sample library.
+        if Demo.isTrigger(text) {
+            Task { await model.paired(Demo.host) }
+            return
+        }
         guard let parsed = PairingLink(text) else {
             message = NSLocalizedString("pair.invalid", comment: "")
             return

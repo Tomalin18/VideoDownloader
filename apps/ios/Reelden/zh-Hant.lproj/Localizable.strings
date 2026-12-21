@@ -9,7 +9,7 @@
 "home.recent" = "最近加入";
 "home.downloading" = "下載中";
 "home.empty.title" = "片庫還是空的";
-"home.empty.body" = "在 Safari 或 YouTube 按「分享」→ Reelden，或在「下載」頁貼上網址，影片會存到你的電腦。";
+"home.empty.body" = "在任何 App 按「分享」→ Reelden，或在「下載」頁貼上網址，影片會存到你的電腦。";
 "home.see_all" = "全部";
 
 /* Library */
@@ -131,6 +131,8 @@
 "pair.done" = "配對完成";
 "pair.cancel" = "取消";
 "pair.camera_denied" = "無法使用相機。請到「設定」允許 Reelden 使用相機，或改貼上配對連結。";
+"pair.demo" = "先逛逛示範片庫";
+"pair.demo.hint" = "不需要電腦，載入內建的示範影片先看看介面。";
 
 /* Settings */
 "settings.hosts" = "電腦";
