@@ -60,14 +60,49 @@ final class HostSwitcherTests: XCTestCase {
         XCTAssertEqual(reloaded.status(of: a), .offline, "reachability survives a relaunch for the menu subtitle")
     }
 
+    /// A response from a previous host (an earlier generation) must not repaint the
+    /// library after a switch. Exercises the generation guard in `ingest` directly:
+    /// delete that guard and this test fails.
     @MainActor
-    func testSwitchAdvancesGenerationSoStaleResponsesDrop() async {
+    func testStaleResponseIsDroppedAfterSwitch() async {
         let model = AppModel()
         await model.paired(Demo.host)
         XCTAssertEqual(model.connection, .ready)
-        let before = model.refreshToken
+        let staleToken = model.refreshToken
+        let jobs = model.jobs.count
+        let folders = model.folders
+        let categories = model.categoryNames
+        let unfiled = model.unfiled
+
+        // A later switch advances the generation, so `staleToken` is now old.
         await model.switchTo(Demo.host)
-        XCTAssertGreaterThan(model.refreshToken, before, "switching advances the generation that guards stale responses")
-        XCTAssertEqual(model.connection, .ready)
+        XCTAssertGreaterThan(model.refreshToken, staleToken, "switching advances the generation")
+
+        // A reply carrying the old token must be ignored entirely.
+        let intruder = JobList(jobs: [], folders: ["INTRUDER"], categories: ["INTRUDER"],
+                               unfiled: "INTRUDER", disk: false)
+        model.ingest(intruder, categories: ["INTRUDER"], unfiled: "INTRUDER", token: staleToken)
+
+        XCTAssertEqual(model.jobs.count, jobs, "stale response must not change jobs")
+        XCTAssertEqual(model.folders, folders, "stale response must not change folders")
+        XCTAssertEqual(model.categoryNames, categories, "stale response must not change categories")
+        XCTAssertEqual(model.unfiled, unfiled, "stale response must not change the default folder")
+        XCTAssertTrue(model.diskReady, "stale response must not change disk state")
+    }
+
+    /// The switch announcement speaks only for the switch that's still current, and
+    /// distinguishes a sign-out (needs re-pairing) from a plain "loaded".
+    func testSwitchAnnouncementKeys() {
+        XCTAssertEqual(SwitchAnnouncement.key(connection: .ready, fresh: true), "home.switched")
+        XCTAssertEqual(SwitchAnnouncement.key(connection: .signedOut, fresh: true), "home.switch_needs_pairing",
+                       "an expired token announces re-pairing, not success")
+        XCTAssertEqual(SwitchAnnouncement.key(connection: .offline, fresh: true), "home.switch_failed")
+        XCTAssertNil(SwitchAnnouncement.key(connection: .connecting, fresh: true), "still connecting: nothing to say yet")
+        XCTAssertNil(SwitchAnnouncement.key(connection: .unpaired, fresh: true))
+        // Superseded by a later switch: silent whatever the connection says.
+        XCTAssertNil(SwitchAnnouncement.key(connection: .ready, fresh: false),
+                     "a stale switch (B after switching to C) must not announce B loaded")
+        XCTAssertNil(SwitchAnnouncement.key(connection: .signedOut, fresh: false))
+        XCTAssertNil(SwitchAnnouncement.key(connection: .offline, fresh: false))
     }
 }

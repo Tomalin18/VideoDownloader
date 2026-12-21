@@ -14,6 +14,22 @@ enum Connection: Equatable {
     case offline
 }
 
+/// What VoiceOver should announce once a host switch settles. Pure, so it's unit
+/// testable. A result is announced only for the switch that's still current
+/// (`fresh` == same generation and still the current host); a stale switch
+/// (superseded by a later one) stays silent, and a still-connecting one waits.
+enum SwitchAnnouncement {
+    static func key(connection: Connection, fresh: Bool) -> String? {
+        guard fresh else { return nil }
+        switch connection {
+        case .ready: return "home.switched"
+        case .signedOut: return "home.switch_needs_pairing"
+        case .offline: return "home.switch_failed"
+        case .connecting, .unpaired: return nil
+        }
+    }
+}
+
 @Observable
 final class AppModel {
     let hosts = HostStore()
@@ -119,9 +135,14 @@ final class AppModel {
         polling = nil
     }
 
+    /// Switches to `host` and returns the generation this switch ran under, so a
+    /// caller can tell whether it's still the current switch before announcing a
+    /// result (a later switch bumps the generation and makes this one stale).
     @MainActor
-    func switchTo(_ host: Host) async {
+    @discardableResult
+    func switchTo(_ host: Host) async -> Int {
         generation += 1
+        let gen = generation
         hosts.select(host)
         jobs = []
         folders = []
@@ -129,6 +150,7 @@ final class AppModel {
         unfiled = ""
         connection = .connecting
         await refresh()
+        return gen
     }
 
     @MainActor

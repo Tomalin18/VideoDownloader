@@ -19,6 +19,7 @@
 "home.switching" = "已切換到 %@，載入中";
 "home.switched" = "%@ 已載入";
 "home.switch_failed" = "連不上 %@";
+"home.switch_needs_pairing" = "%@ 需要重新配對";
 "home.loading" = "載入中";
 
 /* Library */
