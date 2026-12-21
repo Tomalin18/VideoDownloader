@@ -160,6 +160,72 @@ function thumb(jobId, position) {
   return img;
 }
 
+// ---- "Preparing" glow ring ----------------------------------------------
+// A loading ring runs around a card/row while the host prepares a playable copy.
+// Only the first 6 on-screen animate; the rest show a static ring, and offscreen
+// or background rings pause. Starting phase is a stable per-id offset (mod 2.4s),
+// applied as a negative animation-delay so items don't march in lockstep.
+function glowPhaseSeconds(id) {
+  let hash = 0;
+  for (const char of id ?? "") hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return (hash % 2400) / 1000;   // 0..<2.4s, matches the native GlowMath
+}
+
+// One shared IntersectionObserver + rAF-batched scheduler (not a timer per ring),
+// so the 6-at-once cap and pausing stay in sync across every ring on the page.
+const GLOW_CAP = 6;
+let glowScheduled = false;
+const glowObserver = new IntersectionObserver(entries => {
+  for (const entry of entries) entry.target.dataset.glowInView = entry.isIntersecting ? "1" : "";
+  scheduleGlows();
+});
+
+function scheduleGlows() {
+  if (glowScheduled) return;
+  glowScheduled = true;
+  requestAnimationFrame(() => { glowScheduled = false; applyGlows(); });
+}
+
+function applyGlows() {
+  const hidden = document.hidden;
+  let animating = 0;
+  // querySelectorAll is in document order = top-to-bottom, left-to-right.
+  for (const host of document.querySelectorAll(".preparing")) {
+    const ring = host.querySelector(":scope > .glow-ring, :scope .poster-art > .glow-ring");
+    if (!ring) continue;
+    const visible = host.dataset.glowInView === "1" && !hidden;
+    ring.classList.toggle("is-paused", !visible);
+    const animate = visible && animating < GLOW_CAP;
+    ring.classList.toggle("is-static", visible && !animate);
+    if (animate) animating++;
+  }
+}
+
+function glowRing(id) {
+  const ring = document.createElement("span");
+  ring.className = "glow-ring";
+  ring.setAttribute("aria-hidden", "true");
+  ring.style.setProperty("--glow-delay", `${-glowPhaseSeconds(id)}s`);
+  return ring;
+}
+
+// A host element (card/row) enters or leaves the preparing state. Keeps the ring,
+// the observer registration and the scheduler in sync.
+function setPreparing(host, on, id) {
+  const already = host.classList.contains("preparing");
+  host.classList.toggle("preparing", on);
+  if (on && !already) {
+    (host.querySelector(".poster-art") ?? host).append(glowRing(id));
+    glowObserver.observe(host);
+  } else if (!on && already) {
+    glowObserver.unobserve(host);
+    host.querySelector(".glow-ring")?.remove();
+  }
+  if (on !== already) scheduleGlows();
+}
+
+document.addEventListener("visibilitychange", scheduleGlows);
+
 function posterItem(job, position, extra) {
   const item = document.createElement("li");
   const link = document.createElement("a");
@@ -195,9 +261,13 @@ function posterItem(job, position, extra) {
   title.textContent = job.title;
   const meta = document.createElement("span");
   meta.className = "poster-meta";
-  meta.textContent = folderLabel(job.folder ?? "");
+  // Still preparing a playable copy: the meta line reads "preparing" (accent), and
+  // a glow ring runs around the poster art.
+  const preparing = !playable && job.kind !== "audio";
+  meta.textContent = preparing ? (labels.preparing ?? "") : folderLabel(job.folder ?? "");
   link.append(art, title, meta);
   item.append(link);
+  if (preparing) setPreparing(link, true, `${job.id}/${position}`);
   return item;
 }
 
@@ -256,6 +326,21 @@ function updateJob(job) {
   } else if (!isAudio && audioTag) {
     audioTag.remove();
   }
+  // A finished item still waiting on a playable copy: a glow ring wraps the row
+  // and a visible "preparing" tag sits in the accent colour (the status column is
+  // hidden in the library/search lists).
+  const preparing = job.status === "done" && !isAudio
+    && Array.isArray(job.playable) && job.playable.some(flag => !flag);
+  let prepTag = info.querySelector(".job-prep-tag");
+  if (preparing && !prepTag) {
+    prepTag = document.createElement("span");
+    prepTag.className = "job-prep-tag";
+    prepTag.textContent = labels.preparing ?? "";
+    info.insertBefore(prepTag, row.querySelector(".error"));
+  } else if (!preparing && prepTag) {
+    prepTag.remove();
+  }
+  setPreparing(row, preparing, job.id);
   if (job.status === "done" && !thumbBox.querySelector("img") && !isAudio && job.playable?.[0]) thumbBox.append(thumb(job.id, 0));
   const error = row.querySelector(".error");
   error.hidden = !job.error;

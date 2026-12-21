@@ -7,6 +7,7 @@ import SwiftUI
 struct ReeldenApp: App {
     @State private var model = AppModel()
     @State private var player = Player()
+    @State private var glow = GlowClock()
     @Environment(\.scenePhase) private var phase
 
     init() {
@@ -19,6 +20,7 @@ struct ReeldenApp: App {
             RootView()
                 .environment(model)
                 .environment(player)
+                .environment(\.glowClock, glow)
                 .onAppear { player.attach(model) }
                 .preferredColorScheme(.dark)
                 .tint(Theme.accent)
@@ -29,6 +31,8 @@ struct ReeldenApp: App {
         }
         .onChange(of: phase) { _, phase in
             if phase == .active { model.startPolling() } else { model.stopPolling() }
+            // Pause every glow ring when the app leaves the foreground.
+            glow.scenePaused = phase != .active
         }
     }
 }

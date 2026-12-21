@@ -46,7 +46,9 @@ struct HomePage: View {
             Text(title).font(.title2.bold())
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 300), spacing: 18, alignment: .top)],
                       alignment: .leading, spacing: 22) {
-                ForEach(videos) { video in Poster(video: video) }
+                ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
+                    Poster(video: video, order: index)
+                }
             }
         }
     }
@@ -57,6 +59,7 @@ struct Poster: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
     let video: Video
+    var order = 0
     @State private var action: VideoAction?
     @State private var preparing = false
     @State private var hovering = false
@@ -77,6 +80,8 @@ struct Poster: View {
                         }
                     }
                     .clipShape(.rect(cornerRadius: 10))
+                    // The ring hugs the poster thumbnail; title and meta sit outside it.
+                    .preparingGlow(active: !video.isPlayable, cornerRadius: 10, id: video.id, order: order)
                     .scaleEffect(hovering ? 1.02 : 1)
                     .animation(.easeOut(duration: 0.15), value: hovering)
                 Text(video.title).font(.body.weight(.medium)).lineLimit(2)

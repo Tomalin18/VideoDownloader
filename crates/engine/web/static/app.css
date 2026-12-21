@@ -374,3 +374,61 @@ body.audio .watch-page video { grid-row: 2; aspect-ratio: auto; height: auto; ma
 #search-results .job-thumb::after, #search-results .status { display: none; }
 
 .count.warn { color: var(--danger, #f87171); }
+
+/* ---------- "Preparing" glow ring (shared look with the native apps) ----------
+   While the host is still preparing a playable copy (!playable), a comet runs
+   around the card/row like a snake: 2.4s/lap, a 30% (108°) tail fading up to the
+   head, a head-only outer glow. The ring is a decorative, aria-hidden element.
+   Light-mode values (head #c77f12, track .22, no glow) are noted for a future
+   light theme; the web is dark-only today. 1px = 1 CSS px as the native 1pt. */
+@property --glow-angle { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+
+#library .job.preparing, #search-results .job.preparing { position: relative; border-radius: 12px; }
+.poster.preparing .poster-art { position: relative; }
+
+.glow-ring {
+  position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 2;
+  padding: 2px;                      /* ring thickness */
+  /* Carve out the centre so only a 2px border band remains. */
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  background: rgba(242, 185, 94, .16);   /* static base track */
+}
+.glow-ring::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 2px;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  /* The comet: a 108° tail fading from transparent up to the bright head, then
+     cut off sharply; it sweeps clockwise from the head angle. */
+  background: conic-gradient(from calc(var(--glow-angle) - 108deg),
+    rgba(242, 185, 94, 0) 0deg,
+    rgba(242, 185, 94, 1) 108deg,
+    rgba(242, 185, 94, 0) 108deg 360deg);
+  filter: drop-shadow(0 0 6px rgba(242, 185, 94, .45));  /* reads as head-only */
+  animation: glow-spin 2.4s linear infinite;
+  animation-delay: var(--glow-delay, 0s);
+}
+@keyframes glow-spin { to { --glow-angle: 360deg; } }
+
+/* Past the 6 animating at once: a plain static ring. Offscreen / tab hidden: paused. */
+.glow-ring.is-static { background: rgba(242, 185, 94, .5); }
+.glow-ring.is-static::after { display: none; }
+.glow-ring.is-paused::after { animation-play-state: paused; }
+
+/* The visible "preparing" text keeps its place and turns accent (ring is decorative). */
+.poster.preparing .poster-meta { color: var(--accent); }
+.job-prep-tag { display: inline-flex; width: fit-content; margin-top: 4px; font-size: .72rem; font-weight: 600; letter-spacing: .02em; color: var(--accent); }
+
+@media (prefers-reduced-motion: reduce) {
+  /* Opacity-only breath, no motion — deliberately overrides the global kill above. */
+  .glow-ring::after { display: none; }
+  .glow-ring, .glow-ring.is-static {
+    background: rgba(242, 185, 94, .5);
+    animation: glow-breathe 3s ease-in-out infinite !important;
+  }
+}
+@keyframes glow-breathe { 0%, 100% { opacity: .35; } 50% { opacity: .65; } }

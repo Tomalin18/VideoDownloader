@@ -6,6 +6,8 @@ import SwiftUI
 struct VideoCard: View {
     let video: Video
     var width: CGFloat = 240
+    /// Layout order, so only the first few visible preparing cards animate.
+    var order = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -16,13 +18,16 @@ struct VideoCard: View {
                 }
                 if !video.isPlayable {
                     Text("library.preparing")
-                        .font(.caption2.bold()).padding(.horizontal, 8).padding(.vertical, 3)
+                        .font(.caption2.bold()).foregroundStyle(Theme.accent.opacity(0.9))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
                         .background(.black.opacity(0.6), in: .capsule)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                         .padding(6)
                 }
             }
+            // The ring hugs the thumbnail (16:9); title and subtitle sit outside it.
             .clipShape(.rect(cornerRadius: 10))
+            .preparingGlow(active: !video.isPlayable, cornerRadius: 10, id: video.id, order: order)
             Text(video.title).font(.subheadline.weight(.medium)).lineLimit(2)
             Text(video.folder.leaf).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
         }
@@ -34,6 +39,8 @@ struct VideoCard: View {
 struct VideoRow: View {
     let video: Video
     var showFolder = false
+    /// Layout order, so only the first few visible preparing rows animate.
+    var order = 0
 
     var body: some View {
         HStack(spacing: 12) {
@@ -46,18 +53,20 @@ struct VideoRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(video.title).font(.subheadline.weight(.medium)).lineLimit(2)
                 HStack(spacing: 6) {
-                    if showFolder { Text(video.folder.leaf) }
+                    if showFolder { Text(video.folder.leaf).foregroundStyle(Theme.secondary) }
                     if video.isFinished {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.accent)
                     } else if !video.isPlayable {
-                        Text("library.preparing")
+                        Text("library.preparing").foregroundStyle(Theme.accent.opacity(0.9))
                     }
                 }
-                .font(.caption).foregroundStyle(Theme.secondary)
+                .font(.caption)
             }
             Spacer(minLength: 0)
         }
         .contentShape(.rect)
+        // The ring wraps the whole row (default 12pt corner), inside its edge.
+        .preparingGlow(active: !video.isPlayable, cornerRadius: 12, id: video.id, order: order)
     }
 }
 

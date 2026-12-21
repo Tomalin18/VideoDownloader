@@ -117,6 +117,7 @@ targets:
       - path: Reelden/Views/Theme.swift
       - path: Reelden/Views/Thumbnail.swift
       - path: Reelden/Views/ManageViews.swift
+      - path: Reelden/Views/PreparingGlow.swift
       - path: Reelden/zh-Hant.lproj
         type: folder
         buildPhase: resources

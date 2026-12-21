@@ -28,6 +28,11 @@ struct VideoTable: View {
                             if let fraction = video.fraction, !video.isFinished { WatchBar(fraction: fraction) }
                         }
                         .clipShape(.rect(cornerRadius: 5))
+                        // Thin ring on the thumbnail only (no glow); the status column
+                        // keeps the "preparing" text.
+                        .preparingGlow(active: !video.isPlayable, cornerRadius: 5, id: video.id,
+                                       order: videos.firstIndex(of: video) ?? 0,
+                                       lineWidth: 1.5, glow: false)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(video.title).font(.body.weight(.medium)).lineLimit(2)
                         if showFolder {
@@ -142,7 +147,7 @@ struct WatchState: View {
         } else if let watched = video.watched, video.resume != nil {
             Text("mac.left \(max(1, Int((watched.duration - watched.seconds) / 60)))").foregroundStyle(Theme.secondary)
         } else if !video.isPlayable {
-            Text("library.preparing").foregroundStyle(Theme.secondary)
+            Text("library.preparing").foregroundStyle(Theme.accent.opacity(0.9))
         }
     }
 }
