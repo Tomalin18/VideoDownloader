@@ -91,7 +91,7 @@ request.
 | 連線走 HTTPS，連到使用者的主機（可能經 Relay） | `Model/Pairing.swift:23` 要求 `https`；`API.swift` 以 `host.origin` 組 URL；`crates/core/src/config.rs` `origins()` 可把 relay 排前 | 相符（不再宣稱一定直連、開發者絕不經手） |
 | 無分析／廣告／第三方 SDK／App 內帳號 | iOS 只 import Apple 框架；`project.yml` 無第三方依賴 | iOS App 相符（整個服務含 Relay 的帳號留存見 app-privacy） |
 | 示範模式不連網、不碰後端／金流／金鑰；樣本本機播放 | `Model/Demo.swift`、`API.swift` 的 `isDemo` 分支；`asset` fail-closed 用 bundled `demo-sample.mp4` 或本機 placeholder | 相符 |
-| 示範分享會在成功寫入後加入片庫 | `ShareViewController.swift` demo 分支 `DemoShare.enqueue` 將單筆分享寫成 App Group `demo-inbox/<UUID>.json`，寫入失敗會回報錯誤（不顯示「已加入」）；`DemoBackend.drainInbox()` 於 `jobList()` 逐檔讀取並刪除後匯入，讀取失敗保留重試、損壞檔丟棄、刪除失敗不重複匯入 | 相符（已修正：寫入／讀取／刪除失敗都有處理，非只有成功 UI） |
+| 示範分享會在成功寫入後加入片庫 | `ShareViewController.swift` demo 分支 `DemoShare.enqueue` 將單筆分享寫成 App Group `demo-inbox/<UUID>.json`，寫入失敗會回報錯誤（不顯示「已加入」）；唯一的 consumer（App 的 `DemoBackend.shared`，extension 只 enqueue）在 `jobList()` drain：先讀取解碼，再把檔案原子 rename 成 `<UUID>.processing`，匯入成功後才移除 `.processing` 作為 ack。讀取失敗保留重試、損壞檔丟棄；claim 後若中止，`.processing` 會被下次（含新程序）drain 恢復補匯；同一個 consumer 以已匯入 UUID 去重，清理失敗只重試清理、不重複匯入 | 相符（已修正：寫入／讀取／刪除／中止失敗都有處理，非只有成功 UI；為單一 consumer 前提） |
 | 示範續播在樣本長度內 | `Demo.sampleSeconds = 30`，seed 續播位置 = 10s；`Player` seek 至 `video.resume` | 相符（已修正，原為 120/360） |
 | 示範刪除生效、改資料夾不留孤兒 | `Demo.swift` `change "delete"`、`renameFolder`/`renameCategory` 連動 jobs、非空刪除擲 `folder_not_empty`／`category_not_empty` | 相符（已修正） |
 | UI／metadata 不點名第三方影音站 | `Localizable.strings:12`；`metadata.md`；iOS 字串搜尋 | 相符 |

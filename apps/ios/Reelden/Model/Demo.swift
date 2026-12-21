@@ -120,9 +120,12 @@ actor DemoBackend {
     private var folders: [String]
     private var jobs: [Job]
     private var counter = 100
-    /// UUIDs of shares imported during this process. A share is imported at most once
-    /// per process: if cleaning up its claim file fails, a later drain re-finds the
-    /// claim, skips the (already done) import and only retries the cleanup.
+    /// UUIDs of shares imported during this process. Premise: there is exactly one
+    /// live consumer of the inbox — the app's single `DemoBackend.shared` — while the
+    /// share extension only enqueues files and never drains. Under that single-consumer
+    /// model a share is imported at most once: if cleaning up its claim file fails, a
+    /// later drain by the same consumer re-finds the claim, sees the UUID here, skips
+    /// the (already done) import and only retries the cleanup.
     private var importedShareIDs: Set<String> = []
 
     init() {
@@ -291,6 +294,10 @@ actor DemoBackend {
     }
 
     /// Drains the share inbox. Each share is one file the extension wrote atomically.
+    /// Premise: only one live consumer ever drains — the app's single
+    /// `DemoBackend.shared` — while the share extension only enqueues files. The
+    /// per-process de-duplication below relies on that single consumer; it is not a
+    /// mutual-exclusion scheme for two concurrent drainers.
     /// The guarantee is at-least-once delivery with no loss, de-duplicated by UUID —
     /// not "never lost" in the sense of an all-or-nothing transaction:
     ///   - A fresh `<uuid>.json` is read and decoded first (a retryable read failure
@@ -321,8 +328,8 @@ actor DemoBackend {
     /// Imports a recoverable claim an earlier drain left behind — including one from
     /// a prior process that stopped before acknowledging it — then removes it. If
     /// this process already imported that UUID (an earlier cleanup failure), the
-    /// import is skipped and only the cleanup is retried, so the share is never
-    /// imported twice.
+    /// import is skipped and only the cleanup is retried, so the same single consumer
+    /// never imports the share twice (this assumes one live consumer; see `drainInbox`).
     private func recoverClaim(_ file: URL) {
         let id = file.deletingPathExtension().lastPathComponent
         if importedShareIDs.contains(id) {
