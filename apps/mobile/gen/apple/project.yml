@@ -12,6 +12,8 @@ settingGroups:
     base:
       PRODUCT_NAME: VideoDownloader
       PRODUCT_BUNDLE_IDENTIFIER: app.videodownloader.mobile
+      DEVELOPMENT_TEAM: TMQU43F66F
+      CODE_SIGN_STYLE: Automatic
 targetTemplates:
   app:
     type: application
@@ -116,6 +118,8 @@ targets:
       base:
         PRODUCT_NAME: ShareExtension
         PRODUCT_BUNDLE_IDENTIFIER: app.videodownloader.mobile.share
+        DEVELOPMENT_TEAM: TMQU43F66F
+        CODE_SIGN_STYLE: Automatic
         SWIFT_VERSION: "5.0"
         ARCHS: [arm64]
         TARGETED_DEVICE_FAMILY: "1,2"

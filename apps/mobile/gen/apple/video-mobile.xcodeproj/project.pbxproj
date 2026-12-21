@@ -190,18 +190,18 @@
 			path = ../../src;
 			sourceTree = "<group>";
 		};
-		"TEMP_13118825-F21F-493E-9A74-2DEC5F6BF779" /* arm64 */ = {
-			isa = PBXGroup;
-			children = (
-			);
-			path = arm64;
-			sourceTree = "<group>";
-		};
-		"TEMP_BB9C6B2E-2E42-4EC4-92FC-87F5CF5AC338" /* x86_64 */ = {
+		"TEMP_4F5DA3EB-78EC-4019-985A-599AE9C0B1AB" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = x86_64;
+			sourceTree = "<group>";
+		};
+		"TEMP_E50C25EC-A77C-447A-8FF2-82E6E73B6772" /* arm64 */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = arm64;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -255,6 +255,14 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
+					43C3EC8F0E0D39C8CD0609B4 = {
+						DevelopmentTeam = TMQU43F66F;
+						ProvisioningStyle = Automatic;
+					};
+					AF340A806EB8244C92F8F3F6 = {
+						DevelopmentTeam = TMQU43F66F;
+						ProvisioningStyle = Automatic;
+					};
 				};
 			};
 			buildConfigurationList = 56F3A6E71C6568FCB49438B6 /* Build configuration list for PBXProject "video-mobile" */;
@@ -348,6 +356,8 @@
 				ARCHS = (
 					arm64,
 				);
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = TMQU43F66F;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -424,6 +434,8 @@
 				ARCHS = (
 					arm64,
 				);
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = TMQU43F66F;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -448,6 +460,8 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "video-mobile_iOS/video-mobile_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = "TMQU43F66F";
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -479,6 +493,8 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = "video-mobile_iOS/video-mobile_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = "TMQU43F66F";
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
