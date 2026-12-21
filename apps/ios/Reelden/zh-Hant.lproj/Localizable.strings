@@ -99,7 +99,7 @@
 "downloads.remove" = "移除";
 "downloads.disk" = "電腦上的影片硬碟沒有接上，下載會先排隊。";
 "downloads.retrying" = "重試中 %1$@/%2$@";
-"downloads.failed_generic" = "下載失敗，請稍後再試或查看診斷。";
+"downloads.failed_generic" = "下載失敗，點開查看診斷。";
 "downloads.view_diagnostics" = "查看診斷";
 "downloads.diagnostics_title" = "診斷資訊";
 "downloads.diagnostics_empty" = "沒有可顯示的診斷資訊。";

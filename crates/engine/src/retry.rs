@@ -142,6 +142,19 @@ mod tests {
     }
 
     #[test]
+    fn backoff_follows_the_five_fifteen_fortyfive_baseline() {
+        // The full schedule a repeatedly-failing transient job sees.
+        let mut slept = Vec::new();
+        let out = run::<&str>(&BASE_DELAYS, |d| { slept.push(d); true }, |_| Step::Retry("temporary"));
+        assert_eq!(out.attempts, 4, "1 initial + 3 retries");
+        assert_eq!(
+            slept,
+            vec![Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(45)],
+            "backoff baseline is 5s, 15s, 45s",
+        );
+    }
+
+    #[test]
     fn permanent_failure_stops_immediately_without_sleeping() {
         let mut sleeps = 0;
         let out = run::<&str>(
@@ -168,10 +181,15 @@ mod tests {
 
     #[test]
     fn schedule_stays_within_base_and_twenty_percent() {
-        for _ in 0..200 {
-            let d = schedule(1, &BASE_DELAYS);
-            assert!(d >= BASE_DELAYS[0], "never shorter than the base");
-            assert!(d <= BASE_DELAYS[0] + Duration::from_secs(1), "at most ~20% over 5s");
+        // Every real retry's jittered delay sits in [base, base + 20%].
+        for n in 1..=3u32 {
+            let base = BASE_DELAYS[(n - 1) as usize];
+            let ceiling = base + base / 5;
+            for _ in 0..200 {
+                let d = schedule(n, &BASE_DELAYS);
+                assert!(d >= base, "retry {n} never shorter than its base {base:?}, got {d:?}");
+                assert!(d <= ceiling, "retry {n} at most ~20% over {base:?}, got {d:?}");
+            }
         }
     }
 }

@@ -292,14 +292,65 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
 
 /// First line of `<program> --version` (or ffmpeg's `-version`), for the log.
 /// Best-effort and quick; a missing or slow tool simply yields `None`.
+///
+/// This must never be called while holding the DB or queue lock without the
+/// bound below: a wedged yt-dlp (DNS hang on a `--version` self-update check,
+/// a stuck binary) would otherwise freeze every other job. The query runs with
+/// a hard 5s timeout — the child is killed if it overruns — its output is read
+/// capped, and a successful answer is cached for the life of the process so a
+/// repeated failure path cannot re-spawn a slow probe each time.
 pub fn tool_version(program: &Path) -> Option<String> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(program).cloned() {
+        return Some(hit);
+    }
+    let version = tool_version_within(program, Duration::from_secs(5))?;
+    cache.lock().unwrap().insert(program.to_path_buf(), version.clone());
+    Some(version)
+}
+
+/// Runs `<program> --version` with a hard deadline. Returns `None` on spawn
+/// failure, non-zero/empty output, or timeout; on timeout the child is killed
+/// and reaped so no zombie survives. Output is read only after the child exits
+/// and capped, so a chatty or stuck tool cannot flood memory or wedge the wait.
+fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
     let arg = if program.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("ffmpeg") || n.contains("ffprobe")) {
         "-version"
     } else {
         "--version"
     };
-    let output = Command::new(program).arg(arg).stdin(Stdio::null()).output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    let mut child = Command::new(program)
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut buf = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(64 * 1024).read_to_end(&mut buf);
+    }
+    let text = String::from_utf8_lossy(&buf);
     text.lines().next().map(|line| line.trim().to_string()).filter(|s| !s.is_empty())
 }
 
@@ -396,5 +447,34 @@ mod tests {
             "expected an extracted .m4a, found {produced:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tool whose `--version` never returns must not hang the caller: the
+    /// probe is killed at the deadline and reports `None` promptly. This is the
+    /// guarantee that keeps a wedged yt-dlp from freezing the DB/queue lock.
+    #[test]
+    #[cfg(unix)]
+    fn tool_version_times_out_on_a_stuck_tool() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("reelden-ver-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("stuck-tool");
+        {
+            let mut f = std::fs::File::create(&script).unwrap();
+            // Ignores any argument (including --version) and hangs well past the deadline.
+            writeln!(f, "#!/bin/sh\nsleep 30").unwrap();
+            f.set_permissions(std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let started = Instant::now();
+        let got = tool_version_within(&script, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, None, "a stuck --version yields no version string");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the probe must return near the 200ms deadline, not block; took {elapsed:?}"
+        );
     }
 }

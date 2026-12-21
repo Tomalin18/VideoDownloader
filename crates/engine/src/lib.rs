@@ -194,6 +194,23 @@ pub(crate) fn migrate_jobs(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// How many failed jobs' diagnostic logs to keep. Each log is capped at
+/// [`diagnostics::MAX_LOG`] (64 KiB); this bounds the *number* of logs so the
+/// SQLite file can't grow without limit when many downloads fail over time.
+const DIAGNOSTICS_KEEP: i64 = 50;
+
+/// Clears the `diagnostics` of all but the `keep` most recent failed jobs (by
+/// rowid — effectively insertion order, the same recency the job list is sorted
+/// by). The job rows and their status/error stay; only the heavy log text is
+/// dropped from older failures.
+fn prune_diagnostics(db: &Connection, keep: i64) {
+    let _ = db.execute(
+        "UPDATE jobs SET diagnostics=NULL WHERE diagnostics IS NOT NULL AND rowid NOT IN \
+         (SELECT rowid FROM jobs WHERE diagnostics IS NOT NULL ORDER BY rowid DESC LIMIT ?1)",
+        params![keep],
+    );
+}
+
 impl Engine {
     fn open(settings: &Settings) -> Result<Self, String> {
         let locale: Value = serde_json::from_str(LOCALE).map_err(|_| engine_error("locale"))?;
@@ -493,8 +510,14 @@ impl Engine {
                         return retry::Step::Fatal("disk");
                     }
                 }
-                // A fresh attempt is actively downloading again: drop the retry badge.
-                self.queue.lock().unwrap().retry.remove(job_id);
+                // A fresh attempt is actively downloading again: drop the retry badge
+                // and the previous attempt's progress, so the UI doesn't keep showing a
+                // stale percentage until this attempt reports its own first progress.
+                {
+                    let mut queue = self.queue.lock().unwrap();
+                    queue.retry.remove(job_id);
+                    queue.progress.remove(job_id);
+                }
                 diag.blank();
                 diag.note(format!("嘗試 {n}/{}", total_retries + 1));
                 let mut errors: Vec<String> = Vec::new();
@@ -507,10 +530,18 @@ impl Engine {
                         if files::resolve(path).parent() == Some(resolved_dir.as_path()) && path.is_file() {
                             files.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
                         }
-                    } else if line.contains("ERROR:") || line.contains("Playwright") || line.contains("加密媒體") {
-                        errors.push(line.chars().take(500).collect());
-                        let excess = errors.len().saturating_sub(12);
-                        errors.drain(..excess);
+                    } else if line.contains("Playwright") || line.contains("加密媒體") || line.to_ascii_lowercase().contains("error:") {
+                        // Mask before truncating: a secret that straddles the 500-char
+                        // cut must be redacted while it is still whole, never left half
+                        // in the kept portion where the per-line cap could strip the
+                        // marker the mask rules key on.
+                        errors.push(diagnostics::mask(line).chars().take(500).collect());
+                        // Keep the buffer bounded to the most recent lines, but never
+                        // drop one that carries a permanent signal (login/removed/DRM/…):
+                        // otherwise a trailing burst of 403s would bury an earlier,
+                        // decisive "sign in to confirm your age" and the job would be
+                        // retried instead of failed.
+                        diagnostics::retain_recent(&mut errors, 12);
                     }
                 });
                 if success && !files.is_empty() {
@@ -562,6 +593,25 @@ impl Engine {
             }
             published = files::publish_files(&self.layout, &directory, &final_files, &folder, url).ok();
         }
+        // Probe tool versions for the failure header *before* taking the locks.
+        // tool_version is bounded (5s) and cached, but running it under the DB and
+        // queue locks still means a slow --version would stall every other job; off
+        // the lock it cannot. Only a non-published job can fail, so skip the probe
+        // on a successful download.
+        let version_header: Vec<String> = if published.is_none() {
+            let mut header = Vec::new();
+            if let Some(path) = self.tools.ytdlp() {
+                if let Some(v) = download::tool_version(&path) {
+                    header.push(format!("yt-dlp：{v}"));
+                }
+            }
+            if let Some((_, v)) = self.tools.find("ffmpeg").and_then(|p| download::tool_version(&p).map(|v| (p, v))) {
+                header.push(format!("ffmpeg：{v}"));
+            }
+            header
+        } else {
+            Vec::new()
+        };
         let notice: Option<bool>;
         {
             let db = self.db.lock().unwrap();
@@ -591,24 +641,21 @@ impl Engine {
             } else if self.stopping.load(Ordering::SeqCst) {
                 db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?1", params![job_id])
             } else {
-                // Record the diagnostic log with the failure, with tool versions on top.
-                let mut header = Vec::new();
-                if let Some(path) = self.tools.ytdlp() {
-                    if let Some(v) = download::tool_version(&path) {
-                        header.push(format!("yt-dlp：{v}"));
-                    }
-                }
-                if let Some(path) = self.tools.find("ffmpeg").and_then(|p| download::tool_version(&p).map(|v| (p, v))) {
-                    header.push(format!("ffmpeg：{}", path.1));
-                }
-                if !header.is_empty() {
+                // Record the diagnostic log with the failure, with the tool
+                // versions probed off-lock above on top.
+                if !version_header.is_empty() {
+                    let mut header = version_header;
                     header.push(String::new());
                     diag.prepend(header);
                 }
-                db.execute(
+                let wrote = db.execute(
                     "UPDATE jobs SET status='failed', error=?1, diagnostics=?2 WHERE id=?3",
                     params![reason, diag.render(), job_id],
-                )
+                );
+                // Bound the number of stored logs so repeated failures over time
+                // don't grow the database without limit.
+                prune_diagnostics(&db, DIAGNOSTICS_KEEP);
+                wrote
             };
             queue.active.remove(job_id);
         }
@@ -618,10 +665,16 @@ impl Engine {
             let _ = std::thread::Builder::new().name("video-push".into()).spawn(move || engine.notify(&job_id, done));
         }
         if published.is_some() {
-            for name in &final_files {
-                let _ = std::fs::remove_file(directory.join(name));
+            // The published files are already in the library. Clear the whole
+            // per-job temp dir, not just the published names: earlier attempts can
+            // leave a `.part` or a differently-named fragment behind, and removing
+            // only the final files would strand them under the library root. A
+            // failure is logged, not silently swallowed.
+            match std::fs::remove_dir_all(&directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!("warning: 無法清除工作目錄 {}：{error}", directory.display()),
             }
-            let _ = std::fs::remove_dir(&directory);
         }
     }
 
@@ -911,6 +964,36 @@ mod tests {
         assert!(d.is_none());
     }
 
+    #[test]
+    fn prune_diagnostics_keeps_only_the_most_recent_failed_logs() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        migrate_jobs(&db).unwrap();
+        // Five failed jobs, each with a log, inserted oldest-first (ascending rowid).
+        for i in 0..5 {
+            db.execute(
+                "INSERT INTO jobs(id,url,title,host,status,error,diagnostics) \
+                 VALUES(?1,'u','t','h','failed','download_failed',?2)",
+                params![format!("job{i}"), format!("log for job {i}")],
+            )
+            .unwrap();
+        }
+        prune_diagnostics(&db, 2);
+
+        let kept: Vec<String> = {
+            let mut stmt = db
+                .prepare("SELECT id FROM jobs WHERE diagnostics IS NOT NULL ORDER BY rowid")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.flatten().collect()
+        };
+        assert_eq!(kept, vec!["job3".to_string(), "job4".to_string()], "only the two newest logs survive");
+        // The pruned rows are still present — only their log text is cleared.
+        let total: i64 = db.query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 5, "pruning clears logs, never the job rows");
+        let err: String = db.query_row("SELECT error FROM jobs WHERE id='job0'", [], |r| r.get(0)).unwrap();
+        assert_eq!(err, "download_failed", "the failure code is retained after its log is pruned");
+    }
+
     // ---- Offline end-to-end retry tests driven by a fake yt-dlp ----
     //
     // A shell stub stands in for yt-dlp so the whole `run()` path — retry on a
@@ -967,11 +1050,12 @@ mod tests {
                  case \"$1\" in --version) echo 'yt-dlp 9.9.9 (fake)'; exit 0;; esac\n\
                  C='{counter}'\n\
                  n=$(cat \"$C\" 2>/dev/null || echo 0); n=$((n+1)); echo \"$n\" > \"$C\"\n\
-                 sleep {sleep_secs}\n\
-                 if [ \"$n\" -le {fail_times} ]; then echo '{error_line}' >&2; exit 1; fi\n\
-                 if [ '{succeed}' != '1' ]; then echo '{error_line}' >&2; exit 1; fi\n\
                  out=''; prev=''\n\
                  for a in \"$@\"; do if [ \"$prev\" = '--paths' ]; then out=\"$a\"; fi; prev=\"$a\"; done\n\
+                 sleep {sleep_secs}\n\
+                 if [ \"$n\" -le {fail_times} ] || [ '{succeed}' != '1' ]; then \
+                   [ -n \"$out\" ] && printf 'partial' > \"$out/clip.mp4.part\"; \
+                   echo '{error_line}' >&2; exit 1; fi\n\
                  printf 'fake-video' > \"$out/clip.mp4\"\n\
                  echo \"已下載：$out/clip.mp4\"\n\
                  exit 0\n",
@@ -1053,7 +1137,11 @@ mod tests {
             let produced: Vec<_> = std::fs::read_dir(&dest).unwrap().filter_map(Result::ok)
                 .filter(|e| e.path().extension().map(|x| x == "mp4").unwrap_or(false)).collect();
             assert_eq!(produced.len(), 1, "exactly one published file, no duplicates");
-            assert!(!fx.engine.layout.root.join(&id).exists(), "the temporary job dir is cleaned up");
+            // The two failed attempts each left a clip.mp4.part orphan in the job
+            // temp dir. After the success the whole temp dir — orphans included — is
+            // removed. (Removing only the published file names, as the code used to,
+            // would leave the dir non-empty and strand those .part fragments.)
+            assert!(!fx.engine.layout.root.join(&id).exists(), "the temporary job dir is cleaned up, .part orphans and all");
         }
 
         #[test]

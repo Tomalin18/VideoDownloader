@@ -340,9 +340,11 @@ function jobButton(job, action, label) {
 
 // Plain-language failure text for a job: the host's `reason` when present
 // (covers every category, including ones an older client's map lacks), else the
-// local code map for older hosts, else empty.
+// local code map for older hosts, else the generic "download failed, open the
+// diagnostics" copy — so an unrecognised code still tells the user something and
+// points them at the log, matching the other platforms' generic fallback.
 function failureText(job, labels) {
-  return job.reason ?? labels[job.error] ?? "";
+  return job.reason ?? labels[job.error] ?? labels.download_failed ?? "";
 }
 
 // "重試中 1/3" while a transient failure is being retried.

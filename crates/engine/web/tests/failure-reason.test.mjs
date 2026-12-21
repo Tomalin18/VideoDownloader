@@ -43,8 +43,15 @@ assert.equal(
   "an older host's code still maps to text",
 );
 
-// Unknown code, no reason: must be empty, never the string "undefined".
-assert.equal(failureText({ error: "brand_new_code" }, labels), "", "unknown code degrades to empty");
+// Unknown code, no reason: degrades to the generic "download failed, open the
+// diagnostics" copy (never empty, never "undefined"), matching the other
+// platforms' generic fallback.
+assert.equal(
+  failureText({ error: "brand_new_code" }, labels),
+  labels.download_failed,
+  "an unknown code falls back to the generic download-failed copy",
+);
+assert.equal(labels.download_failed, "下載失敗，點開查看診斷。", "the generic copy is shared across platforms");
 
 // New code the host localises for us even if this client's map lacks it.
 assert.equal(
