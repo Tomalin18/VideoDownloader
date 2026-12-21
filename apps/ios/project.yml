@@ -73,6 +73,9 @@ targets:
     platform: iOS
     sources:
       - path: ReeldenTests
+      # Share-extension decision helpers, compiled in so they can be unit-tested
+      # (the ShareExtension app-extension target has no test host of its own).
+      - path: ShareExtension/AudioSupport.swift
     dependencies:
       - target: Reelden
     settings:

@@ -1018,6 +1018,8 @@ mod tests {
         let body: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["kind"], json!("audio"));
+        // The echoed kind must match what was actually persisted for the queued job.
+        assert_eq!(stored_kind(&engine), "audio");
     }
 
     /// A plain download echoes kind "video", keeping the old `{"ok":true}` fields.
@@ -1033,6 +1035,13 @@ mod tests {
         let body: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["kind"], json!("video"));
+        assert_eq!(stored_kind(&engine), "video");
+    }
+
+    /// The `kind` persisted for the single queued job (helper for the add tests).
+    fn stored_kind(engine: &Shared) -> String {
+        engine.db.lock().unwrap()
+            .query_row("SELECT kind FROM jobs", [], |r| r.get(0)).unwrap()
     }
 
     /// Removes the throwaway dirs when the test ends (unlinking still-open files

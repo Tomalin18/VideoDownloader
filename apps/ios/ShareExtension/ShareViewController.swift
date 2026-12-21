@@ -20,15 +20,6 @@ private func text(_ key: String, _ value: String) -> String {
     NSLocalizedString(key, value: value, comment: "")
 }
 
-/// Whether the host confirmed an audio-only download from its POST /api/jobs
-/// response. New hosts echo `{"kind":"audio"}`; hosts before jobs.kind ignore the
-/// `audio` flag and omit `kind`, so a missing or non-"audio" kind means the host is
-/// too old for audio-only downloads. Mirrors API.confirmsAudio in the app target.
-private func confirmsAudio(_ responseBody: Data) -> Bool {
-    let object = try? JSONSerialization.jsonObject(with: responseBody) as? [String: Any]
-    return (object?["kind"] as? String) == "audio"
-}
-
 private struct Host {
     let origin: String
     let token: String
@@ -474,6 +465,11 @@ final class ShareViewController: UIViewController {
     private func send() async {
         guard let host, let shared, let folder else { return }
         nameField.resignFirstResponder()
+        // Snapshot the audio choice before the awaited request: the toggle stays
+        // interactive during the send, so reading it live when the response returns
+        // could miss a warning (switched off after an audio send) or warn falsely
+        // (switched on after a video send). Everything below uses this value.
+        let requestedAudio = audioSwitch.isOn
         sendButton.isEnabled = false
         folderButton.isEnabled = false
         spinner.startAnimating()
@@ -485,7 +481,7 @@ final class ShareViewController: UIViewController {
             do {
                 try DemoShare.enqueue(url: shared.absoluteString, folder: folder,
                                       name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                                      audio: audioSwitch.isOn)
+                                      audio: requestedAudio)
             } catch {
                 spinner.stopAnimating()
                 fail(text("share_failed", "無法加入，請再試一次。"))
@@ -495,7 +491,7 @@ final class ShareViewController: UIViewController {
             }
             defaults?.set(folder, forKey: "lastFolder")
             defaults?.set(host.origin, forKey: "lastHost")
-            defaults?.set(audioSwitch.isOn, forKey: "lastAudioOnly")
+            defaults?.set(requestedAudio, forKey: "lastAudioOnly")
             spinner.stopAnimating()
             return done()
         }
@@ -506,7 +502,7 @@ final class ShareViewController: UIViewController {
         if let name = nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             body["name"] = name
         }
-        if audioSwitch.isOn { body["audio"] = true }
+        if requestedAudio { body["audio"] = true }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         defer { spinner.stopAnimating() }
         do {
@@ -514,19 +510,19 @@ final class ShareViewController: UIViewController {
             switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
             case 201:
                 // A host before jobs.kind ignores the audio flag and has already
-                // queued a normal video; it omits `kind`. The share sheet can't show
-                // a lingering notice, so report it through the usual failure path and
-                // tell the user a video was created (see API.confirmsAudio / add).
-                if audioSwitch.isOn, !confirmsAudio(data) {
+                // queued a normal video; it omits `kind`. Leave the warning on the
+                // card's status label (fail() does not close the sheet) and tell the
+                // user a video was created (see audioUnsupportedWarningNeeded / add).
+                if audioUnsupportedWarningNeeded(requestedAudio: requestedAudio, responseBody: data) {
                     fail(text("audio_unsupported",
-                              "這台電腦上的 Reelden 需要更新才能只下載音訊。這次已改成下載整部影片，可到 Reelden 的下載清單移除；請更新電腦上的 Reelden 後再試。"))
+                              "這台電腦上的 Reelden 需要更新才能只下載音訊。這次已改成下載整部影片，可到下載清單移除；請更新電腦上的 Reelden 後再試。"))
                     sendButton.isEnabled = true
                     folderButton.isEnabled = true
                     return
                 }
                 defaults?.set(folder, forKey: "lastFolder")
                 defaults?.set(host.origin, forKey: "lastHost")
-                defaults?.set(audioSwitch.isOn, forKey: "lastAudioOnly")
+                defaults?.set(requestedAudio, forKey: "lastAudioOnly")
                 return done()
             case 401: fail(text("signed_out", "這支手機的配對已失效，請打開 Reelden 重新配對。"))
             case 409: fail(text("disk_missing", "電腦上的影片硬碟沒有接上。"))

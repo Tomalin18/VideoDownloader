@@ -23,6 +23,7 @@
 "host_error" = "電腦暫時無法回應，請稍後再試。";
 "offline" = "連不到你的電腦。確認電腦已開機、Reelden 正在執行。";
 "share_failed" = "無法加入，請再試一次。";
+"audio_unsupported" = "這台電腦上的 Reelden 需要更新才能只下載音訊。這次已改成下載整部影片，可到下載清單移除；請更新電腦上的 Reelden 後再試。";
 
 /* Demo library folders (DemoShare), matching the app's keys */
 "demo.category.featured" = "精選";
