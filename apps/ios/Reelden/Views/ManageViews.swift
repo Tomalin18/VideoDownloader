@@ -21,8 +21,9 @@ struct FolderPicker: View {
                     Section(category) {
                         ForEach(model.folders(in: category), id: \.self) { folder in
                             Button {
-                                dismiss()
+                                // Before dismissing: closing the sheet may clear what the caller is moving.
                                 choose(folder)
+                                dismiss()
                             } label: {
                                 HStack {
                                     Label(folder.leaf, systemImage: "folder")
@@ -40,7 +41,11 @@ struct FolderPicker: View {
             .scrollContentBackground(.hidden)
             .background(Theme.background)
             .navigationTitle("manage.move_title")
+            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #else
+            .frame(minWidth: 360, minHeight: 420)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("manage.cancel") { dismiss() } }
             }
@@ -198,6 +203,22 @@ struct FolderManager: ViewModifier {
                 failure = message
             } else {
                 after()
+            }
+        }
+    }
+}
+
+/// Rename / delete entries for a folder's context menu (none for the default folder).
+struct FolderMenuItems: View {
+    @Environment(AppModel.self) private var model
+    let folder: String
+    @Binding var action: FolderAction?
+
+    var body: some View {
+        if model.isEditable(folder) {
+            Button { action = .rename(folder: folder) } label: { Label("folder.rename", systemImage: "pencil") }
+            Button(role: .destructive) { action = .delete(folder: folder) } label: {
+                Label("folder.delete", systemImage: "trash")
             }
         }
     }

@@ -1,0 +1,291 @@
+// Home, downloads, adding a link, and settings.
+
+import AppKit
+import SwiftUI
+
+struct HomePage: View {
+    @Environment(AppModel.self) private var model
+    @Binding var adding: AddRequest?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 30) {
+                if model.videos.isEmpty && model.downloading.isEmpty {
+                    ContentUnavailableView {
+                        Label("home.empty.title", systemImage: "sparkles.tv")
+                    } description: {
+                        Text("mac.empty.body")
+                    } actions: {
+                        Button("mac.add_download") { adding = AddRequest() }.buttonStyle(.borderedProminent)
+                    }
+                    .padding(.top, 80)
+                }
+                if !model.continueWatching.isEmpty {
+                    shelf("home.continue", Array(model.continueWatching.prefix(12)))
+                }
+                let active = model.downloading.filter(\.isActive)
+                if !active.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("home.downloading").font(.title2.bold())
+                        ForEach(active.prefix(4)) { job in JobLine(job: job) }
+                    }
+                }
+                if !model.recent.isEmpty {
+                    shelf("home.recent", model.recent)
+                }
+            }
+            .padding(28)
+        }
+        .background(Theme.background)
+        .navigationTitle(Text("tab.home"))
+        .navigationSubtitle(model.hosts.current?.name ?? "")
+    }
+
+    private func shelf(_ title: LocalizedStringKey, _ videos: [Video]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.title2.bold())
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 220, maximum: 300), spacing: 18, alignment: .top)],
+                      alignment: .leading, spacing: 22) {
+                ForEach(videos) { video in Poster(video: video) }
+            }
+        }
+    }
+}
+
+/// A thumbnail card; click plays, right-click manages.
+struct Poster: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
+    let video: Video
+    @State private var action: VideoAction?
+    @State private var preparing = false
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            if video.isPlayable { openWindow(id: "player", value: video.id) } else { preparing = true }
+        } label: {
+            VStack(alignment: .leading, spacing: 7) {
+                Thumbnail(video: video)
+                    .overlay(alignment: .bottom) {
+                        if let fraction = video.fraction, !video.isFinished { WatchBar(fraction: fraction) }
+                    }
+                    .overlay {
+                        if hovering {
+                            Image(systemName: "play.circle.fill").font(.system(size: 42))
+                                .foregroundStyle(.white, .black.opacity(0.45))
+                        }
+                    }
+                    .clipShape(.rect(cornerRadius: 10))
+                    .scaleEffect(hovering ? 1.02 : 1)
+                    .animation(.easeOut(duration: 0.15), value: hovering)
+                Text(video.title).font(.body.weight(.medium)).lineLimit(2)
+                HStack(spacing: 6) {
+                    Text(video.folder.leaf)
+                    WatchState(video: video)
+                }
+                .font(.caption).foregroundStyle(Theme.secondary)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .contextMenu {
+            Button { openWindow(id: "player", value: video.id) } label: {
+                Label(video.resume == nil ? "video.play" : "video.resume", systemImage: "play.fill")
+            }
+            .disabled(!video.isPlayable)
+            if video.isFinished {
+                Button("video.mark_unwatched") { Task { await model.markWatched(video, false) } }
+            } else {
+                Button("video.mark_watched") { Task { await model.markWatched(video, true) } }
+            }
+            if let file = LocalLibrary.file(for: video, origin: model.hosts.current?.origin) {
+                Button("mac.reveal") { NSWorkspace.shared.activateFileViewerSelecting([file]) }
+            }
+            Divider()
+            VideoMenuItems(action: $action)
+        }
+        .modifier(VideoManager(video: video, action: $action))
+        .alert("library.preparing", isPresented: $preparing) {} message: { Text("video.preparing") }
+    }
+}
+
+struct DownloadsPage: View {
+    @Environment(AppModel.self) private var model
+    @Binding var adding: AddRequest?
+
+    var body: some View {
+        List {
+            ForEach(model.downloading) { job in
+                JobLine(job: job)
+                    .contextMenu { actions(job) }
+            }
+        }
+        .overlay {
+            if model.downloading.isEmpty {
+                ContentUnavailableView {
+                    Label("downloads.empty", systemImage: "arrow.down.circle")
+                } actions: {
+                    Button("mac.add_download") { adding = AddRequest() }
+                }
+            }
+        }
+        .navigationTitle(Text("tab.downloads"))
+    }
+
+    @ViewBuilder
+    private func actions(_ job: Job) -> some View {
+        if job.isActive {
+            Button("downloads.cancel") { change(job, "cancel") }
+        } else {
+            Button("downloads.retry") { change(job, "retry") }
+            Button("downloads.remove", role: .destructive) { change(job, "remove") }
+        }
+    }
+
+    private func change(_ job: Job, _ action: String) {
+        Task { _ = await model.change { try await $0.change(job, action) } }
+    }
+}
+
+/// One download: title, folder, state and progress, with its buttons.
+struct JobLine: View {
+    @Environment(AppModel.self) private var model
+    let job: Job
+
+    var body: some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(job.title).font(.body.weight(.medium)).lineLimit(1)
+                HStack(spacing: 8) {
+                    Text(status).foregroundStyle(job.status == "failed" ? Theme.danger : Theme.secondary)
+                    Text(job.folder.leaf).foregroundStyle(Theme.secondary)
+                    if !job.host.isEmpty { Text(job.host).foregroundStyle(Theme.secondary) }
+                }
+                .font(.caption)
+                if job.status == "running" {
+                    ProgressView(value: Double(job.progress?.percent ?? 0), total: 100).controlSize(.small)
+                }
+            }
+            Spacer()
+            if let percent = job.progress?.percent { Text("\(percent)%").monospacedDigit().foregroundStyle(Theme.secondary) }
+            if job.isActive {
+                Button("downloads.cancel") { change("cancel") }
+            } else {
+                Button("downloads.retry") { change("retry") }
+                Button("downloads.remove") { change("remove") }
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    private var status: LocalizedStringKey {
+        switch job.status {
+        case "running": "downloads.running"
+        case "canceling": "downloads.canceling"
+        case "failed": "downloads.failed"
+        default: "downloads.queued"
+        }
+    }
+
+    private func change(_ action: String) {
+        Task { _ = await model.change { try await $0.change(job, action) } }
+    }
+}
+
+/// Add a link: URL, optional file name, folder.
+struct AddDownloadView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State var url: String
+    @State private var name = ""
+    @State private var folder = ""
+    @State private var sending = false
+    @State private var message: String?
+
+    var body: some View {
+        Form {
+            TextField("add.url", text: $url, prompt: Text("add.url_hint"))
+            TextField("add.name", text: $name, prompt: Text("add.name_hint"))
+            Picker("add.folder", selection: $folder) {
+                ForEach(model.categories, id: \.self) { category in
+                    Section(category) {
+                        ForEach(model.folders(in: category), id: \.self) { name in
+                            Text(name.leaf).tag(name)
+                        }
+                    }
+                }
+            }
+            if let message {
+                Text(message).foregroundStyle(Theme.danger)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 480)
+        .navigationTitle(Text("add.title"))
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("add.cancel") { dismiss() } }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("add.send") { send() }
+                    .disabled(sending || url.trimmingCharacters(in: .whitespaces).isEmpty || folder.isEmpty)
+            }
+        }
+        .onAppear {
+            let last = SharedStore.defaults.string(forKey: "lastFolder")
+            folder = model.folders.contains(last ?? "") ? last! : (model.unfiled.isEmpty ? model.folders.first ?? "" : model.unfiled)
+            if url.isEmpty, let copied = NSPasteboard.general.string(forType: .string),
+               let link = URL(string: copied.trimmingCharacters(in: .whitespacesAndNewlines)),
+               ["http", "https"].contains(link.scheme ?? "") {
+                url = link.absoluteString
+            }
+        }
+    }
+
+    private func send() {
+        sending = true
+        message = nil
+        Task {
+            do {
+                try await model.api?.add(url: url.trimmingCharacters(in: .whitespaces), folder: folder,
+                                          name: name.trimmingCharacters(in: .whitespaces))
+                SharedStore.defaults.set(folder, forKey: "lastFolder")
+                await model.refresh()
+                dismiss()
+            } catch {
+                message = errorMessage(error)
+            }
+            sending = false
+        }
+    }
+}
+
+struct MacSettingsView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Form {
+            Section("settings.hosts") {
+                ForEach(model.hosts.hosts) { host in
+                    HStack {
+                        Text(host.name)
+                        Text(host.origin).font(.caption).foregroundStyle(Theme.secondary)
+                        Spacer()
+                        if host.origin == model.hosts.current?.origin {
+                            Text("settings.current").foregroundStyle(Theme.accent)
+                        } else {
+                            Button("connection.switch") { Task { await model.switchTo(host) } }
+                        }
+                        Button("settings.forget", role: .destructive) { Task { await model.forget(host) } }
+                    }
+                }
+            }
+            Section {
+                LabeledContent("settings.app_version",
+                               value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 520, height: 320)
+    }
+}

@@ -12,10 +12,11 @@ struct PairingLink: Equatable {
     let id: String
     let token: String
 
-    /// Accepts the QR content, the pairing link, or `videodownloader://pair?link=…`.
+    /// Accepts the QR content, the pairing link, `videodownloader://pair?link=…`, or the Mac
+    /// library's `reelden-library://signin?link=…` from the menu bar app.
     init?(_ text: String) {
         var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let wrapped = URLComponents(string: text), ["videodownloader", "reelden"].contains(wrapped.scheme ?? ""),
+        if let wrapped = URLComponents(string: text), ["videodownloader", "reelden", "reelden-library"].contains(wrapped.scheme ?? ""),
            let link = wrapped.queryItems?.first(where: { $0.name == "link" })?.value {
             text = link
         }

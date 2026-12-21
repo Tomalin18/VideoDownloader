@@ -37,6 +37,15 @@ cargo tauri build --bundles app            # 未簽章，自己測試用
 cargo tauri build --config tauri.release.conf.json   # 需先設定上表環境變數
 ```
 
+## Mac 原生片庫視窗
+
+`Reelden.app/Contents/Helpers/Reelden Library.app`（SwiftUI，macOS 14 以上；更舊的系統改開內嵌網頁的片庫視窗）。Release 流程在打包前執行 `apps/ios/mac-build.sh`，以 `APPLE_CERTIFICATE`／`APPLE_SIGNING_IDENTITY` 先用 Developer ID 簽好（Hardened Runtime＋時間戳），再由 `tauri.mac-helper.conf.json` 放進主機 App；外層簽章與公證會一併涵蓋，App 自動更新也一起更新。本機測試：
+
+```sh
+MAC_SIGNING_IDENTITY="Developer ID Application: …" apps/ios/mac-build.sh
+cd apps/host && cargo tauri build --bundles app --config tauri.mac-helper.conf.json
+```
+
 ## iPhone App（TestFlight）
 
 版本號與主機 App 相同（工作區 `Cargo.toml`），組建號為 UTC 時間戳。

@@ -21,7 +21,8 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            args: --target universal-apple-darwin
+            # Embeds the native library app (apps/ios/mac-build.sh) in Contents/Helpers.
+            args: --target universal-apple-darwin --config tauri.mac-helper.conf.json
           - os: windows-latest
             args: ""
     runs-on: ${{ matrix.os }}
@@ -52,6 +53,25 @@ jobs:
             echo "${{ secrets.APPLE_API_KEY_PATH_BASE64 }}" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
             echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
           fi
+      - name: Native Mac library app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install xcodegen
+          # Signed before bundling: the outer signature seals it but doesn't re-sign it.
+          if [ -n "$APPLE_CERTIFICATE" ]; then
+            KEYCHAIN="$RUNNER_TEMP/helper.keychain-db"
+            security create-keychain -p helper "$KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN"
+            security unlock-keychain -p helper "$KEYCHAIN"
+            echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/helper.p12"
+            security import "$RUNNER_TEMP/helper.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k helper "$KEYCHAIN" >/dev/null
+            security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+            rm "$RUNNER_TEMP/helper.p12"
+            export MAC_SIGNING_IDENTITY="$APPLE_SIGNING_IDENTITY" MAC_KEYCHAIN="$KEYCHAIN"
+          fi
+          apps/ios/mac-build.sh
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

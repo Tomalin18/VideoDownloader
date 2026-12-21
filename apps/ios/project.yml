@@ -84,3 +84,40 @@ targets:
       path: ShareExtension/ShareExtension.entitlements
       properties:
         com.apple.security.application-groups: [group.app.reelden.mobile]
+  # Native Mac library window, shipped inside the menu bar app (Reelden.app/Contents/Helpers)
+  # and opened by it. Shares the model, thumbnails and management prompts with the iPhone app.
+  ReeldenMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Mac
+      - path: Reelden/Model
+      - path: Reelden/Views/Theme.swift
+      - path: Reelden/Views/Thumbnail.swift
+      - path: Reelden/Views/ManageViews.swift
+      - path: Reelden/zh-Hant.lproj
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.reelden.library
+        PRODUCT_NAME: Reelden Library
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_HARDENED_RUNTIME: YES
+        # Ad hoc locally; mac-build.sh signs with Developer ID for release.
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+    info:
+      path: Mac/Info.plist
+      properties:
+        CFBundleName: Reelden
+        CFBundleDisplayName: Reelden
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.video
+        NSHumanReadableCopyright: Reelden
+        CFBundleURLTypes:
+          - CFBundleURLName: app.reelden.library.signin
+            CFBundleURLSchemes: [reelden-library]
