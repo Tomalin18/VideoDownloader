@@ -21,7 +21,7 @@
 "library.preparing" = "準備中";
 
 /* Badges */
-"badge.audio" = "只有音訊";
+"badge.audio" = "音訊";
 
 /* Video actions */
 "video.play" = "播放";
@@ -146,6 +146,7 @@
 "demo.video.city" = "城市縮時";
 "demo.video.lesson1" = "入門教學 第1集";
 "demo.video.lesson2" = "入門教學 第2集";
+"demo.audio.sample" = "放鬆音樂";
 "demo.category.featured" = "精選";
 "demo.category.lessons" = "教學";
 "demo.folder.unfiled" = "未整理";

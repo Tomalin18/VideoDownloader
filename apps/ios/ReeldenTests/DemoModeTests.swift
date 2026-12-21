@@ -430,6 +430,55 @@ final class DemoModeTests: XCTestCase {
         XCTAssertFalse(asset.url.absoluteString.contains("demo.reelden.app"))
     }
 
+    // MARK: Audio
+
+    func testSeedHasFinishedPlayableAudioItem() async {
+        let list = await backend.jobList()
+        let audio = list.jobs.filter { $0.isDone }.map { Video(job: $0, position: 0) }.filter(\.isAudio)
+        XCTAssertFalse(audio.isEmpty, "demo library should include a finished audio item to review")
+        XCTAssertTrue(audio.allSatisfy(\.isPlayable))
+    }
+
+    func testDemoAudioAssetIsLocalNotNetwork() throws {
+        guard let bundled = Demo.sampleAudioURL else {
+            return XCTFail("bundled demo-audio.m4a is missing; audio demo playback must fail closed")
+        }
+        XCTAssertTrue(bundled.isFileURL)
+        let api = API(host: Demo.host)
+        let video = Video(job: Job(id: "demo-audio", title: "放鬆音樂", host: "demo", status: "done",
+                                   error: nil, files: ["relax.m4a"], folder: "精選/風景",
+                                   progress: nil, variants: nil, watched: nil, kind: "audio"), position: 0)
+        XCTAssertTrue(video.isAudio)
+        let asset = api.asset(video, quality: .original)
+        XCTAssertTrue(asset.url.isFileURL)
+        XCTAssertTrue(asset.url.lastPathComponent.hasSuffix(".m4a"))
+        XCTAssertFalse(asset.url.absoluteString.contains("demo.reelden.app"))
+    }
+
+    func testAddAudioCreatesAudioKindJob() async {
+        await backend.add(url: "https://e.com/a", folder: "精選/風景", name: "歌", audio: true)
+        let list = await backend.jobList()
+        let job = list.jobs.first { $0.title == "歌" }
+        XCTAssertEqual(job?.kind, "audio")
+        XCTAssertEqual(job?.files.first.map { ($0 as NSString).pathExtension }, "m4a")
+    }
+
+    func testImportedAudioShareKeepsAudioKind() async {
+        await backend.importShared([["url": "https://e.com/s", "folder": "精選/風景",
+                                     "name": "分享歌", "audio": "true"]])
+        let list = await backend.jobList()
+        XCTAssertEqual(list.jobs.first { $0.title == "分享歌" }?.kind, "audio")
+    }
+
+    func testEditKeepsAudioKind() async {
+        await backend.add(url: "https://e.com/a", folder: "精選/風景", name: "歌", audio: true)
+        var list = await backend.jobList()
+        let id = list.jobs.first { $0.title == "歌" }!.id
+        await backend.edit(id, name: "改名的歌", folder: nil)
+        list = await backend.jobList()
+        XCTAssertEqual(list.jobs.first { $0.id == id }?.kind, "audio", "renaming must not drop the audio kind")
+    }
+
     // MARK: Host isolation (P2-3)
 
     @MainActor

@@ -53,6 +53,8 @@ struct Video: Identifiable, Hashable {
         job.files.count > 1 ? (file as NSString).deletingPathExtension : job.title
     }
     var folder: String { job.folder }
+    /// Key for the stable poster hue; the web uses `folder ?? title` (app.js hueOf).
+    var artKey: String { folder.isEmpty ? title : folder }
     var watched: Job.Watched? { job.watched?[String(position)] }
     var variants: [String] { job.variants?[safe: position] ?? [] }
 
@@ -219,6 +221,9 @@ struct API {
         // Fail closed: if the clip is somehow missing, use a local placeholder path
         // (playback fails) rather than falling back to the sentinel demo origin.
         if host.isDemo {
+            if video.isAudio {
+                return AVURLAsset(url: Demo.sampleAudioURL ?? Demo.missingSampleURL)
+            }
             return AVURLAsset(url: Demo.sampleVideoURL ?? Demo.missingSampleURL)
         }
         var path = "/stream/\(video.job.id)/\(video.position)"

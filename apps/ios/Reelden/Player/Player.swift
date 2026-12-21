@@ -30,6 +30,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     private var lastSaved: Double = 0
 
     private var overlay: UIView?
+    /// Artwork shown behind the controls for an audio item (the player is otherwise black).
+    private var audioArtwork: UIHostingController<AudioStage>?
     private let network = NWPathMonitor()
     private var cellular = false
 
@@ -50,6 +52,9 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         network.pathUpdateHandler = { [weak self] path in self?.cellular = path.isExpensive }
         network.start(queue: .global(qos: .utility))
         UserDefaults.standard.register(defaults: [Self.compactKey: true])
+        // Play audio in the background and over the silent switch (UIBackgroundModes
+        // includes audio); needed for audio-only items to keep playing on the lock screen.
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
     }
 
     func attach(_ model: AppModel) { self.model = model }
@@ -76,6 +81,10 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         item.externalMetadata = [title, album]
         player.replaceCurrentItem(with: item)
         observe(item)
+        // Audio has no picture and no PiP; show artwork behind the controls instead.
+        controller.allowsPictureInPicturePlayback = !video.isAudio
+        setAudioArtwork(video)
+        try? AVAudioSession.sharedInstance().setActive(true)
         if let resume = video.resume {
             player.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
         }
@@ -83,6 +92,26 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         player.play()
         present()
         showOverlay(false)
+    }
+
+    /// Shows the gradient + glyph + title behind the controls for an audio item,
+    /// in the player's content overlay (below the controls); removes it for video.
+    @MainActor
+    private func setAudioArtwork(_ video: Video) {
+        audioArtwork?.view.removeFromSuperview()
+        audioArtwork = nil
+        guard video.isAudio, let overlay = controller.contentOverlayView else { return }
+        let host = UIHostingController(rootView: AudioStage(key: video.artKey, title: video.title))
+        host.view.backgroundColor = .clear
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(host.view)
+        NSLayoutConstraint.activate([
+            host.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
+            host.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
+            host.view.topAnchor.constraint(equalTo: overlay.topAnchor),
+            host.view.bottomAnchor.constraint(equalTo: overlay.bottomAnchor),
+        ])
+        audioArtwork = host
     }
 
     /// Full screen with the system controls (close button, swipe down, PiP, AirPlay, speed).

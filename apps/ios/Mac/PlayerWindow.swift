@@ -13,7 +13,10 @@ struct PlayerWindow: View {
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             Color.black
-            PlayerSurface(player: playback.player)
+            PlayerSurface(player: playback.player,
+                          audio: playback.video?.isAudio ?? false,
+                          artKey: playback.video?.artKey ?? "",
+                          title: playback.video?.title ?? "")
             if let next = playback.upNext {
                 UpNext(video: next, countdown: playback.countdown,
                        play: { playback.play(next, model: model) },
@@ -139,14 +142,18 @@ final class Playback {
 }
 
 /// The system player view: floating controls, full screen and picture in picture.
+/// For an audio item it shows artwork (gradient + glyph + title) behind the controls
+/// and turns off picture in picture (there is no picture).
 struct PlayerSurface: NSViewRepresentable {
     let player: AVPlayer
+    var audio = false
+    var artKey = ""
+    var title = ""
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.player = player
         view.controlsStyle = .floating
-        view.allowsPictureInPicturePlayback = true
         view.showsFullScreenToggleButton = true
         view.showsSharingServiceButton = false
         return view
@@ -154,6 +161,34 @@ struct PlayerSurface: NSViewRepresentable {
 
     func updateNSView(_ view: AVPlayerView, context: Context) {
         if view.player !== player { view.player = player }
+        view.allowsPictureInPicturePlayback = !audio
+        context.coordinator.update(audio: audio, key: artKey, title: title, in: view)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class Coordinator {
+        private var artwork: NSHostingController<AudioStage>?
+        private var shown: String?
+
+        func update(audio: Bool, key: String, title: String, in view: AVPlayerView) {
+            let token = audio ? "\(key)\u{1}\(title)" : nil
+            guard token != shown else { return }
+            shown = token
+            artwork?.view.removeFromSuperview()
+            artwork = nil
+            guard audio, let overlay = view.contentOverlayView else { return }
+            let host = NSHostingController(rootView: AudioStage(key: key, title: title))
+            host.view.translatesAutoresizingMaskIntoConstraints = false
+            overlay.addSubview(host.view)
+            NSLayoutConstraint.activate([
+                host.view.leadingAnchor.constraint(equalTo: overlay.leadingAnchor),
+                host.view.trailingAnchor.constraint(equalTo: overlay.trailingAnchor),
+                host.view.topAnchor.constraint(equalTo: overlay.topAnchor),
+                host.view.bottomAnchor.constraint(equalTo: overlay.bottomAnchor),
+            ])
+            artwork = host
+        }
     }
 }
 

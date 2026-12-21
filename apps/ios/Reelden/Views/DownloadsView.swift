@@ -103,13 +103,13 @@ struct AddView: View {
                         .labelStyle(.iconOnly)
                     }
                 }
-                Section("add.name") {
-                    TextField("add.name_hint", text: $name)
-                }
                 Section {
                     Toggle("add.audio", isOn: $audio)
                 } footer: {
                     Text("add.audio_hint")
+                }
+                Section("add.name") {
+                    TextField("add.name_hint", text: $name)
                 }
                 Section("add.folder") {
                     if let list {
@@ -141,6 +141,7 @@ struct AddView: View {
             }
         }
         .task {
+            audio = SharedStore.defaults.bool(forKey: "lastAudioOnly")
             list = try? await model.api?.folders()
             if let list {
                 let last = SharedStore.defaults.string(forKey: "lastFolder")
@@ -157,6 +158,7 @@ struct AddView: View {
                 try await model.api?.add(url: url.trimmingCharacters(in: .whitespaces), folder: folder,
                                           name: name.trimmingCharacters(in: .whitespaces), audio: audio)
                 SharedStore.defaults.set(folder, forKey: "lastFolder")
+                SharedStore.defaults.set(audio, forKey: "lastAudioOnly")
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 await model.refresh()
                 dismiss()

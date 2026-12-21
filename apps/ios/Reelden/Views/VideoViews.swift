@@ -10,7 +10,7 @@ struct VideoCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .bottom) {
-                Thumbnail(video: video)
+                Thumbnail(video: video, badge: .full)
                 if let fraction = video.fraction, video.resume != nil {
                     WatchBar(fraction: fraction)
                 }

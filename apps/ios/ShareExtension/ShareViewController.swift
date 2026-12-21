@@ -128,6 +128,7 @@ final class ShareViewController: UIViewController {
         }
         let last = defaults?.string(forKey: "lastHost")
         host = hosts.first(where: { $0.origin == last }) ?? hosts.first
+        audioSwitch.isOn = defaults?.bool(forKey: "lastAudioOnly") ?? false
         Task { await load() }
     }
 
@@ -225,17 +226,26 @@ final class ShareViewController: UIViewController {
         let audioIcon = UIImageView(image: UIImage(systemName: "music.note"))
         audioIcon.tintColor = .white
         audioIcon.setContentHuggingPriority(.required, for: .horizontal)
+        audioIcon.isAccessibilityElement = false
         let audioLabel = UILabel()
         audioLabel.text = text("audio_only", "只下載音訊")
-        audioLabel.font = .systemFont(ofSize: 16)
+        // Dynamic Type: wrap at large sizes instead of pushing the switch off-screen.
+        audioLabel.font = .preferredFont(forTextStyle: .body)
+        audioLabel.adjustsFontForContentSizeCategory = true
+        audioLabel.numberOfLines = 0
         audioLabel.textColor = .white
         audioSwitch.onTintColor = Palette.accent
         audioSwitch.setContentHuggingPriority(.required, for: .horizontal)
+        audioSwitch.setContentCompressionResistancePriority(.required, for: .horizontal)
+        // VoiceOver reads the toggle's purpose, not just "Switch, Off".
+        audioSwitch.accessibilityLabel = audioLabel.text
         let audioRow = UIStackView(arrangedSubviews: [audioIcon, audioLabel, audioSwitch])
         audioRow.spacing = 10
         audioRow.alignment = .center
         let audioBox = boxed(audioRow)
         self.audioBox = audioBox
+        // Tapping anywhere on the row toggles it; the boxed row is ≥44pt tall.
+        audioBox.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleAudio)))
 
         style(menuButton: folderButton, symbol: "folder")
         style(menuButton: hostButton, symbol: "desktopcomputer")
@@ -266,29 +276,49 @@ final class ShareViewController: UIViewController {
         spinner.color = Palette.secondary
         spinner.hidesWhenStopped = true
 
-        let stack = UIStackView(arrangedSubviews: [header, pageBox, nameBox, audioBox, folderButton, hostButton, sendButton, statusLabel])
+        let stack = UIStackView(arrangedSubviews: [header, pageBox, audioBox, nameBox, folderButton, hostButton, sendButton, statusLabel])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(18, after: header)
         stack.setCustomSpacing(20, after: hostButton)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(stack)
+        // The content scrolls inside the card, so an extra row (or a large Dynamic
+        // Type size) can never push the top rows off-screen or under the keyboard;
+        // when it fits, the card still hugs its content exactly as before.
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.alwaysBounceVertical = false
+        card.addSubview(scroll)
+        scroll.addSubview(stack)
         sendButton.addSubview(spinner)
         spinner.translatesAutoresizingMaskIntoConstraints = false
+
+        // Card hugs its content, but never taller than the space above the keyboard.
+        let hug = scroll.contentLayoutGuide.heightAnchor.constraint(equalTo: scroll.heightAnchor)
+        hug.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             card.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             card.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             card.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            // Never let the card grow above the safe area (then the content scrolls).
+            card.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
             grabber.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
             grabber.centerXAnchor.constraint(equalTo: card.centerXAnchor),
             grabber.widthAnchor.constraint(equalToConstant: 36),
             grabber.heightAnchor.constraint(equalToConstant: 5),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 22),
+            scroll.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: card.topAnchor, constant: 22),
             // Follows the keyboard while the name is edited; the safe area otherwise.
-            stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
+            scroll.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
+            hug,
             spinner.centerYAnchor.constraint(equalTo: sendButton.centerYAnchor),
             spinner.trailingAnchor.constraint(equalTo: sendButton.trailingAnchor, constant: -18),
         ])
@@ -456,6 +486,7 @@ final class ShareViewController: UIViewController {
             }
             defaults?.set(folder, forKey: "lastFolder")
             defaults?.set(host.origin, forKey: "lastHost")
+            defaults?.set(audioSwitch.isOn, forKey: "lastAudioOnly")
             spinner.stopAnimating()
             return done()
         }
@@ -475,6 +506,7 @@ final class ShareViewController: UIViewController {
             case 201:
                 defaults?.set(folder, forKey: "lastFolder")
                 defaults?.set(host.origin, forKey: "lastHost")
+                defaults?.set(audioSwitch.isOn, forKey: "lastAudioOnly")
                 return done()
             case 401: fail(text("signed_out", "這支手機的配對已失效，請打開 Reelden 重新配對。"))
             case 409: fail(text("disk_missing", "電腦上的影片硬碟沒有接上。"))
@@ -511,6 +543,10 @@ final class ShareViewController: UIViewController {
     private func fail(_ message: String) {
         status(message)
         sendButton.isEnabled = false
+    }
+
+    @objc private func toggleAudio() {
+        audioSwitch.setOn(!audioSwitch.isOn, animated: true)
     }
 
     @objc private func cancelTapped() {
