@@ -1,7 +1,7 @@
 "use strict";
 window.LABELS = {
   "title": "連接你的主機",
-  "intro": "在電腦上的 VideoDownloader 選「配對手機」，再用這裡掃描畫面上的 QR Code。",
+  "intro": "在電腦上的 Reelden 選「配對手機」，再用這裡掃描畫面上的 QR Code。",
   "scan": "掃描 QR Code",
   "paste": "或貼上配對連結",
   "connect": "連線",

@@ -1,4 +1,4 @@
-//! VideoDownloader engine: download queue, library and authenticated streaming.
+//! Reelden engine: download queue, library and authenticated streaming.
 //!
 //! Runs inside the host app (macOS/Windows) or as the standalone `video-engine`
 //! service. Data files are compatible with the original Python engine.

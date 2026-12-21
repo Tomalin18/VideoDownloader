@@ -3,7 +3,7 @@ name = "video-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Download queue, library and streaming server for VideoDownloader"
+description = "Download queue, library and streaming server for Reelden"
 
 [dependencies]
 video-core = { path = "../core" }

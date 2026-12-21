@@ -598,7 +598,7 @@ async fn save_progress(State(engine): State<Shared>, Payload(payload): Payload) 
 }
 
 async fn manifest(State(engine): State<Shared>) -> Response {
-    let name = engine.locale["app"].as_str().unwrap_or("VideoDownloader");
+    let name = engine.locale["app"].as_str().unwrap_or("Reelden");
     let body = json!({
         "name": name, "short_name": name, "start_url": "/", "scope": "/", "display": "standalone",
         "background_color": "#09090b", "theme_color": "#09090b", "lang": "zh-Hant",

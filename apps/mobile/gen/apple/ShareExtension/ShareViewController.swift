@@ -14,7 +14,7 @@ final class ShareViewController: UIViewController {
         label.numberOfLines = 0
         label.textAlignment = .center
         label.font = .preferredFont(forTextStyle: .headline)
-        label.text = NSLocalizedString("opening", value: "正在開啟 VideoDownloader…", comment: "")
+        label.text = NSLocalizedString("opening", value: "正在開啟 Reelden…", comment: "")
         label.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(label)
         NSLayoutConstraint.activate([
@@ -42,7 +42,7 @@ final class ShareViewController: UIViewController {
         } else {
             // Fallback: keep the link so it can be pasted in the app.
             UIPasteboard.general.url = shared
-            finish(message: NSLocalizedString("copied", value: "已複製網址，請打開 VideoDownloader 貼上。", comment: ""))
+            finish(message: NSLocalizedString("copied", value: "已複製網址，請打開 Reelden 貼上。", comment: ""))
         }
     }
 
