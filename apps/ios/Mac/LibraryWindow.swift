@@ -71,7 +71,7 @@ struct LibraryWindow: View {
                             .badge(model.videos(in: folder).count)
                             .tag(SidebarItem.folder(folder))
                             .contextMenu {
-                                FolderMenuItems(folder: folder, action: $folderAction)
+                                FolderMenuItems(model: model, folder: folder, action: $folderAction)
                                 Divider()
                                 Button("folder.new") { folderAction = .create(category: category) }
                             }
@@ -85,7 +85,7 @@ struct LibraryWindow: View {
                             .help(Text("folder.new_in \(category)"))
                     }
                     .contentShape(.rect)
-                    .contextMenu { CategoryMenuItems(category: category, action: $folderAction) }
+                    .contextMenu { CategoryMenuItems(model: model, category: category, action: $folderAction) }
                 }
             }
         }

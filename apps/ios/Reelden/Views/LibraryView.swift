@@ -17,7 +17,7 @@ struct LibraryView: View {
                         }
                         ForEach(model.folders(in: category), id: \.self) { folder in
                             NavigationLink(value: folder) { FolderRow(folder: folder) }
-                                .contextMenu { FolderMenuItems(folder: folder, action: $folderAction) }
+                                .contextMenu { FolderMenuItems(model: model, folder: folder, action: $folderAction) }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     if model.isEditable(folder) {
                                         Button(role: .destructive) { folderAction = .delete(folder: folder) } label: {
@@ -34,7 +34,7 @@ struct LibraryView: View {
                             Text(category)
                             Spacer()
                             Menu {
-                                CategoryMenuItems(category: category, action: $folderAction)
+                                CategoryMenuItems(model: model, category: category, action: $folderAction)
                             } label: {
                                 Image(systemName: "ellipsis.circle").imageScale(.large)
                             }
@@ -144,7 +144,7 @@ struct FolderView: View {
                     Menu {
                         Button { editMode = .active } label: { Label("manage.select", systemImage: "checkmark.circle") }
                             .disabled(videos.isEmpty)
-                        FolderMenuItems(folder: folder, action: $folderAction)
+                        FolderMenuItems(model: model, folder: folder, action: $folderAction)
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
