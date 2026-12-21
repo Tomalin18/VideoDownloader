@@ -286,17 +286,68 @@ final class DemoModeTests: XCTestCase {
 
     // Genuinely corrupt JSON cannot be retried, so it is dropped (not kept forever),
     // and never imported.
-    func testDrainDropsCorruptFileWithoutImporting() async {
+    func testDrainDropsCorruptFileWithoutImporting() async throws {
         let dir = Demo.inboxDirectory()!
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let corrupt = dir.appendingPathComponent(UUID().uuidString + ".json")
-        try? Data(">>> not json <<<".utf8).write(to: corrupt)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // Baseline before writing the corrupt file, so a job wrongly created on the
+        // very first drain cannot hide in the comparison.
         let before = await backend.jobList().jobs.count
+        let corrupt = dir.appendingPathComponent(UUID().uuidString + ".json")
+        try Data(">>> not json <<<".utf8).write(to: corrupt)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: corrupt.path),
+                      "the corrupt file must actually exist before we assert it is dropped")
         _ = await backend.jobList()
         let after = await backend.jobList().jobs.count
         XCTAssertEqual(after, before, "a corrupt entry must not import a job")
         XCTAssertFalse(FileManager.default.fileExists(atPath: corrupt.path),
                        "undecodable JSON must be dropped so it cannot wedge the inbox")
+    }
+
+    // A share claimed by an earlier drain that was interrupted before the import
+    // (process killed after the atomic claim, before the job was created) must be
+    // recovered and delivered — not lost. We reproduce that on-disk state directly:
+    // a `<uuid>.processing` claim file the extension's JSON was renamed into, which
+    // was never acknowledged. A later drain (even a fresh backend, i.e. a new
+    // process) must import it exactly once and then clean the claim up.
+    func testClaimedShareIsRecoveredAfterInterruptedImport() async throws {
+        let dir = Demo.inboxDirectory()!
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let claim = dir.appendingPathComponent(UUID().uuidString + ".processing")
+        let entry = ["url": "https://example.com/pending", "folder": await backend.folderList().unfiled, "name": "中斷後恢復"]
+        try JSONSerialization.data(withJSONObject: entry).write(to: claim)
+        // A new backend stands in for a new process: its in-memory library is empty
+        // of this share and must recover the unacknowledged claim from disk.
+        let fresh = DemoBackend()
+        _ = await fresh.jobList()
+        let imported = await fresh.jobList().jobs.filter { $0.title == "中斷後恢復" }.count
+        XCTAssertEqual(imported, 1, "a claimed-but-unimported share must be recovered exactly once, not lost")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: claim.path),
+                       "a recovered claim must be cleaned up after it is delivered")
+    }
+
+    // Once a claimed share has been imported, a failure to clean up its claim file
+    // must only retry the cleanup — never import the share again. We import a claim
+    // with cleanup blocked (read-only inbox), refresh repeatedly, and confirm the
+    // share is imported exactly once; when cleanup becomes possible the claim is
+    // removed.
+    func testRecoveredShareIsNotDuplicatedWhenCleanupFails() async throws {
+        let dir = Demo.inboxDirectory()!
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let claim = dir.appendingPathComponent(UUID().uuidString + ".processing")
+        let entry = ["url": "https://example.com/ack", "folder": await backend.folderList().unfiled, "name": "清理失敗"]
+        try JSONSerialization.data(withJSONObject: entry).write(to: claim)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+        _ = await backend.jobList()
+        _ = await backend.jobList()
+        let whileBlocked = await backend.jobList().jobs.filter { $0.title == "清理失敗" }.count
+        XCTAssertEqual(whileBlocked, 1, "a claim whose cleanup fails must still import exactly once, never duplicated")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        _ = await backend.jobList()
+        let afterCleanup = await backend.jobList().jobs.filter { $0.title == "清理失敗" }.count
+        XCTAssertEqual(afterCleanup, 1, "the share stays imported exactly once after the claim is finally cleaned up")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: claim.path),
+                       "the claim is removed once cleanup is possible")
     }
 
     // A share that is readable but not yet deletable (delete failure) must NOT be

@@ -120,6 +120,10 @@ actor DemoBackend {
     private var folders: [String]
     private var jobs: [Job]
     private var counter = 100
+    /// UUIDs of shares imported during this process. A share is imported at most once
+    /// per process: if cleaning up its claim file fails, a later drain re-finds the
+    /// claim, skips the (already done) import and only retries the cleanup.
+    private var importedShareIDs: Set<String> = []
 
     init() {
         let featured = self.featured
@@ -286,41 +290,80 @@ actor DemoBackend {
         }
     }
 
-    /// Drains the share inbox: reads and deletes each file independently, so a share
-    /// the extension writes concurrently (a different file) is never lost or
-    /// double-imported. Failures are handled per file, not swallowed:
-    ///   - A retryable read failure (file present but momentarily unreadable) keeps
-    ///     the file so a later refresh retries it, instead of dropping the share.
-    ///   - Genuinely corrupt JSON (readable but undecodable) is dropped, so it can
-    ///     never wedge the inbox.
-    ///   - The file is removed BEFORE its entry is imported, so a share is imported
-    ///     only in the pass that successfully claims (deletes) it. If the delete
-    ///     fails, the share simply waits for a later refresh — it is never imported
-    ///     twice.
+    /// Drains the share inbox. Each share is one file the extension wrote atomically.
+    /// The guarantee is at-least-once delivery with no loss, de-duplicated by UUID —
+    /// not "never lost" in the sense of an all-or-nothing transaction:
+    ///   - A fresh `<uuid>.json` is read and decoded first (a retryable read failure
+    ///     keeps the file for a later refresh; genuinely corrupt JSON is dropped so
+    ///     it can never wedge the inbox), then atomically renamed to a recoverable
+    ///     `<uuid>.processing` claim. Only after the claim succeeds is the entry
+    ///     imported, and only then is the claim removed to acknowledge it.
+    ///   - If the process stops between the claim and the acknowledgement, the
+    ///     `.processing` file survives, so a later drain — even in a new process,
+    ///     whose in-memory library started empty — recovers and imports it. The
+    ///     delete-as-claim window that could lose a share before the first import
+    ///     is gone.
+    ///   - Within one process each imported UUID is remembered, so a failed cleanup
+    ///     only retries the cleanup and never imports the share twice.
     private func drainInbox() {
         guard let dir = Demo.inboxDirectory(),
               let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
         else { return }
-        var entries: [[String: String]] = []
-        for file in files where file.pathExtension == "json" {
-            // Retryable read failure: leave the file for a later refresh.
-            guard let data = try? Data(contentsOf: file) else { continue }
-            // Readable but undecodable: genuinely corrupt, so drop it (never import).
-            guard let object = try? JSONSerialization.jsonObject(with: data),
-                  let entry = object as? [String: String] else {
-                try? FileManager.default.removeItem(at: file)
-                continue
+        for file in files {
+            switch file.pathExtension {
+            case "processing": recoverClaim(file)
+            case "json": claimAndImport(file, in: dir)
+            default: continue
             }
-            // Claim by deleting first: only a file we removed in this pass is
-            // imported, so a delete failure can never cause a duplicate import.
-            do {
-                try FileManager.default.removeItem(at: file)
-            } catch {
-                continue
-            }
-            entries.append(entry)
         }
-        if !entries.isEmpty { importShared(entries) }
+    }
+
+    /// Imports a recoverable claim an earlier drain left behind — including one from
+    /// a prior process that stopped before acknowledging it — then removes it. If
+    /// this process already imported that UUID (an earlier cleanup failure), the
+    /// import is skipped and only the cleanup is retried, so the share is never
+    /// imported twice.
+    private func recoverClaim(_ file: URL) {
+        let id = file.deletingPathExtension().lastPathComponent
+        if importedShareIDs.contains(id) {
+            try? FileManager.default.removeItem(at: file)
+            return
+        }
+        guard let entry = decodedEntry(file) else { return }
+        importShared([entry])
+        importedShareIDs.insert(id)
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    /// Claims a fresh share by atomically renaming it to a recoverable `.processing`
+    /// file, then imports and acknowledges it. A read failure or a failed claim (for
+    /// example a read-only inbox) leaves the original file for a later retry;
+    /// genuinely corrupt JSON is dropped.
+    private func claimAndImport(_ file: URL, in dir: URL) {
+        let id = file.deletingPathExtension().lastPathComponent
+        guard let entry = decodedEntry(file) else { return }
+        let claim = dir.appendingPathComponent(id + ".processing")
+        do {
+            try FileManager.default.moveItem(at: file, to: claim)
+        } catch {
+            return
+        }
+        importShared([entry])
+        importedShareIDs.insert(id)
+        try? FileManager.default.removeItem(at: claim)
+    }
+
+    /// Reads and decodes one inbox file. Returns nil when the file is momentarily
+    /// unreadable (left in place for a retry) or when it is genuinely corrupt (then
+    /// removed so it can never wedge the inbox).
+    private func decodedEntry(_ file: URL) -> [String: String]? {
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let entry = object as? [String: String] else {
+            try? FileManager.default.removeItem(at: file)
+            return nil
+        }
+        return entry
     }
 
     /// Publishes the current folders so the share extension offers the same ones
