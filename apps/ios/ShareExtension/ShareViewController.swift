@@ -59,7 +59,7 @@ private enum DemoShare {
     // Throws if the shared container is unavailable or the write fails: we never fall
     // back to a per-process temp dir (the app could not read it), so the caller can
     // show an error instead of a false "added".
-    static func enqueue(url: String, folder: String, name: String?) throws {
+    static func enqueue(url: String, folder: String, name: String?, audio: Bool = false) throws {
         guard let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
             throw ShareError.containerUnavailable
         }
@@ -67,6 +67,7 @@ private enum DemoShare {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var entry = ["url": url, "folder": folder]
         if let name, !name.isEmpty { entry["name"] = name }
+        if audio { entry["audio"] = "true" }
         let file = dir.appendingPathComponent(UUID().uuidString + ".json")
         let data = try JSONSerialization.data(withJSONObject: entry)
         try data.write(to: file, options: .atomic)
@@ -96,6 +97,8 @@ final class ShareViewController: UIViewController {
     private let pageLabel = UILabel()
     private let nameField = UITextField()
     private var nameBox: UIView?
+    private let audioSwitch = UISwitch()
+    private var audioBox: UIView?
     private let linkLabel = UILabel()
     private let folderButton = UIButton(type: .system)
     private let hostButton = UIButton(type: .system)
@@ -125,6 +128,7 @@ final class ShareViewController: UIViewController {
         }
         let last = defaults?.string(forKey: "lastHost")
         host = hosts.first(where: { $0.origin == last }) ?? hosts.first
+        audioSwitch.isOn = defaults?.bool(forKey: "lastAudioOnly") ?? false
         Task { await load() }
     }
 
@@ -219,6 +223,30 @@ final class ShareViewController: UIViewController {
         let nameBox = boxed(nameRow)
         self.nameBox = nameBox
 
+        let audioIcon = UIImageView(image: UIImage(systemName: "music.note"))
+        audioIcon.tintColor = .white
+        audioIcon.setContentHuggingPriority(.required, for: .horizontal)
+        audioIcon.isAccessibilityElement = false
+        let audioLabel = UILabel()
+        audioLabel.text = text("audio_only", "只下載音訊")
+        // Dynamic Type: wrap at large sizes instead of pushing the switch off-screen.
+        audioLabel.font = .preferredFont(forTextStyle: .body)
+        audioLabel.adjustsFontForContentSizeCategory = true
+        audioLabel.numberOfLines = 0
+        audioLabel.textColor = .white
+        audioSwitch.onTintColor = Palette.accent
+        audioSwitch.setContentHuggingPriority(.required, for: .horizontal)
+        audioSwitch.setContentCompressionResistancePriority(.required, for: .horizontal)
+        // VoiceOver reads the toggle's purpose, not just "Switch, Off".
+        audioSwitch.accessibilityLabel = audioLabel.text
+        let audioRow = UIStackView(arrangedSubviews: [audioIcon, audioLabel, audioSwitch])
+        audioRow.spacing = 10
+        audioRow.alignment = .center
+        let audioBox = boxed(audioRow)
+        self.audioBox = audioBox
+        // Tapping anywhere on the row toggles it; the boxed row is ≥44pt tall.
+        audioBox.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleAudio)))
+
         style(menuButton: folderButton, symbol: "folder")
         style(menuButton: hostButton, symbol: "desktopcomputer")
         folderButton.configuration?.title = text("loading", "讀取資料夾…")
@@ -248,29 +276,49 @@ final class ShareViewController: UIViewController {
         spinner.color = Palette.secondary
         spinner.hidesWhenStopped = true
 
-        let stack = UIStackView(arrangedSubviews: [header, pageBox, nameBox, folderButton, hostButton, sendButton, statusLabel])
+        let stack = UIStackView(arrangedSubviews: [header, pageBox, audioBox, nameBox, folderButton, hostButton, sendButton, statusLabel])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(18, after: header)
         stack.setCustomSpacing(20, after: hostButton)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(stack)
+        // The content scrolls inside the card, so an extra row (or a large Dynamic
+        // Type size) can never push the top rows off-screen or under the keyboard;
+        // when it fits, the card still hugs its content exactly as before.
+        let scroll = UIScrollView()
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.alwaysBounceVertical = false
+        card.addSubview(scroll)
+        scroll.addSubview(stack)
         sendButton.addSubview(spinner)
         spinner.translatesAutoresizingMaskIntoConstraints = false
+
+        // Card hugs its content, but never taller than the space above the keyboard.
+        let hug = scroll.contentLayoutGuide.heightAnchor.constraint(equalTo: scroll.heightAnchor)
+        hug.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             card.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             card.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             card.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            // Never let the card grow above the safe area (then the content scrolls).
+            card.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
             grabber.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
             grabber.centerXAnchor.constraint(equalTo: card.centerXAnchor),
             grabber.widthAnchor.constraint(equalToConstant: 36),
             grabber.heightAnchor.constraint(equalToConstant: 5),
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 22),
+            scroll.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: card.topAnchor, constant: 22),
             // Follows the keyboard while the name is edited; the safe area otherwise.
-            stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
+            scroll.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            stack.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -40),
+            hug,
             spinner.centerYAnchor.constraint(equalTo: sendButton.centerYAnchor),
             spinner.trailingAnchor.constraint(equalTo: sendButton.trailingAnchor, constant: -18),
         ])
@@ -322,6 +370,7 @@ final class ShareViewController: UIViewController {
         guard host != nil else {
             folderButton.isHidden = true
             nameBox?.isHidden = true
+            audioBox?.isHidden = true
             return fail(text("not_paired", "請先打開 Reelden App 連上你的電腦，之後就能在這裡直接加入下載。"))
         }
         updateHostMenu()
@@ -426,7 +475,8 @@ final class ShareViewController: UIViewController {
             // if the write into the shared container actually succeeded.
             do {
                 try DemoShare.enqueue(url: shared.absoluteString, folder: folder,
-                                      name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines))
+                                      name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                      audio: audioSwitch.isOn)
             } catch {
                 spinner.stopAnimating()
                 fail(text("share_failed", "無法加入，請再試一次。"))
@@ -436,16 +486,18 @@ final class ShareViewController: UIViewController {
             }
             defaults?.set(folder, forKey: "lastFolder")
             defaults?.set(host.origin, forKey: "lastHost")
+            defaults?.set(audioSwitch.isOn, forKey: "lastAudioOnly")
             spinner.stopAnimating()
             return done()
         }
         var request = request(host, path: "/api/jobs")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body = ["urls": shared.absoluteString, "folder": folder]
+        var body: [String: Any] = ["urls": shared.absoluteString, "folder": folder]
         if let name = nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             body["name"] = name
         }
+        if audioSwitch.isOn { body["audio"] = true }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         defer { spinner.stopAnimating() }
         do {
@@ -454,6 +506,7 @@ final class ShareViewController: UIViewController {
             case 201:
                 defaults?.set(folder, forKey: "lastFolder")
                 defaults?.set(host.origin, forKey: "lastHost")
+                defaults?.set(audioSwitch.isOn, forKey: "lastAudioOnly")
                 return done()
             case 401: fail(text("signed_out", "這支手機的配對已失效，請打開 Reelden 重新配對。"))
             case 409: fail(text("disk_missing", "電腦上的影片硬碟沒有接上。"))
@@ -490,6 +543,10 @@ final class ShareViewController: UIViewController {
     private func fail(_ message: String) {
         status(message)
         sendButton.isEnabled = false
+    }
+
+    @objc private func toggleAudio() {
+        audioSwitch.setOn(!audioSwitch.isOn, animated: true)
     }
 
     @objc private func cancelTapped() {

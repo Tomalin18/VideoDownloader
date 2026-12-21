@@ -66,7 +66,7 @@ struct Poster: View {
             if video.isPlayable { openWindow(id: "player", value: video.id) } else { preparing = true }
         } label: {
             VStack(alignment: .leading, spacing: 7) {
-                Thumbnail(video: video)
+                Thumbnail(video: video, badge: .full)
                     .overlay(alignment: .bottom) {
                         if let fraction = video.fraction, !video.isFinished { WatchBar(fraction: fraction) }
                     }
@@ -201,12 +201,15 @@ struct AddDownloadView: View {
     @State var url: String
     @State private var name = ""
     @State private var folder = ""
+    @State private var audio = false
     @State private var sending = false
     @State private var message: String?
 
     var body: some View {
         Form {
             TextField("add.url", text: $url, prompt: Text("add.url_hint"))
+            // The audio toggle sits next to the URL: it changes what is fetched.
+            Toggle("add.audio", isOn: $audio).help("add.audio_hint")
             TextField("add.name", text: $name, prompt: Text("add.name_hint"))
             Picker("add.folder", selection: $folder) {
                 ForEach(model.categories, id: \.self) { category in
@@ -232,6 +235,7 @@ struct AddDownloadView: View {
             }
         }
         .onAppear {
+            audio = SharedStore.defaults.bool(forKey: "lastAudioOnly")
             let last = SharedStore.defaults.string(forKey: "lastFolder")
             folder = model.folders.contains(last ?? "") ? last! : (model.unfiled.isEmpty ? model.folders.first ?? "" : model.unfiled)
             if url.isEmpty, let copied = NSPasteboard.general.string(forType: .string),
@@ -248,8 +252,9 @@ struct AddDownloadView: View {
         Task {
             do {
                 try await model.api?.add(url: url.trimmingCharacters(in: .whitespaces), folder: folder,
-                                          name: name.trimmingCharacters(in: .whitespaces))
+                                          name: name.trimmingCharacters(in: .whitespaces), audio: audio)
                 SharedStore.defaults.set(folder, forKey: "lastFolder")
+                SharedStore.defaults.set(audio, forKey: "lastAudioOnly")
                 await model.refresh()
                 dismiss()
             } catch {

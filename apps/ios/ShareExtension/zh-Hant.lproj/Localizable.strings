@@ -1,0 +1,32 @@
+/* Share sheet (ShareExtension/ShareViewController.swift). The extension cannot
+   import the app module, so its strings live here; keys match the text(_:_:) calls.
+   Development language is zh-Hant (apps/ios/project.yml). */
+
+"title" = "加入 Reelden";
+"cancel" = "取消";
+"name_placeholder" = "檔名（留空則用影片標題）";
+"audio_only" = "只下載音訊";
+"loading" = "讀取資料夾…";
+"save_to" = "存到";
+"host" = "傳到哪台電腦";
+"unfiled" = "未分類";
+"send" = "加入下載";
+"added" = "已加入下載";
+
+/* Status / errors */
+"no_link" = "找不到影片網址。";
+"not_paired" = "請先打開 Reelden App 連上你的電腦，之後就能在這裡直接加入下載。";
+"disk" = "電腦上的影片硬碟沒有接上，下載會先排隊。";
+"disk_missing" = "電腦上的影片硬碟沒有接上。";
+"unsupported" = "這個網址無法加入下載。";
+"signed_out" = "這支手機的配對已失效，請打開 Reelden 重新配對。";
+"host_error" = "電腦暫時無法回應，請稍後再試。";
+"offline" = "連不到你的電腦。確認電腦已開機、Reelden 正在執行。";
+"share_failed" = "無法加入，請再試一次。";
+
+/* Demo library folders (DemoShare), matching the app's keys */
+"demo.category.featured" = "精選";
+"demo.category.lessons" = "教學";
+"demo.folder.unfiled" = "未整理";
+"demo.folder.scenery" = "風景";
+"demo.folder.intro" = "入門";

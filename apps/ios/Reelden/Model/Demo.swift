@@ -35,6 +35,12 @@ enum Demo {
         Bundle.main.url(forResource: "demo-sample", withExtension: "mp4")
     }
 
+    /// The bundled audio-only sample an audio demo item plays (local file, no
+    /// network; a short, silent AAC track with no video).
+    static var sampleAudioURL: URL? {
+        Bundle.main.url(forResource: "demo-audio", withExtension: "m4a")
+    }
+
     /// A local (non-network) placeholder used when the sample clip is missing, so
     /// demo playback fails closed instead of falling back to the sentinel origin.
     static var missingSampleURL: URL {
@@ -85,11 +91,12 @@ enum Demo {
     /// Writes one share into the inbox as its own file (used by the share extension).
     /// Throws if the shared container is unavailable or the write fails, so the caller
     /// shows an error instead of a false "added".
-    static func enqueueShare(url: String, folder: String, name: String?) throws {
+    static func enqueueShare(url: String, folder: String, name: String?, audio: Bool = false) throws {
         guard let dir = inboxDirectory() else { throw ShareError.containerUnavailable }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var entry = ["url": url, "folder": folder]
         if let name, !name.isEmpty { entry["name"] = name }
+        if audio { entry["audio"] = "true" }
         let file = dir.appendingPathComponent(UUID().uuidString + ".json")
         let data = try JSONSerialization.data(withJSONObject: entry)
         try data.write(to: file, options: .atomic)
@@ -154,13 +161,15 @@ actor DemoBackend {
 
     // MARK: Writes
 
-    func add(url: String, folder: String, name: String?) {
+    func add(url: String, folder: String, name: String?, audio: Bool = false) {
         counter += 1
         let title = (name?.isEmpty == false) ? name! : Demo.text("demo.video.default", "示範影片")
+        let file = audio ? "\(title).m4a" : "\(title).mp4"
         jobs.insert(
             Job(id: "demo-\(counter)", title: title, host: "demo", status: "queued",
-                error: nil, files: ["\(title).mp4"], folder: folders.contains(folder) ? folder : unfiled,
-                progress: Job.Download(bytes: 0, percent: 0), variants: nil, watched: nil),
+                error: nil, files: [file], folder: folders.contains(folder) ? folder : unfiled,
+                progress: Job.Download(bytes: 0, percent: 0), variants: nil, watched: nil,
+                kind: audio ? "audio" : "video"),
             at: 0)
     }
 
@@ -176,7 +185,8 @@ actor DemoBackend {
             replace(id) { job in
                 Job(id: job.id, title: job.title, host: job.host, status: "running", error: nil,
                     files: job.files, folder: job.folder,
-                    progress: Job.Download(bytes: 0, percent: 10), variants: job.variants, watched: job.watched)
+                    progress: Job.Download(bytes: 0, percent: 10), variants: job.variants,
+                    watched: job.watched, kind: job.kind)
             }
         default:
             break
@@ -187,7 +197,7 @@ actor DemoBackend {
         replace(id) { job in
             Job(id: job.id, title: name ?? job.title, host: job.host, status: job.status, error: job.error,
                 files: job.files, folder: folder ?? job.folder, progress: job.progress,
-                variants: job.variants, watched: job.watched)
+                variants: job.variants, watched: job.watched, kind: job.kind)
         }
     }
 
@@ -198,7 +208,7 @@ actor DemoBackend {
                                                      updated_at: Int64(Date().timeIntervalSince1970))
             return Job(id: job.id, title: job.title, host: job.host, status: job.status, error: job.error,
                        files: job.files, folder: job.folder, progress: job.progress,
-                       variants: job.variants, watched: watched)
+                       variants: job.variants, watched: watched, kind: job.kind)
         }
     }
 
@@ -289,7 +299,8 @@ actor DemoBackend {
         for entry in entries {
             guard let url = entry["url"] else { continue }
             let name = entry["name"]
-            add(url: url, folder: entry["folder"] ?? unfiled, name: name?.isEmpty == true ? nil : name)
+            add(url: url, folder: entry["folder"] ?? unfiled, name: name?.isEmpty == true ? nil : name,
+                audio: entry["audio"] == "true")
         }
     }
 
@@ -385,7 +396,8 @@ actor DemoBackend {
 
     private static func moved(_ job: Job, to folder: String) -> Job {
         Job(id: job.id, title: job.title, host: job.host, status: job.status, error: job.error,
-            files: job.files, folder: folder, progress: job.progress, variants: job.variants, watched: job.watched)
+            files: job.files, folder: folder, progress: job.progress, variants: job.variants,
+            watched: job.watched, kind: job.kind)
     }
 
     private func replace(_ id: String, _ transform: (Job) -> Job) {
@@ -417,6 +429,11 @@ actor DemoBackend {
             Job(id: "demo-lesson-2", title: Demo.text("demo.video.lesson2", "入門教學 第2集"),
                 host: "demo", status: "done", error: nil, files: ["lesson-2.mp4"], folder: intro,
                 progress: nil, variants: nil, watched: nil),
+            // A finished audio-only item, so the library has a playable audio sample
+            // to review. It plays the bundled audio-only clip (no video track).
+            Job(id: "demo-audio", title: Demo.text("demo.audio.sample", "放鬆音樂"),
+                host: "demo", status: "done", error: nil, files: ["relax.m4a"], folder: scenery,
+                progress: nil, variants: nil, watched: nil, kind: "audio"),
         ]
     }
 }

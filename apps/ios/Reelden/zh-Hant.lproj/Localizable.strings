@@ -20,6 +20,9 @@
 "library.unwatched" = "未看";
 "library.preparing" = "準備中";
 
+/* Badges */
+"badge.audio" = "音訊";
+
 /* Video actions */
 "video.play" = "播放";
 "video.resume" = "繼續播放";
@@ -102,6 +105,8 @@
 "add.url_hint" = "貼上網址";
 "add.name" = "檔名（選填）";
 "add.name_hint" = "留空則用影片標題";
+"add.audio" = "只下載音訊";
+"add.audio_hint" = "只保留聲音，存成音訊檔，比較省空間。";
 "add.folder" = "存到";
 "add.unfiled" = "未分類";
 "add.send" = "加入";
@@ -141,6 +146,7 @@
 "demo.video.city" = "城市縮時";
 "demo.video.lesson1" = "入門教學 第1集";
 "demo.video.lesson2" = "入門教學 第2集";
+"demo.audio.sample" = "放鬆音樂";
 "demo.category.featured" = "精選";
 "demo.category.lessons" = "教學";
 "demo.folder.unfiled" = "未整理";
