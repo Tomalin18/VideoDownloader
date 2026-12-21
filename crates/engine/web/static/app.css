@@ -283,9 +283,9 @@ body.audio .player {
   grid-template-rows: 1fr auto;
   min-height: clamp(200px, 42vh, 360px);
   background:
-    radial-gradient(120% 100% at 15% 0%, hsl(var(--hue, 265) 42% 34% / .85), transparent 62%),
-    radial-gradient(90% 80% at 100% 100%, hsl(calc(var(--hue, 265) + 25) 35% 20% / .7), transparent 60%),
-    linear-gradient(160deg, hsl(var(--hue, 265) 18% 13%), hsl(calc(var(--hue, 265) + 20) 20% 7%));
+    radial-gradient(120% 100% at 15% 0%, hsl(var(--hue, 30) 42% 34% / .85), transparent 62%),
+    radial-gradient(90% 80% at 100% 100%, hsl(calc(var(--hue, 30) + 25) 35% 20% / .7), transparent 60%),
+    linear-gradient(160deg, hsl(var(--hue, 30) 18% 13%), hsl(calc(var(--hue, 30) + 20) 20% 7%));
 }
 body.audio .audio-glyph {
   display: block; grid-row: 1; place-self: center;
