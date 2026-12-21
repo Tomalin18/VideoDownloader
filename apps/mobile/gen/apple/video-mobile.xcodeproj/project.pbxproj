@@ -14,6 +14,7 @@
 		545E4C2900AA202F7C4824B6 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9A0F6330ADB42B4FFAA67B9B /* UIKit.framework */; };
 		6CBCA687C6567AB582318A4C /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 81C707DC16F9662703310ED8 /* QuartzCore.framework */; };
 		7DBB6E1D69909F749E85B1BA /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44CC4E2A94463903C995CEE5 /* ShareViewController.swift */; };
+		7F8AF8B8D7E8C7F88F364E95 /* ShareBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4A7408A715F673E03A179773 /* ShareBridge.swift */; };
 		91748D006DDA70361A0B930D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = D4E354E0BA486DAE2D6557D6 /* Assets.xcassets */; };
 		96A28463DB72F1C2DE2FCEC5 /* ShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 121377C5A4988083E2A76DF8 /* ShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		9A3CDBCB9FE0980929C3CB6A /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2EC03CF5B64EF5B970DBDBE4 /* Metal.framework */; };
@@ -58,6 +59,7 @@
 		30364B74AB5688B28B0520B7 /* lib.rs */ = {isa = PBXFileReference; path = lib.rs; sourceTree = "<group>"; };
 		399FD87DEF4FDD689CFDDC36 /* assets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = assets; sourceTree = SOURCE_ROOT; };
 		44CC4E2A94463903C995CEE5 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		4A7408A715F673E03A179773 /* ShareBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareBridge.swift; sourceTree = "<group>"; };
 		77B792502DA06F84381DCB99 /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
 		81C707DC16F9662703310ED8 /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
 		9A0F6330ADB42B4FFAA67B9B /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
@@ -69,6 +71,7 @@
 		D4E354E0BA486DAE2D6557D6 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		D7829C3736398D7284D13CAE /* main.rs */ = {isa = PBXFileReference; path = main.rs; sourceTree = "<group>"; };
 		F366B4F41ACF0D988D2C3E19 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
+		FBC088FDE861708C73A20FA8 /* ShareExtension.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ShareExtension.entitlements; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -94,6 +97,7 @@
 			isa = PBXGroup;
 			children = (
 				05F95E63457B21109B88ADCC /* main.mm */,
+				4A7408A715F673E03A179773 /* ShareBridge.swift */,
 				6E6980C2B0414A10DEECCBE9 /* bindings */,
 			);
 			path = "video-mobile";
@@ -118,6 +122,7 @@
 			isa = PBXGroup;
 			children = (
 				A2F00DCA20C04F1C21E10176 /* Info.plist */,
+				FBC088FDE861708C73A20FA8 /* ShareExtension.entitlements */,
 				44CC4E2A94463903C995CEE5 /* ShareViewController.swift */,
 			);
 			path = ShareExtension;
@@ -190,18 +195,18 @@
 			path = ../../src;
 			sourceTree = "<group>";
 		};
-		"TEMP_18D66E26-889E-4B3C-90FD-029790107B64" /* arm64 */ = {
-			isa = PBXGroup;
-			children = (
-			);
-			path = arm64;
-			sourceTree = "<group>";
-		};
-		"TEMP_930F1DBC-FAAF-4DD4-9AFC-D8B7C9F4BB46" /* x86_64 */ = {
+		"TEMP_380DA409-0FE2-4953-9605-3E5AC6EEE0CE" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = x86_64;
+			sourceTree = "<group>";
+		};
+		"TEMP_8BAC2821-F560-4F9B-AF05-77D3397837D0" /* arm64 */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = arm64;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -335,6 +340,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7F8AF8B8D7E8C7F88F364E95 /* ShareBridge.swift in Sources */,
 				CD02B48E9D411AF4FFFA8585 /* main.mm in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -356,6 +362,7 @@
 				ARCHS = (
 					arm64,
 				);
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = TMQU43F66F;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
@@ -434,6 +441,7 @@
 				ARCHS = (
 					arm64,
 				);
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				DEVELOPMENT_TEAM = TMQU43F66F;
 				INFOPLIST_FILE = ShareExtension/Info.plist;
@@ -478,6 +486,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = app.reelden.mobile;
 				PRODUCT_NAME = "Reelden";
 				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALID_ARCHS = arm64;
 			};
@@ -511,6 +520,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = app.reelden.mobile;
 				PRODUCT_NAME = "Reelden";
 				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALID_ARCHS = arm64;
 			};

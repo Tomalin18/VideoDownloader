@@ -62,12 +62,16 @@ targets:
         CFBundleVersion: "0.1.0"
     entitlements:
       path: video-mobile_iOS/video-mobile_iOS.entitlements
+      properties:
+        # Shared with the share extension (host address and device sign-in).
+        com.apple.security.application-groups: [group.app.reelden.mobile]
     scheme:
       environmentVariables:
         RUST_BACKTRACE: full
         RUST_LOG: info
     settings:
       base:
+        SWIFT_VERSION: "5.0"
         ENABLE_BITCODE: false
         ARCHS: [arm64]
         VALID_ARCHS: arm64 
@@ -101,6 +105,10 @@ targets:
     platform: iOS
     sources:
       - path: ShareExtension
+    entitlements:
+      path: ShareExtension/ShareExtension.entitlements
+      properties:
+        com.apple.security.application-groups: [group.app.reelden.mobile]
     info:
       path: ShareExtension/Info.plist
       properties:
