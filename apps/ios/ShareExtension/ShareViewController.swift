@@ -20,6 +20,15 @@ private func text(_ key: String, _ value: String) -> String {
     NSLocalizedString(key, value: value, comment: "")
 }
 
+/// Whether the host confirmed an audio-only download from its POST /api/jobs
+/// response. New hosts echo `{"kind":"audio"}`; hosts before jobs.kind ignore the
+/// `audio` flag and omit `kind`, so a missing or non-"audio" kind means the host is
+/// too old for audio-only downloads. Mirrors API.confirmsAudio in the app target.
+private func confirmsAudio(_ responseBody: Data) -> Bool {
+    let object = try? JSONSerialization.jsonObject(with: responseBody) as? [String: Any]
+    return (object?["kind"] as? String) == "audio"
+}
+
 private struct Host {
     let origin: String
     let token: String
@@ -501,9 +510,20 @@ final class ShareViewController: UIViewController {
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         defer { spinner.stopAnimating() }
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await URLSession.shared.data(for: request)
             switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
             case 201:
+                // A host before jobs.kind ignores the audio flag and has already
+                // queued a normal video; it omits `kind`. The share sheet can't show
+                // a lingering notice, so report it through the usual failure path and
+                // tell the user a video was created (see API.confirmsAudio / add).
+                if audioSwitch.isOn, !confirmsAudio(data) {
+                    fail(text("audio_unsupported",
+                              "這台電腦上的 Reelden 需要更新才能只下載音訊。這次已改成下載整部影片，可到 Reelden 的下載清單移除；請更新電腦上的 Reelden 後再試。"))
+                    sendButton.isEnabled = true
+                    folderButton.isEnabled = true
+                    return
+                }
                 defaults?.set(folder, forKey: "lastFolder")
                 defaults?.set(host.origin, forKey: "lastHost")
                 defaults?.set(audioSwitch.isOn, forKey: "lastAudioOnly")

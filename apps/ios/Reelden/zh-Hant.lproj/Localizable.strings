@@ -190,5 +190,6 @@
 "error.rename_failed" = "無法重新命名，請確認影片硬碟可寫入。";
 "error.move_failed" = "無法搬移，請確認影片硬碟可寫入。";
 "error.delete_failed" = "無法刪除，請確認影片硬碟可寫入。";
+"error.audio_unsupported" = "這台電腦上的 Reelden 需要更新才能只下載音訊。這次已改成下載整部影片，可到下載清單移除；請更新電腦上的 Reelden 後再試。";
 "error.offline" = "連不到你的電腦，請稍後再試。";
 "error.unknown" = "發生錯誤，請稍後再試。";

@@ -140,13 +140,18 @@ final class CaptureProtocol: URLProtocol {
     override func stopLoading() {}
 
     override func startLoading() {
+        // Echo the created kind like a current host (crates/engine/src/http.rs
+        // add_jobs), so an audio request is confirmed and API.add does not treat it
+        // as an old, kind-less host.
+        var kind = "video"
         if let data = request.bodyData,
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             CaptureProtocol.lastBody = json
+            if json["audio"] as? Bool == true { kind = "audio" }
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocol(self, didLoad: Data(#"{"ok":true,"kind":"\#(kind)"}"#.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 }
