@@ -24,7 +24,12 @@ struct HomeView: View {
 
     var body: some View {
         GeometryReader { outer in
-            let navBottom = outer.safeAreaInsets.top
+            // The global Y of the nav bar's bottom edge (the safe-area top), derived
+            // in the same .global space the hero is measured in below — so we never
+            // compare an absolute Y against a bare inset length. Works whether the
+            // reader spans the full screen (minY 0, inset = bar height) or sits
+            // inside the safe area (minY = bar height, inset 0): the sum is the same.
+            let navBottom = outer.frame(in: .global).minY + outer.safeAreaInsets.top
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     hostHeader
@@ -166,21 +171,23 @@ struct HomeView: View {
     }
 
     /// A menu row. The current host gets a leading checkmark; a host that needs
-    /// attention gets a leading status glyph. A native menu row caps at two lines
-    /// and truncates the tail, so a long name can swallow the status *text* — the
-    /// leading glyph is in the action's image slot and is never truncated, so the
-    /// "needs attention" signal always shows, with the status words there too
-    /// whenever the name is short enough to leave room.
-    @ViewBuilder
+    /// attention gets a leading status glyph (distinct shapes, not just colour). A
+    /// native menu row caps at two lines and truncates the tail, so a long name can
+    /// swallow the status *text* — the glyph is in the action's image slot and is
+    /// never truncated, so the signal always shows, with the words there too when
+    /// the name is short enough to leave room. The glyph is hidden from VoiceOver;
+    /// the row's `accessibilityLabel` speaks the status instead.
     private func hostRow(_ host: Host, isCurrent: Bool) -> some View {
         let status = model.hosts.status(of: host)
-        if isCurrent {
-            Label { hostLabel(host) } icon: { Image(systemName: "checkmark") }
-        } else if let glyph = statusGlyph(status) {
-            Label { hostLabel(host) } icon: { Image(systemName: glyph) }
-        } else {
+        let glyph = isCurrent ? "checkmark" : statusGlyph(status)
+        return Label {
             hostLabel(host)
+        } icon: {
+            if let glyph { Image(systemName: glyph) }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(HostAccessibility.label(name: host.name, status: status)))
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
     }
 
     private func statusGlyph(_ status: HostStatus) -> String? {
@@ -219,7 +226,8 @@ struct HomeView: View {
             let gen = await model.switchTo(host)
             // Only speak for the switch that's still current: a later switch bumps
             // the generation (and the current host), so this one's result is stale.
-            let fresh = gen == model.refreshToken && model.hosts.current?.origin == host.origin
+            let fresh = SwitchAnnouncement.isCurrent(generation: gen, latest: model.refreshToken,
+                                                     currentOrigin: model.hosts.current?.origin, target: host.origin)
             if let key = SwitchAnnouncement.key(connection: model.connection, fresh: fresh) {
                 announce(String(format: NSLocalizedString(key, comment: ""), host.name))
             }

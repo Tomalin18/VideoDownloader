@@ -28,6 +28,14 @@ enum SwitchAnnouncement {
         case .connecting, .unpaired: return nil
         }
     }
+
+    /// Whether a just-finished switch is still the one the user is waiting on: no
+    /// later switch has superseded it (same generation) and it is still the current
+    /// host. Pure, so the "announce only the current switch" rule is unit-testable
+    /// and a B→C race can't make B's stale result speak.
+    static func isCurrent(generation gen: Int, latest: Int, currentOrigin: String?, target: String) -> Bool {
+        gen == latest && currentOrigin == target
+    }
 }
 
 @Observable
@@ -53,11 +61,26 @@ final class AppModel {
     private(set) var generation = 0
     var refreshToken: Int { generation }
 
+    #if DEBUG
+    /// Test seam: when set, `refresh()` fetches the job list through this instead of
+    /// the network, so a test can drive the real 401 / offline branches (and their
+    /// resulting connection state and switch announcement) deterministically. nil in
+    /// every production path.
+    var jobsOverride: (() async throws -> JobList)?
+    #endif
+
     init() {
         connection = hosts.current == nil ? .unpaired : .connecting
     }
 
     var api: API? { hosts.current.map(API.init) }
+
+    private func fetchJobs(_ api: API) async throws -> JobList {
+        #if DEBUG
+        if let jobsOverride { return try await jobsOverride() }
+        #endif
+        return try await api.jobs()
+    }
 
     // MARK: Refresh
 
@@ -70,7 +93,7 @@ final class AppModel {
         let token = generation
         let host = hosts.current
         do {
-            let list = try await api.jobs()
+            let list = try await fetchJobs(api)
             guard token == generation else { return }
             var categories = categoryNames
             var unfiledFolder = unfiled

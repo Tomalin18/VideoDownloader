@@ -26,6 +26,20 @@ final class HostSwitcherTests: XCTestCase {
         XCTAssertEqual(store.hosts.map(\.name), ["b", "a"], "switching must not move the chosen host")
     }
 
+    /// The menu row shows status as a glyph; VoiceOver must read the status in
+    /// words, not the icon name. The spoken label spells it out for a host that
+    /// needs attention and is just the name for a healthy one.
+    func testAccessibilityLabelSpellsOutStatus() {
+        XCTAssertEqual(HostAccessibility.label(name: "mac", status: .ok), "mac",
+                       "a healthy host reads as just its name")
+        XCTAssertEqual(HostAccessibility.label(name: "mac", status: .offline), "mac，目前連不上",
+                       "an offline host reads name then status in words")
+        XCTAssertEqual(HostAccessibility.label(name: "mac", status: .needsPairing), "mac，需要重新配對")
+        XCTAssertNil(HostAccessibility.statusKey(.ok))
+        XCTAssertEqual(HostAccessibility.statusKey(.offline), "home.host.offline")
+        XCTAssertEqual(HostAccessibility.statusKey(.needsPairing), "home.host.needs_pairing")
+    }
+
     func testStatusDefaultsToOkAndRecordsReachability() {
         let store = HostStore()
         let a = host("a")
@@ -104,5 +118,54 @@ final class HostSwitcherTests: XCTestCase {
                      "a stale switch (B after switching to C) must not announce B loaded")
         XCTAssertNil(SwitchAnnouncement.key(connection: .signedOut, fresh: false))
         XCTAssertNil(SwitchAnnouncement.key(connection: .offline, fresh: false))
+    }
+
+    /// A switch to a host whose token has expired must end in `.signedOut` and
+    /// announce re-pairing, not "loaded". Drives the real 401 branch through a fake
+    /// jobs provider, so changing that branch to `.ready` (or dropping the
+    /// `.signedOut` → re-pairing mapping) turns this red.
+    @MainActor
+    func testSwitchThroughExpiredTokenAnnouncesRePairing() async {
+        let model = AppModel()
+        model.jobsOverride = { throw APIError(code: "http_401", status: 401) }
+        let expired = host("expired")
+        let gen = await model.switchTo(expired)
+        XCTAssertEqual(model.connection, .signedOut, "a 401 on switch signs the device out")
+        let fresh = SwitchAnnouncement.isCurrent(generation: gen, latest: model.refreshToken,
+                                                 currentOrigin: model.hosts.current?.origin, target: expired.origin)
+        XCTAssertTrue(fresh, "the just-finished switch is still the current one")
+        XCTAssertEqual(SwitchAnnouncement.key(connection: model.connection, fresh: fresh),
+                       "home.switch_needs_pairing")
+    }
+
+    /// A switch to an unreachable host ends `.offline` and announces failure.
+    @MainActor
+    func testSwitchThroughNetworkFailureAnnouncesFailed() async {
+        let model = AppModel()
+        model.jobsOverride = { throw URLError(.timedOut) }
+        let asleep = host("asleep")
+        let gen = await model.switchTo(asleep)
+        XCTAssertEqual(model.connection, .offline, "an unreachable host on switch is offline")
+        let fresh = SwitchAnnouncement.isCurrent(generation: gen, latest: model.refreshToken,
+                                                 currentOrigin: model.hosts.current?.origin, target: asleep.origin)
+        XCTAssertEqual(SwitchAnnouncement.key(connection: model.connection, fresh: fresh), "home.switch_failed")
+    }
+
+    /// A rapid B→C switch: B's result is stale (its generation is no longer the
+    /// latest and it is no longer the current host), so it must stay silent even
+    /// though its connection would otherwise speak.
+    @MainActor
+    func testStaleSwitchStaysSilent() async {
+        let model = AppModel()
+        model.jobsOverride = { throw APIError(code: "http_401", status: 401) }
+        let b = host("b")
+        let c = host("c")
+        let genB = await model.switchTo(b)
+        _ = await model.switchTo(c)
+        let bFresh = SwitchAnnouncement.isCurrent(generation: genB, latest: model.refreshToken,
+                                                  currentOrigin: model.hosts.current?.origin, target: b.origin)
+        XCTAssertFalse(bFresh, "B is superseded by C")
+        XCTAssertNil(SwitchAnnouncement.key(connection: model.connection, fresh: bFresh),
+                     "a superseded switch must not announce")
     }
 }

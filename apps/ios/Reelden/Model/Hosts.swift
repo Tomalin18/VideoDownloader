@@ -37,6 +37,30 @@ enum HostStatus: String, Codable {
     case needsPairing
 }
 
+/// VoiceOver / status wording for a host, kept here (not in the view) so it is
+/// pure and unit-testable. The home menu shows the status as a leading glyph
+/// that a screen reader would otherwise read as a bare icon name, so the row's
+/// accessibility label spells the status out in words.
+enum HostAccessibility {
+    /// The localisation key for a status that needs the user's attention, or
+    /// `nil` for `ok` (which says nothing).
+    static func statusKey(_ status: HostStatus) -> String? {
+        switch status {
+        case .ok: nil
+        case .offline: "home.host.offline"
+        case .needsPairing: "home.host.needs_pairing"
+        }
+    }
+
+    /// The spoken label for a host row: the name, plus the status in words when it
+    /// needs attention (e.g. "office-mac-studio-m4-max，目前連不上"), so the glyph is
+    /// never read as just "wifi.slash".
+    static func label(name: String, status: HostStatus) -> String {
+        guard let key = statusKey(status) else { return name }
+        return name + "，" + NSLocalizedString(key, comment: "")
+    }
+}
+
 @Observable
 final class HostStore {
     private(set) var hosts: [Host] = []
