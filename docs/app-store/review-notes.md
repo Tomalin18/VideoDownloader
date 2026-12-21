@@ -26,7 +26,8 @@ WHAT THE iPHONE APP DOES:
   the user's computer.
 - The app contains NO media-extraction, download-to-device, or transcoding code.
   It does not extract source media or download it for offline use, and keeps no
-  video file on the phone (playback is streamed and decoded on the fly). When the
+  offline copy of the user's videos on the phone (playback is streamed and decoded
+  on the fly; the only bundled video is a short demo sample clip). When the
   user shares or pastes a link, the app hands that URL (plus a folder/name) to the
   user's own computer; the fetching and any downloading happen on that computer,
   with the user's own tools — not on the device.
@@ -72,7 +73,7 @@ request.
 
 - Reelden 是連到使用者「自己電腦」的私人媒體客戶端。iPhone App 會**瀏覽、播放，也會管理**片庫（送連結下載、取消／重試／移除；影片可改名／搬移／刪除；資料夾與分類可新增／改名／刪除——資料夾本身不搬移，只有影片能在資料夾間搬移）。
 - 影片是從使用者自己的電腦串流，由系統播放器（AVPlayer）**在手機上解碼播放**；App 不留離線副本。
-- App **沒有**自行擷取來源媒體、做離線下載、或轉檔的程式碼，手機上不留任何影片檔（播放是即時串流、邊播邊解碼）。使用者分享／貼上網址時，App 只把網址（加上資料夾／檔名）交給使用者自己的電腦；抓取與下載在那台電腦、用使用者自己的工具進行。
+- App **沒有**自行擷取來源媒體、做離線下載、或轉檔的程式碼，手機上不保存使用者影片的離線副本（播放是即時串流、邊播邊解碼；唯一內建的影片是一段示範用的樣本片段）。使用者分享／貼上網址時，App 只把網址（加上資料夾／檔名）交給使用者自己的電腦；抓取與下載在那台電腦、用使用者自己的工具進行。
 - 審核員不必自備電腦：配對畫面點「先逛逛示範片庫」或輸入 `demo`。示範播放用 App 內建、完全在裝置上播放的樣本片段，示範模式不連網；分享擴充在示範模式下會把連結排入並在回到 App 後真的出現在片庫。
 - 連線：除了同網路／Tailscale 直連，主機可設定使用選用的 Relay 轉送。iPhone App 無分析、無廣告、無第三方 SDK、無 App 內帳號；Relay 如何轉送與（付費通道）如何按帳號計量，見隱私權政策。送審時 Relay 尚未部署。
 - 相機只用於掃描配對 QR Code。
@@ -86,11 +87,11 @@ request.
 |---|---|---|
 | App 會瀏覽、播放、管理（送連結、取消／重試／移除；影片改名／搬移／刪除；資料夾與分類新增／改名／刪除，資料夾不搬移） | `Views/DownloadsView.swift:18-28,146-162`、`Views/ManageViews.swift:5-7,64-119,229-239`、`Model/API.swift:134-177` | 相符 |
 | 播放為串流，系統播放器在手機解碼，不留離線副本 | `Player/Player.swift:69,77,83`；`Model/API.swift` `asset` 用 `/stream` | 相符（AVPlayer 解碼；未見離線下載／永久保存） |
-| App 無擷取／下載到手機／轉檔程式碼；只把 URL 交給使用者的電腦 | iOS 目錄 grep 無 yt-dlp／解析／寫檔；`API.swift:134-138` 與 `ShareViewController.swift` 只送 URL／folder／name；下載在 `crates/engine/src/download.rs`（主機端） | 相符 |
+| App 無擷取／下載到手機／轉檔程式碼；只把 URL 交給使用者的電腦 | iOS 目錄 grep 無 yt-dlp／解析，無影片下載／永久保存（手機不留使用者影片離線副本；demo 分享佇列僅在 App Group 寫入排程用的 JSON）；`API.swift:134-138` 與 `ShareViewController.swift` 只送 URL／folder／name；下載在 `crates/engine/src/download.rs`（主機端） | 相符 |
 | 連線走 HTTPS，連到使用者的主機（可能經 Relay） | `Model/Pairing.swift:23` 要求 `https`；`API.swift` 以 `host.origin` 組 URL；`crates/core/src/config.rs` `origins()` 可把 relay 排前 | 相符（不再宣稱一定直連、開發者絕不經手） |
 | 無分析／廣告／第三方 SDK／App 內帳號 | iOS 只 import Apple 框架；`project.yml` 無第三方依賴 | iOS App 相符（整個服務含 Relay 的帳號留存見 app-privacy） |
 | 示範模式不連網、不碰後端／金流／金鑰；樣本本機播放 | `Model/Demo.swift`、`API.swift` 的 `isDemo` 分支；`asset` fail-closed 用 bundled `demo-sample.mp4` 或本機 placeholder | 相符 |
-| 示範分享會真的加入片庫 | `ShareViewController.swift` demo 分支 `DemoShare.enqueue` → `Demo.Shared.inbox`；`DemoBackend.drainInbox()` 於 `jobList()` 匯入 | 相符（已修正，原本只有成功 UI） |
+| 示範分享會在成功寫入後加入片庫 | `ShareViewController.swift` demo 分支 `DemoShare.enqueue` 將單筆分享寫成 App Group `demo-inbox/<UUID>.json`，寫入失敗會回報錯誤（不顯示「已加入」）；`DemoBackend.drainInbox()` 於 `jobList()` 逐檔讀取並刪除後匯入，讀取失敗保留重試、損壞檔丟棄、刪除失敗不重複匯入 | 相符（已修正：寫入／讀取／刪除失敗都有處理，非只有成功 UI） |
 | 示範續播在樣本長度內 | `Demo.sampleSeconds = 30`，seed 續播位置 = 10s；`Player` seek 至 `video.resume` | 相符（已修正，原為 120/360） |
 | 示範刪除生效、改資料夾不留孤兒 | `Demo.swift` `change "delete"`、`renameFolder`/`renameCategory` 連動 jobs、非空刪除擲 `folder_not_empty`／`category_not_empty` | 相符（已修正） |
 | UI／metadata 不點名第三方影音站 | `Localizable.strings:12`；`metadata.md`；iOS 字串搜尋 | 相符 |

@@ -9,15 +9,22 @@ final class DemoModeTests: XCTestCase {
     // A fresh backend per test so mutations don't leak between cases.
     private var backend: DemoBackend!
 
+    // A unique inbox base per test, so the share-inbox tests are hermetic and don't
+    // depend on an App Group being provisioned in the unit-test host.
+    private var inboxBase: URL!
+
     override func setUp() {
         super.setUp()
-        // Clear the per-file share inbox so the drain tests are hermetic.
-        if let dir = Demo.inboxDirectory() {
-            for file in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [] {
-                try? FileManager.default.removeItem(at: file)
-            }
-        }
+        inboxBase = FileManager.default.temporaryDirectory.appendingPathComponent("reelden-inbox-" + UUID().uuidString)
+        Demo.inboxBaseOverride = inboxBase
         backend = DemoBackend()
+    }
+
+    override func tearDown() {
+        Demo.inboxBaseOverride = nil
+        if let inboxBase { try? FileManager.default.removeItem(at: inboxBase) }
+        inboxBase = nil
+        super.tearDown()
     }
 
     // MARK: Recognition / triggers
@@ -240,12 +247,12 @@ final class DemoModeTests: XCTestCase {
         XCTAssertTrue(added?.isActive ?? false)
     }
 
-    func testJobListDrainsPerFileInboxAndDeletesEachFile() async {
+    func testJobListDrainsPerFileInboxAndDeletesEachFile() async throws {
         let unfiled = await backend.folderList().unfiled
         // The extension writes one file per share; enqueue two to prove each is
         // consumed independently (no shared read-modify-write).
-        Demo.enqueueShare(url: "https://example.com/b", folder: unfiled, name: "分享進來的")
-        Demo.enqueueShare(url: "https://example.com/c", folder: unfiled, name: "第二個分享")
+        try Demo.enqueueShare(url: "https://example.com/b", folder: unfiled, name: "分享進來的")
+        try Demo.enqueueShare(url: "https://example.com/c", folder: unfiled, name: "第二個分享")
         let list = await backend.jobList()
         XCTAssertTrue(list.jobs.contains { $0.title == "分享進來的" })
         XCTAssertTrue(list.jobs.contains { $0.title == "第二個分享" }, "both queued shares should import")
@@ -253,11 +260,81 @@ final class DemoModeTests: XCTestCase {
         XCTAssertEqual(remaining?.filter { $0.pathExtension == "json" }.count, 0, "each inbox file should be deleted after import")
     }
 
-    func testDrainIsIdempotentAcrossRefreshes() async {
-        Demo.enqueueShare(url: "https://example.com/d", folder: await backend.folderList().unfiled, name: "只匯入一次")
+    func testDrainIsIdempotentAcrossRefreshes() async throws {
+        try Demo.enqueueShare(url: "https://example.com/d", folder: await backend.folderList().unfiled, name: "只匯入一次")
         _ = await backend.jobList()
         let countAfterFirst = await backend.jobList().jobs.filter { $0.title == "只匯入一次" }.count
         XCTAssertEqual(countAfterFirst, 1, "a share must import exactly once, not again on the next refresh")
+    }
+
+    // A retryable read failure (the file is there but momentarily unreadable) must
+    // leave the file in place for a later refresh, not silently drop the share. We
+    // simulate an unreadable entry with a directory named like a share file: it is
+    // listed by the drain but cannot be read as Data.
+    func testDrainKeepsFileItCannotRead() async {
+        let dir = Demo.inboxDirectory()!
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let unreadable = dir.appendingPathComponent(UUID().uuidString + ".json", isDirectory: true)
+        try? FileManager.default.createDirectory(at: unreadable, withIntermediateDirectories: true)
+        let before = await backend.jobList().jobs.count
+        _ = await backend.jobList()
+        let after = await backend.jobList().jobs.count
+        XCTAssertEqual(after, before, "an unreadable entry must not import a job")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unreadable.path),
+                      "a retryable read failure must keep the file for a later refresh, not delete it")
+    }
+
+    // Genuinely corrupt JSON cannot be retried, so it is dropped (not kept forever),
+    // and never imported.
+    func testDrainDropsCorruptFileWithoutImporting() async {
+        let dir = Demo.inboxDirectory()!
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let corrupt = dir.appendingPathComponent(UUID().uuidString + ".json")
+        try? Data(">>> not json <<<".utf8).write(to: corrupt)
+        let before = await backend.jobList().jobs.count
+        _ = await backend.jobList()
+        let after = await backend.jobList().jobs.count
+        XCTAssertEqual(after, before, "a corrupt entry must not import a job")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: corrupt.path),
+                       "undecodable JSON must be dropped so it cannot wedge the inbox")
+    }
+
+    // A share that is readable but not yet deletable (delete failure) must NOT be
+    // imported until it can be claimed (removed); otherwise two refreshes make two
+    // jobs. We block unlink by making the inbox directory read-only.
+    func testDrainDoesNotDuplicateWhenDeleteFails() async throws {
+        let dir = Demo.inboxDirectory()!
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let unfiled = await backend.folderList().unfiled
+        try Demo.enqueueShare(url: "https://example.com/dup", folder: unfiled, name: "刪除失敗")
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+        _ = await backend.jobList()
+        _ = await backend.jobList()
+        let whileBlocked = await backend.jobList().jobs.filter { $0.title == "刪除失敗" }.count
+        XCTAssertEqual(whileBlocked, 0, "a share must not import while its file cannot be claimed (deleted)")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        _ = await backend.jobList()
+        let afterClaimable = await backend.jobList().jobs.filter { $0.title == "刪除失敗" }.count
+        XCTAssertEqual(afterClaimable, 1, "once claimable, the share imports exactly once, never duplicated")
+    }
+
+    // The enqueue helper must report failure instead of silently reporting success
+    // when it cannot write into the shared container (so the share UI can show an
+    // error rather than a false "added"). We point the inbox at a path that cannot
+    // be created (a child of a regular file).
+    func testEnqueueThrowsWhenItCannotWriteToSharedContainer() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("x".utf8).write(to: base)   // a regular file, so <base>/demo-inbox can't be made
+        defer { try? FileManager.default.removeItem(at: base) }
+        Demo.inboxBaseOverride = base
+        defer { Demo.inboxBaseOverride = nil }
+        do {
+            try Demo.enqueueShare(url: "https://example.com/e", folder: "精選/未整理", name: "寫入失敗")
+            XCTFail("enqueue must throw when it cannot write into the shared container")
+        } catch {
+            // Expected: enqueue reports the failure instead of pretending success.
+        }
     }
 
     func testBackendPublishesFoldersForTheExtension() async {

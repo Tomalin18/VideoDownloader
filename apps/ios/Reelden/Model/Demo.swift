@@ -52,28 +52,47 @@ enum Demo {
         static let unfiled = "demo.unfiled"   // String
     }
 
+    enum ShareError: Error {
+        /// The app-group container is unavailable, so there is nowhere the extension
+        /// and the app can both reach. Enqueue must fail loudly rather than write
+        /// somewhere only this process can read.
+        case containerUnavailable
+    }
+
+    /// Test seam: when set, the inbox lives under this base instead of the app-group
+    /// container, so unit tests get a hermetic, writable directory without depending
+    /// on an App Group being provisioned in the test host. Production leaves it nil.
+    static var inboxBaseOverride: URL?
+
     /// Directory in the app group holding one JSON file per queued share. The share
     /// extension writes a uniquely named file; the app reads and deletes each file
     /// independently, so two processes never mutate the same object (no read-modify
-    /// -write race on a shared array). Falls back to a temp dir only if the group
-    /// container is unavailable.
+    /// -write race on a shared array). Returns nil when there is no shared container:
+    /// we never fall back to a per-process temp dir, because the app and the extension
+    /// have different private temps, so such a "queued" share could never be delivered.
     static func inboxDirectory() -> URL? {
-        let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SharedStore.group)
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let dir = base.appendingPathComponent("demo-inbox", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
+        let base: URL
+        if let override = inboxBaseOverride {
+            base = override
+        } else if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: SharedStore.group) {
+            base = container
+        } else {
+            return nil
+        }
+        return base.appendingPathComponent("demo-inbox", isDirectory: true)
     }
 
     /// Writes one share into the inbox as its own file (used by the share extension).
-    static func enqueueShare(url: String, folder: String, name: String?) {
-        guard let dir = inboxDirectory() else { return }
+    /// Throws if the shared container is unavailable or the write fails, so the caller
+    /// shows an error instead of a false "added".
+    static func enqueueShare(url: String, folder: String, name: String?) throws {
+        guard let dir = inboxDirectory() else { throw ShareError.containerUnavailable }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var entry = ["url": url, "folder": folder]
         if let name, !name.isEmpty { entry["name"] = name }
         let file = dir.appendingPathComponent(UUID().uuidString + ".json")
-        if let data = try? JSONSerialization.data(withJSONObject: entry) {
-            try? data.write(to: file, options: .atomic)
-        }
+        let data = try JSONSerialization.data(withJSONObject: entry)
+        try data.write(to: file, options: .atomic)
     }
 
     static func text(_ key: String, _ fallback: String) -> String {
@@ -269,18 +288,37 @@ actor DemoBackend {
 
     /// Drains the share inbox: reads and deletes each file independently, so a share
     /// the extension writes concurrently (a different file) is never lost or
-    /// double-imported.
+    /// double-imported. Failures are handled per file, not swallowed:
+    ///   - A retryable read failure (file present but momentarily unreadable) keeps
+    ///     the file so a later refresh retries it, instead of dropping the share.
+    ///   - Genuinely corrupt JSON (readable but undecodable) is dropped, so it can
+    ///     never wedge the inbox.
+    ///   - The file is removed BEFORE its entry is imported, so a share is imported
+    ///     only in the pass that successfully claims (deletes) it. If the delete
+    ///     fails, the share simply waits for a later refresh — it is never imported
+    ///     twice.
     private func drainInbox() {
         guard let dir = Demo.inboxDirectory(),
               let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
         else { return }
         var entries: [[String: String]] = []
         for file in files where file.pathExtension == "json" {
-            if let data = try? Data(contentsOf: file),
-               let entry = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-                entries.append(entry)
+            // Retryable read failure: leave the file for a later refresh.
+            guard let data = try? Data(contentsOf: file) else { continue }
+            // Readable but undecodable: genuinely corrupt, so drop it (never import).
+            guard let object = try? JSONSerialization.jsonObject(with: data),
+                  let entry = object as? [String: String] else {
+                try? FileManager.default.removeItem(at: file)
+                continue
             }
-            try? FileManager.default.removeItem(at: file)
+            // Claim by deleting first: only a file we removed in this pass is
+            // imported, so a delete failure can never cause a duplicate import.
+            do {
+                try FileManager.default.removeItem(at: file)
+            } catch {
+                continue
+            }
+            entries.append(entry)
         }
         if !entries.isEmpty { importShared(entries) }
     }

@@ -52,19 +52,24 @@ private enum DemoShare {
                        disk: true)
     }
 
+    enum ShareError: Error { case containerUnavailable }
+
     // One JSON file per share, so the extension and the app never write the same
     // object concurrently (matches Demo.inboxDirectory / Demo.enqueueShare in the app).
-    static func enqueue(url: String, folder: String, name: String?) {
-        let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+    // Throws if the shared container is unavailable or the write fails: we never fall
+    // back to a per-process temp dir (the app could not read it), so the caller can
+    // show an error instead of a false "added".
+    static func enqueue(url: String, folder: String, name: String?) throws {
+        guard let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
+            throw ShareError.containerUnavailable
+        }
         let dir = base.appendingPathComponent("demo-inbox", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var entry = ["url": url, "folder": folder]
         if let name, !name.isEmpty { entry["name"] = name }
         let file = dir.appendingPathComponent(UUID().uuidString + ".json")
-        if let data = try? JSONSerialization.data(withJSONObject: entry) {
-            try? data.write(to: file, options: .atomic)
-        }
+        let data = try JSONSerialization.data(withJSONObject: entry)
+        try data.write(to: file, options: .atomic)
     }
 }
 
@@ -417,9 +422,18 @@ final class ShareViewController: UIViewController {
         status(nil)
         if host.isDemo {
             // Queue into the app group; the app's DemoBackend imports it on return,
-            // so the shared link really appears in the demo library.
-            DemoShare.enqueue(url: shared.absoluteString, folder: folder,
-                              name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines))
+            // so the shared link really appears in the demo library. Only show success
+            // if the write into the shared container actually succeeded.
+            do {
+                try DemoShare.enqueue(url: shared.absoluteString, folder: folder,
+                                      name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines))
+            } catch {
+                spinner.stopAnimating()
+                fail(text("share_failed", "無法加入，請再試一次。"))
+                sendButton.isEnabled = true
+                folderButton.isEnabled = true
+                return
+            }
             defaults?.set(folder, forKey: "lastFolder")
             defaults?.set(host.origin, forKey: "lastHost")
             spinner.stopAnimating()
