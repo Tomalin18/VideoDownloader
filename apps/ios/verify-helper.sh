@@ -50,9 +50,36 @@ if [ -z "$exe" ]; then
   echo "verify-helper: helper Info.plist has no CFBundleExecutable — malformed helper." >&2
   exit 1
 fi
+# CFBundleExecutable must be a bare file name inside Contents/MacOS, not a path:
+# a value with a slash or a `..` component (e.g. ../../evil) would point the
+# "binary" outside the bundle, so a planted executable at the bundle root could
+# satisfy the check. Normal names (including spaces) are fine.
+case "$exe" in
+  */* | *..*)
+    echo "verify-helper: CFBundleExecutable '$exe' must be a bare file name, not a path — malformed helper." >&2
+    exit 1 ;;
+esac
+
 binary="$helper/Contents/MacOS/$exe"
-if [ ! -f "$binary" ]; then
+# Reject a symlink before the -e/-f tests (which follow it): a symlink here could
+# point at a target outside the bundle that exists on the build machine but not
+# after the app is moved. The real helper binary is a regular file, never a link.
+if [ -L "$binary" ]; then
+  echo "verify-helper: helper binary '$binary' is a symlink — broken or tampered helper." >&2
+  exit 1
+fi
+if [ ! -e "$binary" ]; then
   echo "verify-helper: helper binary '$binary' is missing — run apps/ios/mac-build.sh." >&2
+  exit 1
+fi
+if [ ! -f "$binary" ]; then
+  echo "verify-helper: helper binary '$binary' is not a regular file — broken helper." >&2
+  exit 1
+fi
+# A 0-byte file can be chmod +x and would otherwise pass; require a non-empty
+# binary. (This is a sanity check, not a Mach-O/architecture/signature check.)
+if [ ! -s "$binary" ]; then
+  echo "verify-helper: helper binary '$binary' is empty — run apps/ios/mac-build.sh." >&2
   exit 1
 fi
 if [ ! -x "$binary" ]; then
