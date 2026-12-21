@@ -3,6 +3,7 @@
 //! Output lines are passed to the caller unchanged; the engine parses
 //! `VIDEO_PROGRESS` lines, `已下載：<path>` results and error lines.
 
+use crate::diagnostics::Diagnostics;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -117,10 +118,12 @@ fn signal(pid: u32, _kill: bool) {
 }
 
 /// Runs one step, forwarding each output line; returns success and stdout lines.
-fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, merge: bool, on_line: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
+/// The command and its exit code are recorded in `diag` for the job's diagnostic log.
+fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, merge: bool, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
     if control.canceled() {
         return (false, Vec::new());
     }
+    diag.command(program, args);
     let mut command = Command::new(program);
     command.args(args).env("PATH", &tools.path).env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -138,6 +141,8 @@ fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, mer
         Ok(child) => child,
         Err(error) => {
             on_line(&format!("ERROR: {}: {error}", program.display()));
+            // The OS error string is external free text; keep a fixed note, not its Display.
+            diag.fixed("  無法啟動下載器");
             return (false, Vec::new());
         }
     };
@@ -170,7 +175,9 @@ fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, mer
         }
     }
     readers.into_iter().for_each(|reader| { let _ = reader.join(); });
-    let success = child.wait().map(|status| status.success()).unwrap_or(false);
+    let status = child.wait();
+    let success = status.as_ref().map(|s| s.success()).unwrap_or(false);
+    diag.exit(success, status.ok().and_then(|s| s.code()));
     *control.pid.lock().unwrap() = None;
     (success && !control.canceled(), stdout)
 }
@@ -241,9 +248,10 @@ fn needs_browser(lines: &[String]) -> bool {
 /// video before starting, the browser detector looks for the player's media URL.
 /// `name` (from [`chosen_name`]) replaces the video title in the file name.
 /// `audio` requests an audio-only download (m4a); see [`format_flags`].
-pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, control: &Control, on_line: &mut dyn FnMut(&str)) -> bool {
+pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, control: &Control, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> bool {
     if let Some(tool) = tools.missing() {
         on_line(&format!("ERROR: 缺少 {tool}"));
+        diag.missing_tool(tool);
         return false;
     }
     let Some(ytdlp) = tools.ytdlp() else { return false };
@@ -257,7 +265,7 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
     args.extend([marker.as_os_str().to_owned(), "--".into(), url.into()]);
     let mut seen = Vec::new();
-    let (success, _) = step(tools, &ytdlp, &args, control, true, &mut |line| {
+    let (success, _) = step(tools, &ytdlp, &args, control, true, diag, &mut |line| {
         seen.push(line.to_string());
         on_line(line);
     });
@@ -270,7 +278,7 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
         return false;
     };
     on_line("改用 Playwright 偵測影片來源。");
-    let (found, stdout) = step(tools, &tools.python, &[detector.into_os_string(), url.into()], control, false, on_line);
+    let (found, stdout) = step(tools, &tools.python, &[detector.into_os_string(), url.into()], control, false, diag, on_line);
     let Some(media) = stdout.iter().rev().find(|line| !line.trim().is_empty()).filter(|_| found) else {
         return false;
     };
@@ -280,8 +288,136 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     let mut args = options(directory, &template);
     args.extend(format_flags(audio).into_iter().map(OsString::from));
     args.extend(["--".into(), media.trim().into()]);
-    step(tools, &ytdlp, &args, control, true, on_line).0
+    step(tools, &ytdlp, &args, control, true, diag, on_line).0
 }
+
+/// First line of `<program> --version` (or ffmpeg's `-version`), for the log.
+/// Best-effort and quick; a missing or slow tool simply yields `None`.
+///
+/// This must never be called while holding the DB or queue lock without the
+/// bound below: a wedged yt-dlp (DNS hang on a `--version` self-update check,
+/// a stuck binary) would otherwise freeze every other job. The query runs with
+/// a hard 5s timeout — the child is killed if it overruns — its output is read
+/// capped, and a successful answer is cached for the life of the process so a
+/// repeated failure path cannot re-spawn a slow probe each time.
+pub fn tool_version(program: &Path) -> Option<String> {
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(program).cloned() {
+        return Some(hit);
+    }
+    let version = tool_version_within(program, Duration::from_secs(5))?;
+    cache.lock().unwrap().insert(program.to_path_buf(), version.clone());
+    Some(version)
+}
+
+/// Runs `<program> --version` under a single hard deadline and returns its first
+/// output line, or `None` on spawn failure, a non-zero exit, empty output, or
+/// timeout.
+///
+/// The whole operation is bounded, with three failure modes handled explicitly:
+/// - **stdout is drained concurrently** into a 64 KiB-capped buffer (reading on
+///   past the cap, discarding the overflow) so a tool that prints more than a pipe
+///   buffer can hold still runs to completion instead of blocking on a full pipe
+///   and being mistaken for stuck;
+/// - the child is spawned in **its own process group**, and on timeout the whole
+///   group is killed — so a `--version` that forks a grandchild holding stdout open
+///   (while the direct child has already exited) cannot keep the pipe, and the read
+///   cannot outlive the deadline;
+/// - the drained output is collected with a timed receive, so even a wedged reader
+///   thread never blocks the caller past the deadline.
+fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
+    const CAP: usize = 64 * 1024;
+    let arg = if program.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("ffmpeg") || n.contains("ffprobe")) {
+        "-version"
+    } else {
+        "--version"
+    };
+    let mut command = Command::new(program);
+    command.arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // New process group led by the child, so the whole tree can be killed at once.
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
+    let pid = child.id();
+    let stdout = child.stdout.take();
+
+    // Drain stdout on a dedicated thread, bounded but always reading to EOF so the
+    // pipe can never fill and wedge the child; hand the bytes back over a channel.
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match out.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => {
+                        if buf.len() < CAP {
+                            let room = CAP - buf.len();
+                            buf.extend_from_slice(&chunk[..k.min(room)]);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+
+    // Wait for exit or the deadline.
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                status = Some(s);
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => break,
+        }
+    }
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    // Kill the whole group so any lingering writer (the child or a grandchild still
+    // holding stdout) is gone and the drain thread reaches EOF promptly, then reap.
+    kill_process_group(pid);
+    let _ = child.wait();
+
+    // Collect the drained bytes within the remaining budget (the group kill makes
+    // EOF prompt); never block the caller past the deadline.
+    let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
+    let buf = rx.recv_timeout(remaining).unwrap_or_default();
+
+    // Only a clean, timely exit is trusted — a non-zero or timed-out probe is `None`
+    // (and so is never cached by the caller).
+    if !status?.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    text.lines().next().map(|line| line.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Kills the process group led by `pid` (SIGKILL). On non-unix this is a no-op;
+/// the direct child is handled by [`std::process::Child::kill`] on the caller side.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    // Safety: killpg is a simple signal syscall; a stale pgid merely yields ESRCH.
+    unsafe {
+        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
 
 #[cfg(test)]
 mod tests {
@@ -363,7 +499,8 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/muxed.mp4");
         let out = dir.join("out");
         let control = Control::default();
-        let ok = download(&tools, &url, Some("clip"), &out, true, &control, &mut |_| {});
+        let mut diag = Diagnostics::new();
+        let ok = download(&tools, &url, Some("clip"), &out, true, &control, &mut diag, &mut |_| {});
         assert!(ok, "audio-only download of a muxed source should succeed");
         let produced: Vec<_> = std::fs::read_dir(&out)
             .unwrap()
@@ -375,5 +512,76 @@ mod tests {
             "expected an extracted .m4a, found {produced:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn version_script(name: &str, body: &str) -> (PathBuf, PathBuf) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("reelden-ver-{}-{name}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join(name);
+        let mut f = std::fs::File::create(&script).unwrap();
+        write!(f, "{body}").unwrap();
+        f.set_permissions(std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, script)
+    }
+
+    /// A tool whose `--version` never returns must not hang the caller: the probe
+    /// is killed at the deadline and reports `None` promptly. This is the guarantee
+    /// that keeps a wedged yt-dlp from freezing the DB/queue lock.
+    #[test]
+    #[cfg(unix)]
+    fn tool_version_times_out_on_a_stuck_tool() {
+        let (dir, script) = version_script("stuck", "#!/bin/sh\nsleep 30\n");
+        let started = Instant::now();
+        let got = tool_version_within(&script, Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, None, "a stuck --version yields no version string");
+        assert!(elapsed < Duration::from_secs(3), "must return near the 200ms deadline; took {elapsed:?}");
+    }
+
+    /// The direct process prints a line and exits, but a backgrounded grandchild
+    /// keeps stdout open. The probe must return the line at once (killing the group),
+    /// never block until the grandchild dies.
+    #[test]
+    #[cfg(unix)]
+    fn tool_version_does_not_block_on_a_grandchild_holding_stdout() {
+        let (dir, script) = version_script("grandchild", "#!/bin/sh\nsleep 30 &\necho 'yt-dlp 1.2.3'\nexit 0\n");
+        let started = Instant::now();
+        let got = tool_version_within(&script, Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.as_deref(), Some("yt-dlp 1.2.3"), "the printed version is returned");
+        assert!(elapsed < Duration::from_secs(3), "must not wait for the grandchild; took {elapsed:?}");
+    }
+
+    /// A tool that prints far more than a pipe buffer then exits cleanly must not be
+    /// mistaken for stuck: concurrent draining keeps the pipe from filling.
+    #[test]
+    #[cfg(unix)]
+    fn tool_version_handles_output_larger_than_the_pipe() {
+        let (dir, script) = version_script(
+            "chatty",
+            "#!/bin/sh\necho 'yt-dlp 9.9.9'\nhead -c 200000 /dev/zero | tr '\\0' x\nexit 0\n",
+        );
+        let started = Instant::now();
+        let got = tool_version_within(&script, Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.as_deref(), Some("yt-dlp 9.9.9"), "a chatty-but-finishing tool still reports its version");
+        assert!(elapsed < Duration::from_secs(3), "draining keeps it from blocking; took {elapsed:?}");
+    }
+
+    /// A non-zero exit is not trusted: its output must be discarded (and so never
+    /// cached), even if it printed something version-looking.
+    #[test]
+    #[cfg(unix)]
+    fn tool_version_rejects_a_nonzero_exit() {
+        let (dir, script) = version_script("failing", "#!/bin/sh\necho 'fake 1.0'\nexit 1\n");
+        let got = tool_version_within(&script, Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, None, "a tool that exits non-zero yields no version");
     }
 }

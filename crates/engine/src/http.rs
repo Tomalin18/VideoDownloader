@@ -50,6 +50,7 @@ pub fn router(engine: Shared) -> Router {
         .route("/api/jobs", get(list_jobs).post(add_jobs))
         .route("/api/jobs/{job_id}", post(edit_job))
         .route("/api/jobs/{job_id}/{action}", post(change_job))
+        .route("/api/diagnostics/{job_id}", get(job_diagnostics))
         .route("/api/folders", get(list_folders).post(add_folder))
         .route("/api/folders/{action}", post(change_folder))
         .route("/api/categories/{action}", post(change_category))
@@ -267,8 +268,13 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
                 (Some(folder), [only]) => Value::String(format!("{folder}/{only}")),
                 _ => Value::Null,
             };
+            // `reason` is the plain-language failure text; new clients show it
+            // directly, older ones ignore it and keep mapping the `error` code.
+            // `retry` is present only while a transient failure is being retried.
+            let reason = error.as_deref().and_then(|code| engine.reason_text(code));
             jobs.push(json!({
                 "id": id, "title": title, "host": host, "status": status, "error": error, "kind": kind,
+                "reason": reason, "retry": queue.retry.get(&id).cloned(),
                 "playable": files.iter().map(|f| files::playable(f)).collect::<Vec<_>>(),
                 "files": files, "folder": folder.unwrap_or_else(|| engine.unfiled().to_string()),
                 "asset": asset, "progress": queue.progress.get(&id).cloned(),
@@ -555,6 +561,25 @@ async fn change_job(State(engine): State<Shared>, Params((job_id, action)): Para
         _ => return error(StatusCode::CONFLICT, "job_changed"),
     }
     Json(json!({ "ok": true })).into_response()
+}
+
+/// The masked, size-capped diagnostic log stored for a failed job, fetched on
+/// demand for the "view diagnostics / copy" entry. Returns an empty log (not an
+/// error) when a job has none, so clients can show a plain "no diagnostics" state.
+async fn job_diagnostics(State(engine): State<Shared>, Params(job_id): Params<String>) -> Response {
+    let (log, reason): (Option<String>, Option<String>) = {
+        let db = engine.db.lock().unwrap();
+        db.query_row("SELECT diagnostics, error FROM jobs WHERE id=?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or((None, None))
+    };
+    let reason_text = reason.as_deref().and_then(|code| engine.reason_text(code));
+    // The stored log is already masked when written; mask again on the way out so
+    // a secret can never leak even if some future path stored one unmasked.
+    let log = crate::diagnostics::mask(&log.unwrap_or_default());
+    Json(json!({ "log": log, "error": reason, "reason": reason_text })).into_response()
 }
 
 /// Resolves a finished job's file (or a legacy library entry) inside the library.
@@ -1036,6 +1061,33 @@ mod tests {
         assert_eq!(body["ok"], json!(true));
         assert_eq!(body["kind"], json!("video"));
         assert_eq!(stored_kind(&engine), "video");
+    }
+
+    /// A failed job exposes a plain-language `reason` in the list, and its
+    /// diagnostic log is fetchable (and masked) from the diagnostics endpoint.
+    #[tokio::test]
+    async fn failed_job_carries_reason_and_diagnostics() {
+        let (engine, _dirs) = fresh_engine();
+        let id = devices::token(16);
+        engine.db.lock().unwrap().execute(
+            "INSERT INTO jobs(id,url,title,host,status,error,diagnostics) VALUES(?1,'u','t','h','failed','temporary',?2)",
+            params![id, "任務記錄 /Users/secretname/x https://cdn/v?id=abc&sig=TOKENVALUE"],
+        ).unwrap();
+
+        let body = body_bytes(list_jobs(State(engine.clone())).await).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let job = value["jobs"].as_array().unwrap().iter().find(|j| j["id"] == id.as_str()).unwrap();
+        assert_eq!(job["error"], "temporary", "the raw code stays for older clients");
+        assert_eq!(job["reason"], "網站暫時拒絕連線，請稍後重試。", "new clients get plain-language text");
+        assert!(job["retry"].is_null(), "a settled job is not marked as retrying");
+
+        let body = body_bytes(job_diagnostics(State(engine), Params(id.clone())).await).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let log = value["log"].as_str().unwrap();
+        assert!(log.contains("/Users/<user>/"), "home user name is masked in the log: {log}");
+        assert!(!log.contains("secretname"), "home user name is masked: {log}");
+        assert!(!log.contains("TOKENVALUE"), "the sig token is masked: {log}");
+        assert_eq!(value["reason"], "網站暫時拒絕連線，請稍後重試。");
     }
 
     /// The `kind` persisted for the single queued job (helper for the add tests).
