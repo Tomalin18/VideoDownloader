@@ -16,6 +16,8 @@
 "home.host.switch_hint" = "切換主機";
 "home.host.offline" = "目前連不上";
 "home.host.needs_pairing" = "需要重新配對";
+/* VoiceOver label joining a host name (%1) and its status (%2); a translation may change the separator or order. */
+"home.host.accessibility" = "%1$@，%2$@";
 "home.switching" = "已切換到 %@，載入中";
 "home.switched" = "%@ 已載入";
 "home.switch_failed" = "連不上 %@";

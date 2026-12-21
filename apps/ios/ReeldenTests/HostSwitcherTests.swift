@@ -168,4 +168,62 @@ final class HostSwitcherTests: XCTestCase {
         XCTAssertNil(SwitchAnnouncement.key(connection: model.connection, fresh: bFresh),
                      "a superseded switch must not announce")
     }
+
+    /// Switching A → B → A, where the two A's share an origin: only the generation
+    /// (not the origin) tells the current switch from the stale earlier one. The
+    /// three refreshes finish out of order — the latest A returns 200 first, the old
+    /// B a 401 next, the old A a timeout last — yet the latest A stays `ready` and is
+    /// the only one that announces. Matching on origin alone (dropping the
+    /// generation comparison) would let the earlier A, which shares the origin,
+    /// speak and repaint: this test then turns red.
+    @MainActor
+    func testSameOriginSwitchDistinguishedByGenerationNotOrigin() async {
+        let model = AppModel()
+        let a = host("a")
+        let b = host("b")
+
+        // Each in-flight refresh suspends on a gate keyed by the generation it runs
+        // under, so we can release them in any order.
+        var gates: [Int: CheckedContinuation<Void, Never>] = [:]
+        model.jobsOverride = {
+            let gen = model.refreshToken
+            await withCheckedContinuation { gates[gen] = $0 }
+            switch gen {
+            case 2: throw APIError(code: "http_401", status: 401)                                   // old B
+            case 1: throw URLError(.timedOut)                                                       // old A
+            default: return JobList(jobs: [], folders: [], categories: [], unfiled: "", disk: true) // latest A (gen 3)
+            }
+        }
+
+        // Start the switches one at a time so the generations are a deterministic
+        // 1 (old A), 2 (old B), 3 (latest A); each parks inside its refresh.
+        let t1 = Task { await model.switchTo(a) }
+        while gates[1] == nil { await Task.yield() }
+        let t2 = Task { await model.switchTo(b) }
+        while gates[2] == nil { await Task.yield() }
+        let t3 = Task { await model.switchTo(a) }
+        while gates[3] == nil { await Task.yield() }
+
+        // Finish out of order: latest A first, then old B's 401, then old A's timeout.
+        gates[3]!.resume(); let g3 = await t3.value
+        gates[2]!.resume(); let g2 = await t2.value
+        gates[1]!.resume(); let g1 = await t1.value
+
+        XCTAssertEqual(model.refreshToken, g3)
+        XCTAssertEqual(model.hosts.current?.origin, a.origin)
+        XCTAssertEqual(model.connection, .ready,
+                       "the late 401/timeout for older generations must not unseat the ready latest A")
+
+        func fresh(_ gen: Int, _ target: Host) -> Bool {
+            SwitchAnnouncement.isCurrent(generation: gen, latest: model.refreshToken,
+                                         currentOrigin: model.hosts.current?.origin, target: target.origin)
+        }
+        XCTAssertTrue(fresh(g3, a), "the latest A is current")
+        XCTAssertEqual(SwitchAnnouncement.key(connection: model.connection, fresh: fresh(g3, a)), "home.switched",
+                       "only the latest A announces, and it announces loaded")
+        XCTAssertFalse(fresh(g1, a),
+                       "the earlier A shares the origin but is an older generation — it must stay silent")
+        XCTAssertFalse(fresh(g2, b), "the earlier B is stale on both counts")
+        XCTAssertNil(SwitchAnnouncement.key(connection: model.connection, fresh: fresh(g1, a)))
+    }
 }

@@ -54,10 +54,14 @@ enum HostAccessibility {
 
     /// The spoken label for a host row: the name, plus the status in words when it
     /// needs attention (e.g. "office-mac-studio-m4-max，目前連不上"), so the glyph is
-    /// never read as just "wifi.slash".
+    /// never read as just "wifi.slash". Name and status are joined through a
+    /// localised format string (`home.host.accessibility`, "%1$@，%2$@") rather than
+    /// a hard-coded 、full-width comma, so another language can choose its own
+    /// separator and word order.
     static func label(name: String, status: HostStatus) -> String {
         guard let key = statusKey(status) else { return name }
-        return name + "，" + NSLocalizedString(key, comment: "")
+        let status = NSLocalizedString(key, comment: "")
+        return String(format: NSLocalizedString("home.host.accessibility", comment: ""), name, status)
     }
 }
 
