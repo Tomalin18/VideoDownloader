@@ -15,17 +15,27 @@ fn local_page(query: &str) -> Option<tauri::Url> {
     tauri::Url::parse(&format!("{base}/index.html?{query}")).ok()
 }
 
-/// Shows the shared page in the host's add form (the start page knows the host).
+/// Links into the app (the start page knows the host):
+/// - `videodownloader://add?url=<video page>`: the host's add form with that page.
+/// - `videodownloader://pair?link=<https://host/pair#…>`: pairing, from the host's page in a
+///   phone browser (camera-app scans open the browser, not the app).
 #[cfg_attr(not(mobile), allow(dead_code))]
-fn open_shared(window: &tauri::WebviewWindow, link: &tauri::Url) {
-    if link.scheme() != "videodownloader" || link.host_str() != Some("add") {
+fn open_link(window: &tauri::WebviewWindow, link: &tauri::Url) {
+    if link.scheme() != "videodownloader" {
         return;
     }
-    let Some((_, shared)) = link.query_pairs().find(|(key, _)| key == "url") else { return };
-    if !(shared.starts_with("https://") || shared.starts_with("http://")) {
+    let (key, query) = match link.host_str() {
+        Some("add") => ("url", "add"),
+        Some("pair") => ("link", "link"),
+        _ => return,
+    };
+    let Some((_, value)) = link.query_pairs().find(|(name, _)| name == key) else { return };
+    // Pairing links are https only; the start page checks their exact form.
+    let allowed = if query == "link" { value.starts_with("https://") } else { value.starts_with("https://") || value.starts_with("http://") };
+    if !allowed {
         return;
     }
-    if let Some(page) = local_page(&format!("add={}", encode(&shared))) {
+    if let Some(page) = local_page(&format!("{query}={}", encode(&value))) {
         let _ = window.navigate(page);
     }
 }
@@ -90,16 +100,16 @@ pub fn run() {
             #[cfg(mobile)]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
-                // Links from the share sheet: videodownloader://add?url=<video page>
+                // videodownloader:// links (see open_link).
                 let target = window.clone();
                 app.deep_link().on_open_url(move |event| {
                     for url in event.urls() {
-                        open_shared(&target, &url);
+                        open_link(&target, &url);
                     }
                 });
                 if let Ok(Some(urls)) = app.deep_link().get_current() {
                     for url in urls {
-                        open_shared(&window, &url);
+                        open_link(&window, &url);
                     }
                 }
             }

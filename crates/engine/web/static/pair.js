@@ -9,6 +9,7 @@ let pollingPair = false;
 
 // Fragments stay outside HTTP/access logs; remove the invitation before any API call.
 const incomingPairing = location.hash.slice(1);
+const invitationLink = `${location.origin}/pair#${incomingPairing}`;
 history.replaceState(null, "", location.pathname);
 try {
   if (/^[0-9a-f]{32}\.[0-9a-f]{64}$/.test(incomingPairing)) {
@@ -71,6 +72,29 @@ pairForm.addEventListener("submit", async event => {
   }
 });
 retryPairing.addEventListener("click", pollPairing);
+
+// Inside the Reelden app: scan with the app's own scanner (its start page).
+// In a phone browser with a fresh invitation (camera app scans open the browser): offer the app.
+const inApp = navigator.userAgent.includes("VideoDownloaderApp/");
+const android = /Android/.test(navigator.userAgent);
+const freshInvitation = /^[0-9a-f]{32}\.[0-9a-f]{64}$/.test(incomingPairing);
+if (inApp && !freshInvitation) {
+  const scan = document.querySelector("#scan-in-app");
+  scan.hidden = false;
+  scan.classList.add("primary");
+  scan.addEventListener("click", () => {
+    location.href = android ? "http://tauri.localhost/index.html?scan=1" : "tauri://localhost/index.html?scan=1";
+  });
+} else if (!inApp && freshInvitation && /iPhone|iPad|Android/.test(navigator.userAgent)) {
+  const open = document.querySelector("#open-in-app");
+  open.hidden = false;
+  open.classList.add("primary");
+  document.querySelector("#open-in-app-hint").hidden = false;
+  open.addEventListener("click", () => {
+    sessionStorage.removeItem("video-pairing");
+    location.href = `videodownloader://pair?link=${encodeURIComponent(invitationLink)}`;
+  });
+}
 
 async function startPairing() {
   try {

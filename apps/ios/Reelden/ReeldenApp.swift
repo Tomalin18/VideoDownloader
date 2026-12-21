@@ -1,0 +1,34 @@
+// Reelden for iPhone: the library and player for videos saved on your own computer.
+
+import AVFoundation
+import SwiftUI
+
+@main
+struct ReeldenApp: App {
+    @State private var model = AppModel()
+    @State private var player = Player()
+    @Environment(\.scenePhase) private var phase
+
+    init() {
+        // Keeps sound playing with the screen locked, in the background and in picture in picture.
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(model)
+                .environment(player)
+                .onAppear { player.attach(model) }
+                .preferredColorScheme(.dark)
+                .tint(Theme.accent)
+                .onOpenURL { url in
+                    // videodownloader://pair?link=… from the host's pairing page in Safari.
+                    if PairingLink(url.absoluteString) != nil { model.pairingLink = url.absoluteString }
+                }
+        }
+        .onChange(of: phase) { _, phase in
+            if phase == .active { model.startPolling() } else { model.stopPolling() }
+        }
+    }
+}

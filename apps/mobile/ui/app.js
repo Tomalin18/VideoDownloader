@@ -56,7 +56,8 @@ async function start() {
     location.replace(`${saved}/?add=${encodeURIComponent(shared)}`);
     return;
   }
-  if (saved && !new URLSearchParams(location.search).has("switch")) {
+  const params = new URLSearchParams(location.search);
+  if (saved && !params.has("switch") && !params.has("scan")) {
     location.replace(`${saved}/`);
     return;
   }
@@ -70,6 +71,8 @@ async function start() {
   const mobile = /iPhone|iPad|Android/.test(navigator.userAgent);
   $("scan").hidden = !(mobile && window.__TAURI__);
   $("scan").addEventListener("click", scan);
+  // Opened from the host's pairing page ("掃描 QR Code"): go straight to the camera.
+  if (params.has("scan") && !$("scan").hidden) scan();
   $("manual").addEventListener("submit", (event) => {
     event.preventDefault();
     connect($("link").value);

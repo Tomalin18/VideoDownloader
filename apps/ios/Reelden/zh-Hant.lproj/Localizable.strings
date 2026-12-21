@@ -1,0 +1,109 @@
+/* Tabs */
+"tab.home" = "首頁";
+"tab.library" = "片庫";
+"tab.downloads" = "下載";
+"tab.settings" = "設定";
+
+/* Home */
+"home.continue" = "繼續觀看";
+"home.recent" = "最近加入";
+"home.downloading" = "下載中";
+"home.empty.title" = "片庫還是空的";
+"home.empty.body" = "在 Safari 或 YouTube 按「分享」→ Reelden，或在「下載」頁貼上網址，影片會存到你的電腦。";
+"home.see_all" = "全部";
+
+/* Library */
+"library.search" = "搜尋片庫";
+"library.no_results" = "找不到符合的影片";
+"library.empty_folder" = "這個資料夾還沒有影片";
+"library.episodes %lld" = "%lld 部";
+"library.unwatched" = "未看";
+"library.preparing" = "準備中";
+
+/* Video actions */
+"video.play" = "播放";
+"video.resume" = "繼續播放";
+"video.mark_watched" = "標記為已看";
+"video.mark_unwatched" = "標記為未看";
+"video.preparing" = "電腦正在把這部影片轉成 iPhone 可播放的格式，請稍候。";
+
+/* Player */
+"player.next" = "下一集";
+"player.next_in %lld" = "%lld 秒後播放下一集";
+"player.cancel_next" = "取消";
+"player.quality" = "畫質";
+"player.quality.original" = "原始畫質";
+"player.quality.compact" = "省流量（720p）";
+"player.failed" = "無法播放這部影片。";
+
+/* Downloads */
+"downloads.add" = "加入下載";
+"downloads.empty" = "目前沒有進行中的下載";
+"downloads.queued" = "排隊中";
+"downloads.running" = "下載中";
+"downloads.canceling" = "取消中";
+"downloads.failed" = "失敗";
+"downloads.cancel" = "取消";
+"downloads.retry" = "重試";
+"downloads.remove" = "移除";
+"downloads.disk" = "電腦上的影片硬碟沒有接上，下載會先排隊。";
+
+/* Add */
+"add.title" = "加入下載";
+"add.url" = "影片網址";
+"add.url_hint" = "貼上網址";
+"add.name" = "檔名（選填）";
+"add.name_hint" = "留空則用影片標題";
+"add.folder" = "存到";
+"add.unfiled" = "未分類";
+"add.send" = "加入";
+"add.sent" = "已加入下載";
+"add.cancel" = "取消";
+
+/* Connection */
+"connection.connecting" = "連線中…";
+"connection.offline.title" = "連不到你的電腦";
+"connection.offline.body" = "確認電腦已開機、Reelden 正在執行，而且手機有網路。";
+"connection.signed_out.title" = "這支手機的配對已失效";
+"connection.signed_out.body" = "可能已在電腦上撤銷，請重新配對。";
+"connection.retry" = "重試";
+"connection.repair" = "重新配對";
+"connection.switch" = "切換電腦";
+
+/* Pairing */
+"pair.title" = "連接你的電腦";
+"pair.body" = "在電腦的 Reelden 選「配對手機」，再用這裡掃描畫面上的 QR Code。";
+"pair.scan" = "掃描 QR Code";
+"pair.paste" = "貼上配對連結";
+"pair.invalid" = "這不是 Reelden 的配對連結，請在電腦上重新產生。";
+"pair.name" = "這支手機的名稱";
+"pair.name_hint" = "例如：我的 iPhone";
+"pair.send" = "送出配對請求";
+"pair.waiting" = "請在電腦上按「允許」確認這支手機。";
+"pair.done" = "配對完成";
+"pair.cancel" = "取消";
+"pair.camera_denied" = "無法使用相機。請到「設定」允許 Reelden 使用相機，或改貼上配對連結。";
+
+/* Settings */
+"settings.hosts" = "電腦";
+"settings.current" = "使用中";
+"settings.add_host" = "配對另一台電腦";
+"settings.forget" = "移除";
+"settings.version" = "版本";
+"settings.compact_cellular" = "行動網路使用省流量畫質";
+"settings.compact_cellular_hint" = "用行動網路時播放電腦準備好的 720p 版本，比較不卡也較省流量。";
+"settings.app_version" = "App 版本";
+"settings.downloads_folder" = "影片硬碟";
+"settings.disk_ready" = "已接上";
+"settings.disk_missing" = "未接上";
+
+/* Errors (host error codes) */
+"error.pairing_expired" = "配對碼已失效，請在電腦重新產生。";
+"error.pairing_used" = "配對碼已被使用，請在電腦重新產生。";
+"error.pairing_changed" = "配對請求已更新，請重新掃描。";
+"error.invalid" = "這個網址無法加入下載。";
+"error.invalid_folder" = "請選擇有效的資料夾。";
+"error.disk" = "電腦上的影片硬碟沒有接上。";
+"error.too_many" = "一次最多加入 30 個網址。";
+"error.offline" = "連不到你的電腦，請稍後再試。";
+"error.unknown" = "發生錯誤，請稍後再試。";
