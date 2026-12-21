@@ -585,7 +585,7 @@ impl Engine {
                 //
                 // An error-shaped line with no canonical form is counted as `withheld`.
                 let mut classify_buf = diagnostics::ErrorLog::new(12);
-                let mut stored: Vec<safelist::SafeMessage> = Vec::new();
+                let mut stored = diagnostics::MessageLog::new();
                 let mut withheld: usize = 0;
                 let mut files: Vec<String> = Vec::new();
                 let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, &control, &mut diag, &mut |line| {
@@ -606,7 +606,7 @@ impl Engine {
                             classify_buf.push(line.chars().take(500).collect());
                         }
                         if let Some(msg) = safe {
-                            stored.push(msg);
+                            stored.push(&msg);
                         } else if is_error {
                             // An error-shaped line we cannot canonicalise: count only.
                             withheld += 1;
@@ -620,10 +620,11 @@ impl Engine {
                 let failure = diagnostics::classify(&classify_buf.lines());
                 reason = failure.code;
                 diag.classification(failure.code, failure.retryable);
-                for msg in &stored {
-                    diag.message(msg);
-                }
-                diag.withheld(withheld);
+                diag.messages(&stored);
+                // Lines not kept: error-shaped lines with no canonical form, plus
+                // recognised messages dropped by the bounded store (a flood of identical
+                // lines). Both are "not saved", counted together.
+                diag.withheld(withheld + stored.dropped());
                 if failure.retryable {
                     // Keep the badge visible through the backoff and the next attempt.
                     self.queue.lock().unwrap().retry.insert(job_id.to_string(), json!({ "done": n, "total": total_retries }));
@@ -1103,6 +1104,35 @@ mod tests {
     }
 
     #[test]
+    fn migration_clear_rolls_back_when_version_bump_fails() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE jobs (id TEXT PRIMARY KEY, diagnostics TEXT);\
+             INSERT INTO jobs(id, diagnostics) VALUES('a', 'ORIGINAL-BODY');",
+        )
+        .unwrap();
+        // user_version defaults to 0, so the clear would run. Deny the *write* to
+        // user_version (pragma_value present), while allowing its read (value absent) and
+        // everything else — so the clear UPDATE succeeds but the version bump fails.
+        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Pragma { pragma_name: "user_version", pragma_value: Some(_) } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let result = purge_old_diagnostics(&db);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+
+        assert!(result.is_err(), "the version bump must fail under the authorizer");
+        // The clear and the bump share one transaction, so the failed bump rolls the clear
+        // back: the body is intact and the version unchanged. Splitting them into two
+        // un-transacted steps turns this red — the UPDATE would have already committed.
+        let body: String = db.query_row("SELECT diagnostics FROM jobs WHERE id='a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(body, "ORIGINAL-BODY", "a failed version bump must roll back the clear");
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 0, "user_version is unchanged after rollback");
+    }
+
+    #[test]
     fn prune_diagnostics_keeps_only_the_most_recent_failed_logs() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         migrate_jobs(&db).unwrap();
@@ -1537,6 +1567,29 @@ mod tests {
             assert_eq!(status, "failed", "it fails only after exhausting retries");
             assert_eq!(error.as_deref(), Some("network"), "a bare timed-out line is a transient network error");
             assert_eq!(attempts(&fx), 4, "a retryable error retries through all attempts (1 + 3)");
+        }
+
+        /// A flood of recognised, storable messages must not grow the stored log without
+        /// bound: only a bounded window is kept, the rest counted. Removing the bound lets
+        /// all 300 lines through and turns this red.
+        #[test]
+        fn a_flood_of_storable_messages_is_bounded_in_the_database() {
+            let err = "ERROR: Video unavailable\n".repeat(300);
+            let fx = fixture(99, false, err.trim_end(), "0");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, error, diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "failed");
+            assert_eq!(error.as_deref(), Some("removed"), "classification is unaffected by the bound");
+            let log = diag.expect("a failed job stores a diagnostic log");
+            // Only a bounded window of the identical canonical line is kept.
+            let kept = log.matches("Video unavailable").count();
+            assert!(kept <= 32, "the stored messages must be bounded, kept {kept}");
+            assert!(kept >= 1, "at least one message is kept");
+            // The overflow is reported as a withheld count, not stored.
+            assert!(log.contains("行未保存"), "the dropped overflow is counted: {log}");
+            assert!(log.len() < 8 * 1024, "the stored log stays small, not truncated by the 64 KiB cap: {} bytes", log.len());
         }
 
         /// The withheld count covers only error-shaped lines with no canonical form; other

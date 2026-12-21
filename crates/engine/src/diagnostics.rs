@@ -24,6 +24,12 @@ use unicode_normalization::UnicodeNormalization;
 /// dropped, since the first commands/versions and the final errors matter most.
 pub const MAX_LOG: usize = 64 * 1024;
 
+/// Hard cap on the number of lines a single [`Diagnostics`] record holds, as a last-resort
+/// guard against any unbounded accumulation path. Generous — a normal failed job uses a
+/// few dozen lines across all retries; the per-attempt message flood is already bounded by
+/// [`MessageLog`] long before this.
+const MAX_LINES: usize = 4096;
+
 /// The plain-language failure reason (a stable code the clients localise) and
 /// whether the engine should retry the download after a backoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +183,86 @@ impl ErrorLog {
 
     pub fn is_empty(&self) -> bool {
         self.recent.is_empty() && self.pinned.is_empty()
+    }
+}
+
+/// Bounds on the stored (canonical) messages for one job, so a flood of recognised
+/// lines cannot grow the record. The log keeps the first [`MESSAGE_HEAD`] messages (the
+/// most informative) plus the last [`MESSAGE_TAIL`], and never more than
+/// [`MESSAGE_BYTES`] bytes — whichever binds first. The 64 KiB cap applied at render
+/// time is a last resort; this is the real bound.
+const MESSAGE_HEAD: usize = 24;
+const MESSAGE_TAIL: usize = 8;
+const MESSAGE_BYTES: usize = 8 * 1024;
+
+/// A bounded collector of canonical [`crate::safelist::SafeMessage`]s for one job.
+///
+/// Takes only `SafeMessage`s, so every stored string is secret-free by construction, and
+/// keeps at most `MESSAGE_HEAD + MESSAGE_TAIL` of them within `MESSAGE_BYTES` bytes.
+/// Anything beyond that is counted in [`MessageLog::dropped`], not stored — so storing
+/// 10,000 identical `Video unavailable` lines keeps a few and counts the rest, instead of
+/// relying on the DB-level byte cap to truncate afterwards.
+#[derive(Default)]
+pub struct MessageLog {
+    head: Vec<String>,
+    tail: VecDeque<String>,
+    bytes: usize,
+    dropped: usize,
+}
+
+impl MessageLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, msg: &crate::safelist::SafeMessage) {
+        let s = msg.as_str();
+        let len = s.len();
+        // Fill the head window first, within the byte budget.
+        if self.head.len() < MESSAGE_HEAD && self.bytes + len <= MESSAGE_BYTES {
+            self.bytes += len;
+            self.head.push(s.to_string());
+            return;
+        }
+        // Otherwise keep a bounded tail ring: evict the oldest tail entry until the new
+        // one fits by both count and bytes. The byte total therefore never exceeds the
+        // budget, and the kept count never exceeds head + tail.
+        while self.tail.len() >= MESSAGE_TAIL || self.bytes + len > MESSAGE_BYTES {
+            match self.tail.pop_front() {
+                Some(old) => {
+                    self.bytes -= old.len();
+                    self.dropped += 1;
+                }
+                // Tail empty and it still won't fit (the head alone fills the budget):
+                // count the incoming message and drop it.
+                None => {
+                    self.dropped += 1;
+                    return;
+                }
+            }
+        }
+        self.bytes += len;
+        self.tail.push_back(s.to_string());
+    }
+
+    /// The kept messages in order: the head window, then the tail window.
+    pub fn messages(&self) -> impl Iterator<Item = &str> {
+        self.head.iter().chain(self.tail.iter()).map(String::as_str)
+    }
+
+    /// How many messages were counted but not kept.
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    /// Bytes currently held (always `<= MESSAGE_BYTES`).
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Messages currently kept (always `<= MESSAGE_HEAD + MESSAGE_TAIL`).
+    pub fn kept(&self) -> usize {
+        self.head.len() + self.tail.len()
     }
 }
 
@@ -701,9 +787,13 @@ impl Diagnostics {
     }
 
     /// The only place a string enters the record. Private, so callers must go through
-    /// a typed method that controls what the string can contain.
+    /// a typed method that controls what the string can contain. Also the one hard cap on
+    /// the record's line count: beyond [`MAX_LINES`] a line is dropped, so no accumulation
+    /// path — even a future one — can grow the buffer without bound.
     fn push(&mut self, line: String) {
-        self.lines.push(line);
+        if self.lines.len() < MAX_LINES {
+            self.lines.push(line);
+        }
     }
 
     /// A fixed, compile-time message (no runtime data).
@@ -728,11 +818,13 @@ impl Diagnostics {
         self.push(format!("  → {code}（{}）", if retryable { "暫時，將重試" } else { "永久" }));
     }
 
-    /// Records one canonical, secret-free failure message. A [`crate::safelist::SafeMessage`]
-    /// is constructible only by `safelist::safe_line`, so this method cannot receive a
-    /// raw line carrying a credential in a variable slot.
-    pub fn message(&mut self, msg: &crate::safelist::SafeMessage) {
-        self.push(format!("  {}", msg.as_str()));
+    /// Records the kept, canonical failure messages from a bounded [`MessageLog`]. The
+    /// log only ever held `SafeMessage`s, so none carries a credential; and it is already
+    /// bounded in count and bytes, so this cannot flood the record.
+    pub fn messages(&mut self, log: &MessageLog) {
+        for m in log.messages() {
+            self.push(format!("  {m}"));
+        }
     }
 
     /// Records how many error lines were withheld (not of a known safe shape).
@@ -1073,6 +1165,34 @@ mod tests {
         assert!(!out.contains("tomalin"), "home user masked in render: {out}");
         assert!(!out.contains("SECRET"), "signature masked in render: {out}");
         assert!(out.contains("結束碼：1（失敗）"));
+    }
+
+    #[test]
+    fn message_log_is_bounded_in_count_and_bytes() {
+        // A flood of recognised messages must not grow the store: a bounded head+tail
+        // window within a byte budget is kept, the rest only counted. Removing the caps
+        // (keeping every push) turns this red.
+        let mut log = MessageLog::new();
+        let msg = crate::safelist::safe_line("ERROR: Video unavailable").expect("a canonical message");
+        for _ in 0..10_000 {
+            log.push(&msg);
+        }
+        assert!(log.kept() <= MESSAGE_HEAD + MESSAGE_TAIL, "kept {} exceeds the window", log.kept());
+        assert!(log.bytes() <= MESSAGE_BYTES, "bytes {} exceed the budget", log.bytes());
+        assert_eq!(log.kept() + log.dropped(), 10_000, "every message is either kept or counted");
+        assert!(log.dropped() >= 10_000 - (MESSAGE_HEAD + MESSAGE_TAIL), "the overflow is counted");
+        assert_eq!(log.messages().count(), log.kept(), "only the kept messages are rendered");
+    }
+
+    #[test]
+    fn diagnostics_caps_its_line_count() {
+        // The record itself is bounded: beyond MAX_LINES, further pushes are dropped.
+        // Removing the cap in `push` turns this red.
+        let mut d = Diagnostics::new();
+        for _ in 0..(MAX_LINES * 2) {
+            d.push("x".to_string());
+        }
+        assert_eq!(d.lines.len(), MAX_LINES, "the record is capped at MAX_LINES");
     }
 
     // ----- P1-1: secret masking must cover every leak format -----

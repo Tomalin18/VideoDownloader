@@ -77,13 +77,17 @@ fn canonical(body: &str) -> Option<String> {
 }
 
 /// The 3-digit HTTP status in a body like `HTTP Error 403: …` or `unable to download: HTTP
-/// Error 503: …`, if present. The reason phrase (after the code) is never captured.
+/// Error 503: …`, if it is a real status code (100–599). The reason phrase (after the
+/// code) is never captured, and an out-of-range number (`000`, `999`) is rejected so it
+/// is not stored as if it were a status.
 fn http_code(body: &str) -> Option<u16> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(r"(?i)^(?:unable to [a-z ]{1,40}:?\s*)?http error (\d{3})\b").unwrap()
     });
-    re.captures(body).and_then(|c| c[1].parse().ok())
+    re.captures(body)
+        .and_then(|c| c[1].parse::<u16>().ok())
+        .filter(|&code| (100..=599).contains(&code))
 }
 
 /// A fixed, reason phrase for a validated HTTP code (the server's own reason text is
@@ -253,6 +257,18 @@ mod tests {
         for line in secrets {
             assert!(safe_line(line).is_none(), "a secret shape must be withheld: {line}");
         }
+    }
+
+    #[test]
+    fn rejects_out_of_range_http_codes() {
+        // A number in HTTP-error shape but not a real status (100–599) is not a code: it
+        // must not be stored as one. Relaxing the range check turns this red.
+        for line in ["ERROR: HTTP Error 000: weird", "ERROR: HTTP Error 999: weird", "ERROR: HTTP Error 099"] {
+            assert!(safe_line(line).is_none(), "an out-of-range HTTP number must be withheld: {line}");
+        }
+        // The boundaries of the valid range are kept.
+        assert_eq!(safe_line("ERROR: HTTP Error 100").map(|m| m.as_str().to_string()).as_deref(), Some("HTTP Error 100"));
+        assert_eq!(safe_line("ERROR: HTTP Error 599").map(|m| m.as_str().to_string()).as_deref(), Some("HTTP Error 599"));
     }
 
     #[test]
