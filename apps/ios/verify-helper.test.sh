@@ -1,10 +1,14 @@
 #!/bin/sh
 # Tests for verify-helper.sh. A fresh helper whose version matches and that
-# carries a real, non-empty, executable binary inside Contents/MacOS passes.
+# carries a real, non-empty, executable binary inside Contents/MacOS passes —
+# and so does one whose bundle ROOT is reached through a symlink (an alias to
+# the real .app is allowed; only the bundle's interior must be real).
 # Everything else fails the bundle: a stale version, a missing bundle, a missing
 # binary, a non-executable binary, an empty binary, a CFBundleExecutable that
-# escapes the bundle, a binary that is a symlink out of the bundle, and a binary
-# that is a directory. Needs macOS (PlistBuddy).
+# escapes the bundle, a binary that is a symlink out of the bundle, a binary
+# that is a directory, a Contents/MacOS or Contents that is a symlink pointing
+# outside the bundle (absolute or relative target), and an empty or corrupt
+# Info.plist. Needs macOS (PlistBuddy, plutil).
 set -eu
 
 dir=$(cd "$(dirname "$0")" && pwd)
@@ -71,5 +75,46 @@ if sh "$script" "$h" 0.6.0 >/dev/null 2>&1; then fail "external symlink binary s
 # 9. the binary path is a directory, not a file; version matches — must fail.
 h=$(make_bundle 0.6.0 "Reelden Library"); mkdir "$h/Contents/MacOS/Reelden Library"
 if sh "$script" "$h" 0.6.0 >/dev/null 2>&1; then fail "directory binary should fail"; fi
+
+# 10. Contents/MacOS is a symlink to a real dir OUTSIDE the bundle, via an
+#     ABSOLUTE target. The binary exists and runs here but would not travel with
+#     the copied app — must fail even though the final binary is not itself a link.
+h=$(make_helper 0.6.0)
+ext_abs="$tmp/ext_macos_abs.$$"; mkdir -p "$ext_abs"
+mv "$h/Contents/MacOS/Reelden Library" "$ext_abs/Reelden Library"
+rm -rf "$h/Contents/MacOS"
+ln -s "$ext_abs" "$h/Contents/MacOS"            # absolute intermediate symlink
+if sh "$script" "$h" 0.6.0 >/dev/null 2>&1; then fail "absolute Contents/MacOS symlink should fail"; fi
+
+# 11. Contents/MacOS is a symlink to a real dir OUTSIDE the bundle, via a
+#     RELATIVE target (../../ext resolves to a sibling of the .app) — must fail.
+h=$(make_helper 0.6.0); d=$(dirname "$h")
+mkdir -p "$d/ext_macos_rel"
+mv "$h/Contents/MacOS/Reelden Library" "$d/ext_macos_rel/Reelden Library"
+rm -rf "$h/Contents/MacOS"
+( cd "$h/Contents" && ln -s "../../ext_macos_rel" "MacOS" )   # relative, points outside the .app
+if sh "$script" "$h" 0.6.0 >/dev/null 2>&1; then fail "relative Contents/MacOS symlink should fail"; fi
+
+# 12. Contents itself is a symlink to a real dir outside the bundle — must fail.
+h=$(make_helper 0.6.0); d=$(dirname "$h")
+mv "$h/Contents" "$d/ext_contents.$$"
+ln -s "$d/ext_contents.$$" "$h/Contents"
+if sh "$script" "$h" 0.6.0 >/dev/null 2>&1; then fail "Contents symlink should fail"; fi
+
+# 13. empty (0-byte) Info.plist — must fail with a clear corrupt/empty message,
+#     not slip through to a confusing "no CFBundleExecutable" (P3).
+h=$(make_helper 0.6.0); : > "$h/Contents/Info.plist"
+if sh "$script" "$h" 0.6.0 >/dev/null 2>&1; then fail "empty Info.plist should fail"; fi
+
+# 14. corrupt (unparseable) Info.plist — must fail (P3).
+h=$(make_helper 0.6.0); printf 'this is not a plist <<<' > "$h/Contents/Info.plist"
+if sh "$script" "$h" 0.6.0 >/dev/null 2>&1; then fail "corrupt Info.plist should fail"; fi
+
+# 15. POSITIVE: the bundle ROOT is reached through a symlink (an alias to the
+#     real .app). This is allowed — only the bundle interior must be real — so a
+#     well-formed helper behind a root alias must still PASS.
+h=$(make_helper 0.6.0)
+rootlink="$tmp/rootlink.app"; ln -s "$h" "$rootlink"
+sh "$script" "$rootlink" 0.6.0 >/dev/null 2>&1 || fail "bundle root reached via symlink should pass"
 
 echo "verify-helper.test: all cases passed"
