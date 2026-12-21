@@ -5488,7 +5488,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dirs 6.0.0",
  "hex",
@@ -5502,7 +5502,7 @@ dependencies = [
 
 [[package]]
 name = "video-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5525,7 +5525,7 @@ dependencies = [
 
 [[package]]
 name = "video-host"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5543,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "video-mobile"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "tauri",
@@ -5554,7 +5554,7 @@ dependencies = [
 
 [[package]]
 name = "video-relay"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
