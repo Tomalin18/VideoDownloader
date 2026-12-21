@@ -152,7 +152,23 @@ struct API {
         var body: [String: Any] = ["urls": url, "folder": folder]
         if let name, !name.isEmpty { body["name"] = name }
         if audio { body["audio"] = true }
-        try await send(request("/api/jobs", method: "POST", body: body))
+        let data = try await send(request("/api/jobs", method: "POST", body: body))
+        // A host before jobs.kind ignores the `audio` flag and has already queued a
+        // normal video download; it omits `kind` from the response. Surface that as
+        // an error instead of a silent video download (the caller's message tells the
+        // user to update the host and remove the video it created). See confirmsAudio.
+        if audio, !API.confirmsAudio(data) {
+            throw APIError(code: "audio_unsupported", status: 201)
+        }
+    }
+
+    /// Whether the host confirmed an audio-only download from its POST /api/jobs
+    /// response. New hosts echo `{"kind":"audio"}`; hosts before jobs.kind ignore
+    /// the `audio` flag and omit `kind`, so a missing or non-"audio" kind means the
+    /// host is too old for audio-only downloads.
+    static func confirmsAudio(_ responseBody: Data) -> Bool {
+        let object = try? JSONSerialization.jsonObject(with: responseBody) as? [String: Any]
+        return (object?["kind"] as? String) == "audio"
     }
 
     func change(_ job: Job, _ action: String) async throws {

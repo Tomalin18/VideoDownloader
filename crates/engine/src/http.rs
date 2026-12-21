@@ -447,7 +447,9 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     if tx.commit().is_err() {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid");
     }
-    (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response()
+    // Echo the created kind so clients can confirm an audio-only request was
+    // honoured; older hosts omit it, which the client reads as "host too old".
+    (StatusCode::CREATED, Json(json!({ "ok": true, "kind": kind }))).into_response()
 }
 
 fn outcome(result: crate::manage::Outcome) -> Response {
@@ -1000,6 +1002,48 @@ mod tests {
         assert_eq!(requested_kind(&json!({ "audio": "yes" })), Err(()));
     }
 
+    /// POST /api/jobs echoes the created job's kind so clients can tell an
+    /// audio-only request was honoured. An old host (before jobs.kind) ignores
+    /// the `audio` flag and omits `kind`; a client that requested audio reads the
+    /// missing/"video" kind as "host too old" instead of a silent video download.
+    #[tokio::test]
+    async fn add_jobs_echoes_audio_kind() {
+        let (engine, _dirs) = fresh_engine();
+        let folder = engine.unfiled();
+        let response = add_jobs(
+            State(engine.clone()),
+            Payload(json!({ "urls": "https://example.com/v", "folder": folder, "audio": true })),
+        ).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["kind"], json!("audio"));
+        // The echoed kind must match what was actually persisted for the queued job.
+        assert_eq!(stored_kind(&engine), "audio");
+    }
+
+    /// A plain download echoes kind "video", keeping the old `{"ok":true}` fields.
+    #[tokio::test]
+    async fn add_jobs_echoes_video_kind_by_default() {
+        let (engine, _dirs) = fresh_engine();
+        let folder = engine.unfiled();
+        let response = add_jobs(
+            State(engine.clone()),
+            Payload(json!({ "urls": "https://example.com/v", "folder": folder })),
+        ).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_eq!(body["ok"], json!(true));
+        assert_eq!(body["kind"], json!("video"));
+        assert_eq!(stored_kind(&engine), "video");
+    }
+
+    /// The `kind` persisted for the single queued job (helper for the add tests).
+    fn stored_kind(engine: &Shared) -> String {
+        engine.db.lock().unwrap()
+            .query_row("SELECT kind FROM jobs", [], |r| r.get(0)).unwrap()
+    }
+
     /// Removes the throwaway dirs when the test ends (unlinking still-open files
     /// is fine on the unix test hosts; best-effort elsewhere).
     struct TempDirs {
@@ -1014,11 +1058,9 @@ mod tests {
         }
     }
 
-    /// Builds an engine over throwaway state/library dirs and plants one finished
-    /// job whose single file is `name` (written with `bytes`), returning the job id.
-    /// The file only needs the right extension: streaming checks the type by name.
-    /// The returned [`TempDirs`] cleans the dirs up when it is dropped.
-    fn engine_with_file(name: &str, kind: &str, bytes: &[u8]) -> (Shared, String, TempDirs) {
+    /// Builds an engine over throwaway state/library dirs with no jobs. The
+    /// returned [`TempDirs`] cleans the dirs up when it is dropped.
+    fn fresh_engine() -> (Shared, TempDirs) {
         let tag = devices::token(8);
         let state = std::env::temp_dir().join(format!("reelden-http-state-{tag}"));
         let library = std::env::temp_dir().join(format!("reelden-http-lib-{tag}"));
@@ -1038,6 +1080,15 @@ mod tests {
             detector: None,
         };
         let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
+        (engine, TempDirs { state, library })
+    }
+
+    /// Builds an engine over throwaway state/library dirs and plants one finished
+    /// job whose single file is `name` (written with `bytes`), returning the job id.
+    /// The file only needs the right extension: streaming checks the type by name.
+    /// The returned [`TempDirs`] cleans the dirs up when it is dropped.
+    fn engine_with_file(name: &str, kind: &str, bytes: &[u8]) -> (Shared, String, TempDirs) {
+        let (engine, dirs) = fresh_engine();
         let folder = engine.unfiled();
         let dir = engine.layout.safe_folder(&folder).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
@@ -1047,7 +1098,7 @@ mod tests {
             "INSERT INTO jobs(id,url,title,host,status,folder,files,kind) VALUES(?1,'',?2,'','done',?3,?4,?5)",
             params![id, name, folder, format!("[{:?}]", name), kind],
         ).unwrap();
-        (engine, id, TempDirs { state, library })
+        (engine, id, dirs)
     }
 
     fn context() -> Extension<Context> {
