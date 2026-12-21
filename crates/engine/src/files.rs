@@ -15,13 +15,31 @@ pub const VIDEO_TYPES: [(&str, &str); 5] = [
     ("ogv", "video/ogg"),
 ];
 
+/// Audio containers a browser and AVPlayer can play directly. Audio-only
+/// downloads standardise on m4a; mp3/aac cover files imported by hand.
+pub const AUDIO_TYPES: [(&str, &str); 3] = [
+    ("m4a", "audio/mp4"),
+    ("mp3", "audio/mpeg"),
+    ("aac", "audio/aac"),
+];
+
 pub fn video_type(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_lowercase();
     VIDEO_TYPES.iter().find(|(ext, _)| *ext == extension).map(|(_, mime)| *mime)
 }
 
+pub fn audio_type(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_lowercase();
+    AUDIO_TYPES.iter().find(|(ext, _)| *ext == extension).map(|(_, mime)| *mime)
+}
+
+/// Mime type for a file that can be streamed and played directly (video or audio).
+pub fn media_type(path: &Path) -> Option<&'static str> {
+    video_type(path).or_else(|| audio_type(path))
+}
+
 pub fn playable(name: &str) -> bool {
-    video_type(Path::new(name)).is_some()
+    media_type(Path::new(name)).is_some()
 }
 
 /// Where videos live. `library` mode accepts any folder; volume mode keeps the
@@ -295,6 +313,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("video-layout-{}", video_core::devices::token(8)));
         fs::create_dir_all(&dir).unwrap();
         Layout::new(Some(dir), PathBuf::new(), vec!["アニメ".into(), "ビデオ".into()], "ビデオ/未分類".into())
+    }
+
+    #[test]
+    fn audio_and_video_files_are_playable() {
+        assert_eq!(media_type(Path::new("song.m4a")), Some("audio/mp4"));
+        assert_eq!(media_type(Path::new("clip.mp4")), Some("video/mp4"));
+        assert!(playable("song.m4a"), "m4a audio should be playable");
+        assert!(playable("clip.MP4"), "video stays playable");
+        assert!(!playable("notes.txt"), "non-media is not playable");
     }
 
     #[test]

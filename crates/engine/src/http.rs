@@ -571,7 +571,7 @@ async fn download_file(State(engine): State<Shared>, Extension(context): Extensi
                        Params((job_id, position)): Params<(String, String)>, headers: HeaderMap) -> Response {
     match get_file(&engine, &job_id, &position) {
         Ok((source, _, _)) => {
-            let mime = files::video_type(&source).unwrap_or("application/octet-stream");
+            let mime = files::media_type(&source).unwrap_or("application/octet-stream");
             media(engine, device_id(&context), source, mime, true, &headers).await
         }
         Err(response) => response,
@@ -612,7 +612,7 @@ async fn watch(State(engine): State<Shared>, Params((job_id, position)): Params<
     };
     let position: usize = position.parse().unwrap_or(0);
     let ready = engine.media.ready(&source);
-    let original = files::video_type(&source).is_some();
+    let original = files::media_type(&source).is_some();
     if !original && !ready.contains(&Variant::Compat) {
         return error(StatusCode::NOT_FOUND, "missing");
     }
@@ -668,7 +668,7 @@ async fn stream(State(engine): State<Shared>, Extension(context): Extension<Cont
             None => error(StatusCode::NOT_FOUND, "missing"),
         };
     }
-    match files::video_type(&source) {
+    match files::media_type(&source) {
         Some(mime) => media(engine, device_id(&context), source, mime, false, &headers).await,
         None => error(StatusCode::NOT_FOUND, "missing"),
     }
