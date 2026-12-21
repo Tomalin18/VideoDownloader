@@ -125,7 +125,8 @@
 | `crates/engine` | 核心服務：下載佇列（yt-dlp）、片庫、HTTP 串流、轉檔、Web Push、內建網頁 |
 | `crates/relay` | 中繼服務：通道、授權、用量計算、Stripe 訂閱 |
 | `apps/host` | Mac / Windows 主機 App（Tauri 2） |
-| `apps/mobile` | iPhone / Android App（Tauri 2），含 iOS 分享延伸功能 |
+| `apps/ios` | iPhone App（SwiftUI、AVKit）：片庫、原生播放器、配對、分享選單 |
+| `apps/mobile` | Android 過渡版（Tauri 2，開啟網頁版） |
 | `deploy/relay` | Relay 部署範本（systemd、Caddy） |
 | `docs` | [產品規劃](docs/PRD.md)、[Relay 部署](docs/RELAY.md)、[發版流程](docs/RELEASE.md) |
 
@@ -143,15 +144,17 @@ VIDEO_STATE=/tmp/video-dev cargo run -p video-engine
 # 主機 App
 cd apps/host && cargo tauri dev
 
-# iPhone App（模擬器）
-cd apps/mobile && cargo tauri ios dev
+# iPhone App：產生 Xcode 專案後用 Xcode 開啟 apps/ios/Reelden.xcodeproj
+apps/ios/generate.sh
 ```
+
+版本號只寫在工作區 `Cargo.toml`（`[workspace.package] version`）：Mac／Windows 主機 App 與 iPhone App 都用這個版本。
 
 開發時請設定獨立的 `VIDEO_STATE`，避免動到正式的下載佇列與裝置資料。
 
 ## 發版
 
-推送 `v*` 標籤後，GitHub Actions 會建置 macOS（Universal，已簽章並公證）、Windows 安裝檔與 Relay 執行檔，並產生自動更新資訊，存成 Release 草稿。發佈草稿後，已安裝的主機 App 會在 6 小時內自動更新。詳見 [docs/RELEASE.md](docs/RELEASE.md)。
+推送 `v*` 標籤後，GitHub Actions 會建置 macOS（Universal，已簽章並公證）、Windows 安裝檔與 Relay 執行檔，並產生自動更新資訊，存成 Release 草稿。發佈草稿後，已安裝的主機 App 會在 6 小時內自動更新（設定視窗也可手動「檢查更新」）。iPhone App 以 `apps/ios/generate.sh` 產生專案後封存上傳 TestFlight，步驟見 docs/RELEASE.md。詳見 [docs/RELEASE.md](docs/RELEASE.md)。
 
 ## 使用規範
 

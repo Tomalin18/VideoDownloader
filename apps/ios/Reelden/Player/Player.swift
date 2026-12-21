@@ -1,0 +1,259 @@
+// Playback: one AVPlayerViewController for the whole app.
+//
+// System controls give picture in picture, AirPlay, speed, lock screen and
+// background audio. On top: resume where you left off, progress saved to the
+// computer (shared by all devices), the next episode of the folder, and the
+// 720p copy on cellular data.
+
+import AVKit
+import Network
+import Observation
+import SwiftUI
+
+@Observable
+final class Player: NSObject, AVPlayerViewControllerDelegate {
+    private(set) var video: Video?
+    /// Next episode, offered when the current one ends.
+    private(set) var upNext: Video?
+    private(set) var countdown = 0
+    private(set) var failed = false
+
+    let controller = PlayerController()
+    private var pictureInPicture = false
+    private let player = AVPlayer()
+    private weak var model: AppModel?
+    private var api: API?
+    private var timeObserver: Any?
+    private var endObserver: NSObjectProtocol?
+    private var statusObserver: NSKeyValueObservation?
+    private var countdownTask: Task<Void, Never>?
+    private var lastSaved: Double = 0
+
+    private var overlay: UIView?
+    private let network = NWPathMonitor()
+    private var cellular = false
+
+    /// Use the 720p copy on cellular data (Settings).
+    static let compactKey = "compactOnCellular"
+
+    override init() {
+        super.init()
+        controller.player = player
+        controller.delegate = self
+        controller.allowsPictureInPicturePlayback = true
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.updatesNowPlayingInfoCenter = true
+        controller.disappeared = { [weak self] in
+            guard let self, !self.pictureInPicture else { return }
+            MainActor.assumeIsolated { self.closed() }
+        }
+        network.pathUpdateHandler = { [weak self] path in self?.cellular = path.isExpensive }
+        network.start(queue: .global(qos: .utility))
+        UserDefaults.standard.register(defaults: [Self.compactKey: true])
+    }
+
+    func attach(_ model: AppModel) { self.model = model }
+
+    @MainActor
+    func play(_ video: Video) {
+        guard let api = model?.api else { return }
+        saveNow()
+        self.api = api
+        self.video = video
+        upNext = nil
+        countdown = 0
+        failed = false
+        countdownTask?.cancel()
+
+        let compact = cellular && UserDefaults.standard.bool(forKey: Self.compactKey)
+        let item = AVPlayerItem(asset: api.asset(video, quality: compact ? .compact : .original))
+        let title = AVMutableMetadataItem()
+        title.identifier = .commonIdentifierTitle
+        title.value = video.title as NSString
+        let album = AVMutableMetadataItem()
+        album.identifier = .commonIdentifierAlbumName
+        album.value = video.folder.leaf as NSString
+        item.externalMetadata = [title, album]
+        player.replaceCurrentItem(with: item)
+        observe(item)
+        if let resume = video.resume {
+            player.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
+        }
+        lastSaved = video.resume ?? 0
+        player.play()
+        present()
+        showOverlay(false)
+    }
+
+    /// Full screen with the system controls (close button, swipe down, PiP, AirPlay, speed).
+    @MainActor
+    private func present() {
+        guard controller.presentingViewController == nil, let top = Self.topController() else { return }
+        controller.modalPresentationStyle = .fullScreen
+        if overlay == nil { addOverlay() }
+        top.present(controller, animated: true)
+    }
+
+    @MainActor
+    private func closed() {
+        saveNow()
+        player.pause()
+        countdownTask?.cancel()
+        upNext = nil
+        showOverlay(false)
+        Task { await model?.refresh() }
+    }
+
+    private static func topController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive }
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        var top = scene?.keyWindow?.rootViewController
+        while let presented = top?.presentedViewController { top = presented }
+        return top
+    }
+
+    /// "Next episode" card over the player; hidden (and not catching touches) otherwise.
+    @MainActor
+    private func addOverlay() {
+        let host = UIHostingController(rootView: UpNextCard(player: self))
+        host.view.backgroundColor = .clear
+        host.sizingOptions = .intrinsicContentSize
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        controller.addChild(host)
+        controller.view.addSubview(host.view)
+        host.didMove(toParent: controller)
+        NSLayoutConstraint.activate([
+            host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            host.view.bottomAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.bottomAnchor, constant: -72),
+            host.view.widthAnchor.constraint(lessThanOrEqualToConstant: 340),
+        ])
+        overlay = host.view
+        showOverlay(false)
+    }
+
+    private func showOverlay(_ visible: Bool) {
+        overlay?.isHidden = !visible
+        if visible, let overlay { overlay.superview?.bringSubviewToFront(overlay) }
+    }
+
+    @MainActor
+    func playNext() {
+        guard let next = upNext else { return }
+        play(next)
+    }
+
+    @MainActor
+    func cancelNext() {
+        countdownTask?.cancel()
+        upNext = nil
+        showOverlay(failed)
+    }
+
+    // MARK: Progress
+
+    private func observe(_ item: AVPlayerItem) {
+        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 1), queue: .main) { [weak self] time in
+            guard let self, abs(time.seconds - self.lastSaved) >= 10 else { return }
+            self.saveNow()
+        }
+        if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.finished() }
+        }
+        statusObserver = item.observe(\.status) { [weak self] item, _ in
+            if item.status == .failed {
+                DispatchQueue.main.async {
+                    self?.failed = true
+                    self?.showOverlay(true)
+                }
+            }
+        }
+    }
+
+    private func saveNow() {
+        guard let api, let video, let item = player.currentItem else { return }
+        let seconds = item.currentTime().seconds
+        let duration = item.duration.seconds
+        guard seconds.isFinite, seconds > 0, duration.isFinite, duration > 0 else { return }
+        lastSaved = seconds
+        Task { await api.saveProgress(video, seconds: seconds, duration: duration) }
+    }
+
+    @MainActor
+    private func finished() {
+        saveNow()
+        guard let video, let next = model?.next(after: video), next.isPlayable else { return }
+        upNext = next
+        countdown = 8
+        showOverlay(true)
+        countdownTask = Task { @MainActor in
+            while countdown > 0 {
+                try? await Task.sleep(for: .seconds(1))
+                if Task.isCancelled { return }
+                countdown -= 1
+            }
+            playNext()
+        }
+    }
+
+    // MARK: Picture in picture
+
+    /// Back from picture in picture: show the player again.
+    func playerViewController(_ controller: AVPlayerViewController,
+                              restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completion: @escaping (Bool) -> Void) {
+        MainActor.assumeIsolated {
+            if controller.presentingViewController == nil, let top = Self.topController() {
+                top.present(controller, animated: true) { completion(true) }
+            } else {
+                completion(true)
+            }
+        }
+    }
+
+    func playerViewControllerWillStartPictureInPicture(_ controller: AVPlayerViewController) {
+        pictureInPicture = true
+    }
+
+    func playerViewControllerDidStopPictureInPicture(_ controller: AVPlayerViewController) {
+        pictureInPicture = false
+        // Closed from the corner window (not restored to full screen): stop like the close button.
+        if controller.presentingViewController == nil {
+            MainActor.assumeIsolated { self.closed() }
+        }
+    }
+}
+
+/// Tells the player when it was closed (close button or swipe down).
+final class PlayerController: AVPlayerViewController {
+    var disappeared: (() -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || presentingViewController == nil { disappeared?() }
+    }
+}
+
+/// "Next episode" countdown and playback errors, over the system controls.
+struct UpNextCard: View {
+    let player: Player
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 10) {
+            if let next = player.upNext {
+                Text("player.next_in \(player.countdown)").font(.caption).foregroundStyle(.white.opacity(0.8))
+                Text(next.title).font(.headline).lineLimit(2).multilineTextAlignment(.trailing)
+                HStack {
+                    Button("player.cancel_next") { player.cancelNext() }.buttonStyle(.bordered)
+                    Button("player.next") { player.playNext() }.buttonStyle(.borderedProminent)
+                }
+            } else if player.failed {
+                Text("player.failed").font(.subheadline)
+            }
+        }
+        .padding(16)
+        .background(.ultraThinMaterial, in: .rect(cornerRadius: 16))
+        .environment(\.colorScheme, .dark)
+        .tint(Theme.accent)
+    }
+}

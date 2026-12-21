@@ -1,0 +1,164 @@
+// App state: the current host's library, kept fresh while the app is open.
+
+import Foundation
+import Observation
+
+enum Connection: Equatable {
+    /// No paired host yet.
+    case unpaired
+    case connecting
+    case ready
+    /// The host refused this device (revoked or expired).
+    case signedOut
+    /// The host can't be reached (asleep, off, no network).
+    case offline
+}
+
+@Observable
+final class AppModel {
+    let hosts = HostStore()
+    private(set) var connection: Connection = .connecting
+    private(set) var jobs: [Job] = []
+    private(set) var folders: [String] = []
+    private(set) var diskReady = true
+    /// Set by deep links and pairing pages; RootView shows the pairing flow.
+    var pairingLink: String?
+
+    private var polling: Task<Void, Never>?
+
+    init() {
+        connection = hosts.current == nil ? .unpaired : .connecting
+    }
+
+    var api: API? { hosts.current.map(API.init) }
+
+    // MARK: Refresh
+
+    @MainActor
+    func refresh() async {
+        guard let api else {
+            connection = .unpaired
+            return
+        }
+        do {
+            let list = try await api.jobs()
+            jobs = list.jobs
+            folders = list.folders
+            diskReady = list.disk
+            connection = .ready
+        } catch let error as APIError where error.status == 401 {
+            connection = .signedOut
+        } catch {
+            if connection != .ready || jobs.isEmpty { connection = .offline }
+        }
+    }
+
+    /// Polls while the app is in the foreground: faster while something downloads.
+    @MainActor
+    func startPolling() {
+        polling?.cancel()
+        polling = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refresh()
+                let busy = self?.jobs.contains(where: \.isActive) ?? false
+                try? await Task.sleep(for: .seconds(busy ? 2 : 10))
+            }
+        }
+    }
+
+    func stopPolling() {
+        polling?.cancel()
+        polling = nil
+    }
+
+    @MainActor
+    func switchTo(_ host: Host) async {
+        hosts.select(host)
+        jobs = []
+        connection = .connecting
+        await refresh()
+    }
+
+    @MainActor
+    func paired(_ host: Host) async {
+        hosts.save(host)
+        jobs = []
+        connection = .connecting
+        await refresh()
+    }
+
+    @MainActor
+    func forget(_ host: Host) async {
+        hosts.remove(host)
+        jobs = []
+        connection = hosts.current == nil ? .unpaired : .connecting
+        await refresh()
+    }
+
+    // MARK: Library views
+
+    var videos: [Video] {
+        jobs.filter(\.isDone).flatMap { job in job.files.indices.map { Video(job: job, position: $0) } }
+    }
+
+    /// Started but not finished, most recent first.
+    var continueWatching: [Video] {
+        videos.filter { $0.resume != nil }
+            .sorted { ($0.watched?.updated_at ?? 0) > ($1.watched?.updated_at ?? 0) }
+    }
+
+    /// Newest finished downloads (the host lists newest jobs first).
+    var recent: [Video] { Array(videos.prefix(20)) }
+
+    var downloading: [Job] { jobs.filter { $0.isActive || $0.status == "failed" } }
+
+    /// Top-level categories (the part before "/"), in the host's order.
+    var categories: [String] {
+        var seen: [String] = []
+        for folder in folders {
+            let category = folder.components(separatedBy: "/").first ?? folder
+            if !seen.contains(category) { seen.append(category) }
+        }
+        return seen
+    }
+
+    func folders(in category: String) -> [String] {
+        folders.filter { $0 == category || $0.hasPrefix(category + "/") }
+    }
+
+    /// Episodes of a folder in natural title order ("第2集" before "第10集").
+    func videos(in folder: String) -> [Video] {
+        videos.filter { $0.folder == folder }
+            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+
+    func next(after video: Video) -> Video? {
+        let list = videos(in: video.folder)
+        guard let index = list.firstIndex(where: { $0.id == video.id }) else { return nil }
+        return list[safe: index + 1]
+    }
+
+    func search(_ text: String) -> [Video] {
+        let words = text.lowercased().split(separator: " ")
+        guard !words.isEmpty else { return [] }
+        return videos.filter { video in
+            let haystack = (video.title + " " + video.folder).lowercased()
+            return words.allSatisfy { haystack.contains($0) }
+        }
+    }
+
+    // MARK: Changes
+
+    @MainActor
+    func markWatched(_ video: Video, _ watched: Bool) async {
+        guard let api else { return }
+        let duration = max(video.watched?.duration ?? 1, 1)
+        await api.saveProgress(video, seconds: watched ? duration : 0, duration: duration)
+        await refresh()
+    }
+}
+
+extension String {
+    /// "アニメ/進撃の巨人" → "進撃の巨人"
+    var leaf: String { components(separatedBy: "/").last ?? self }
+}

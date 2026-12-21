@@ -266,6 +266,9 @@ dialog label + select, dialog label + input { margin-bottom: 14px; }
 .pair-card h1 { font-size: 1.5rem; letter-spacing: -.02em; }
 .pair-card form { margin-top: 24px; text-align: left; }
 .pair-card .dialog-actions button { width: 100%; }
+.pair-app-actions { margin-top: 18px; }
+.pair-app-actions button { width: 100%; }
+.pair-app-hint { margin-top: 10px; font-size: .85rem; color: var(--muted, #9a9aa6); }
 #pair-feedback { color: var(--text-2); margin-top: 18px; font-size: .95rem; }
 #pair-feedback.waiting::before {
   content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 8px; vertical-align: -1px; border-radius: 50%;
