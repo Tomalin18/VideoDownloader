@@ -159,6 +159,7 @@ struct DownloadsPage: View {
 struct JobLine: View {
     @Environment(AppModel.self) private var model
     let job: Job
+    @State private var showingDiagnostics = false
 
     var body: some View {
         HStack(spacing: 14) {
@@ -170,33 +171,90 @@ struct JobLine: View {
                     if !job.host.isEmpty { Text(job.host).foregroundStyle(Theme.secondary) }
                 }
                 .font(.caption)
-                if job.status == "running" {
+                if job.status == "running" && !job.isRetrying {
                     ProgressView(value: Double(job.progress?.percent ?? 0), total: 100).controlSize(.small)
+                }
+                if let failureText {
+                    Text(failureText).font(.caption).foregroundStyle(Theme.secondary).lineLimit(2)
                 }
             }
             Spacer()
-            if let percent = job.progress?.percent { Text("\(percent)%").monospacedDigit().foregroundStyle(Theme.secondary) }
+            if !job.isRetrying, let percent = job.progress?.percent { Text("\(percent)%").monospacedDigit().foregroundStyle(Theme.secondary) }
             if job.isActive {
                 Button("downloads.cancel") { change("cancel") }
             } else {
+                if job.status == "failed" { Button("downloads.view_diagnostics") { showingDiagnostics = true } }
                 Button("downloads.retry") { change("retry") }
                 Button("downloads.remove") { change("remove") }
             }
         }
         .padding(.vertical, 6)
+        .sheet(isPresented: $showingDiagnostics) { MacDiagnosticsSheet(job: job) }
     }
 
-    private var status: LocalizedStringKey {
-        switch job.status {
-        case "running": "downloads.running"
-        case "canceling": "downloads.canceling"
-        case "failed": "downloads.failed"
-        default: "downloads.queued"
+    private var status: String {
+        if let retry = job.retry {
+            return String(format: NSLocalizedString("downloads.retrying", comment: ""), "\(retry.done)", "\(retry.total)")
         }
+        switch job.status {
+        case "running": return NSLocalizedString("downloads.running", comment: "")
+        case "canceling": return NSLocalizedString("downloads.canceling", comment: "")
+        case "failed": return NSLocalizedString("downloads.failed", comment: "")
+        default: return NSLocalizedString("downloads.queued", comment: "")
+        }
+    }
+
+    private var failureText: String? {
+        guard job.status == "failed" else { return nil }
+        return job.reason ?? NSLocalizedString("downloads.failed_generic", comment: "")
     }
 
     private func change(_ action: String) {
         Task { _ = await model.change { try await $0.change(job, action) } }
+    }
+}
+
+/// Shows a failed job's masked diagnostic log with a copy button (Mac).
+struct MacDiagnosticsSheet: View {
+    let job: Job
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State private var diagnostics: Diagnostics?
+    @State private var copied = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("downloads.diagnostics_title").font(.headline)
+            if let reason = diagnostics?.reason ?? job.reason {
+                Text(reason).font(.callout)
+            }
+            ScrollView {
+                if let log = diagnostics?.log, !log.isEmpty {
+                    Text(log)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                } else if diagnostics != nil {
+                    Text("downloads.diagnostics_empty").foregroundStyle(Theme.secondary)
+                } else {
+                    ProgressView()
+                }
+            }
+            .frame(minWidth: 460, minHeight: 280)
+            HStack {
+                Spacer()
+                Button(copied ? "copied" : "downloads.copy") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(diagnostics?.log ?? "", forType: .string)
+                    copied = true
+                }
+                .disabled((diagnostics?.log ?? "").isEmpty)
+                Button("add.cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding()
+        // Older hosts lack the endpoint; fall back to an empty log, not a spinner.
+        .task { diagnostics = (try? await model.api?.diagnostics(job.id)) ?? Diagnostics(log: "", reason: nil) }
     }
 }
 

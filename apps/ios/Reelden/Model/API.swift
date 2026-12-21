@@ -24,6 +24,12 @@ struct Job: Decodable, Identifiable, Hashable {
         let updated_at: Int64
     }
 
+    /// How far a transiently-failed download has got through its retries.
+    struct Retry: Decodable, Hashable {
+        let done: Int
+        let total: Int
+    }
+
     let id: String
     let title: String
     let host: String
@@ -37,9 +43,15 @@ struct Job: Decodable, Identifiable, Hashable {
     /// "video" or "audio"; missing from hosts before audio downloads, where a
     /// nil kind is treated as video.
     var kind: String? = nil
+    /// Plain-language failure text from newer hosts (covers every failure cause);
+    /// nil on older hosts, where the UI shows a generic message instead.
+    var reason: String? = nil
+    /// Present only while a transient failure is being retried.
+    var retry: Retry? = nil
 
     var isDone: Bool { status == "done" }
     var isActive: Bool { ["queued", "running", "canceling"].contains(status) }
+    var isRetrying: Bool { retry != nil }
 }
 
 /// One playable file of a finished job (most jobs have exactly one).
@@ -104,6 +116,14 @@ enum Quality: String, CaseIterable, Identifiable {
 struct APIError: Error, Equatable {
     let code: String
     let status: Int
+}
+
+/// A failed job's diagnostic log and its plain-language reason, as returned by
+/// `/api/diagnostics/{id}`. Older hosts that lack the endpoint return nothing,
+/// which the caller treats as "no diagnostics".
+struct Diagnostics: Decodable {
+    let log: String
+    let reason: String?
 }
 
 struct API {
@@ -174,6 +194,13 @@ struct API {
     func change(_ job: Job, _ action: String) async throws {
         if host.isDemo { return await DemoBackend.shared.change(job.id, action) }
         try await send(request("/api/jobs/\(job.id)/\(action)", method: "POST", body: [:]))
+    }
+
+    /// The masked diagnostic log stored for a failed job (empty on older hosts
+    /// that don't keep one). Fetched on demand when the person opens diagnostics.
+    func diagnostics(_ jobId: String) async throws -> Diagnostics {
+        if host.isDemo { return Diagnostics(log: "", reason: nil) }
+        return try JSONDecoder().decode(Diagnostics.self, from: try await send(request("/api/diagnostics/\(jobId)")))
     }
 
     /// Creates "category/name"; returns the new folder's full name.

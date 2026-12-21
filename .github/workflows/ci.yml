@@ -35,3 +35,5 @@ jobs:
           node-version: 20
       - name: Glow preparing-ring reattach regression test
         run: node crates/engine/web/tests/glow-reattach.test.mjs
+      - name: Download failure reason/retry presentation test
+        run: node crates/engine/web/tests/failure-reason.test.mjs

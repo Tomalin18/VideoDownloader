@@ -45,6 +45,12 @@ const folderEditTitle = document.querySelector("#folder-edit-title");
 const renameFolderLabel = document.querySelector("#rename-folder-label");
 const saveFolderEdit = document.querySelector("#save-folder-edit");
 const deleteFolderButton = document.querySelector("#delete-folder");
+const diagnosticsDialog = document.querySelector("#diagnostics-dialog");
+const diagnosticsLog = document.querySelector("#diagnostics-log");
+const diagnosticsReason = document.querySelector("#diagnostics-reason");
+const diagnosticsFeedback = document.querySelector("#diagnostics-feedback");
+const copyDiagnostics = document.querySelector("#copy-diagnostics");
+const closeDiagnostics = document.querySelector("#close-diagnostics");
 let editing = null;
 const rows = new Map();
 // Remember the audio-only choice across sessions (like the watch-page quality),
@@ -332,6 +338,18 @@ function jobButton(job, action, label) {
   return button;
 }
 
+// Plain-language failure text for a job: the host's `reason` when present
+// (covers every category, including ones an older client's map lacks), else the
+// local code map for older hosts, else empty.
+function failureText(job, labels) {
+  return job.reason ?? labels[job.error] ?? "";
+}
+
+// "重試中 1/3" while a transient failure is being retried.
+function retryText(retry, labels) {
+  return labels.retrying.replace("{done}", retry.done).replace("{total}", retry.total);
+}
+
 function updateJob(job) {
   let row = rows.get(job.id);
   if (!row) {
@@ -383,14 +401,16 @@ function updateJob(job) {
   if (job.status === "done" && !thumbBox.querySelector("img") && !isAudio && job.playable?.[0]) thumbBox.append(thumb(job.id, 0));
   const error = row.querySelector(".error");
   error.hidden = !job.error;
-  error.textContent = labels[job.error] ?? "";
+  error.textContent = failureText(job, labels);
   const progress = row.querySelector("progress");
   progress.hidden = job.status !== "running";
   const current = job.progress;
   if (current?.percent == null) progress.removeAttribute("value");
   else progress.value = current.percent;
   let status = labels.status[job.status];
-  if (job.status === "running" && current) {
+  if (job.retry) {
+    status = retryText(job.retry, labels);
+  } else if (job.status === "running" && current) {
     if (current.percent === null) status = labels.progress_size.replace("{size}", megabytes.format(current.bytes / 1e6));
     else status = labels[current.estimated ? "progress_estimate" : "progress_exact"].replace("{percent}", current.percent);
   }
@@ -425,6 +445,13 @@ function updateJob(job) {
   } else {
     if (["queued", "running"].includes(job.status)) actions.append(jobButton(job, "cancel", "stop"));
     if (["canceled", "failed"].includes(job.status)) actions.append(jobButton(job, "retry", "retry"));
+    if (job.status === "failed") {
+      const diag = document.createElement("button");
+      diag.type = "button";
+      diag.textContent = labels.view_diagnostics;
+      diag.addEventListener("click", () => openDiagnostics(job.id));
+      actions.append(diag);
+    }
     if (job.status !== "saving") actions.append(jobButton(job, "remove", "remove"));
   }
   return row;
@@ -737,6 +764,32 @@ function openEdit(jobId) {
   editFeedback.textContent = "";
   editDialog.showModal();
 }
+
+// Fetches and shows the masked diagnostic log for a failed download, with a copy
+// button. The log never leaves the host unless the person copies it themselves.
+async function openDiagnostics(jobId) {
+  diagnosticsReason.textContent = "";
+  diagnosticsLog.textContent = "";
+  diagnosticsFeedback.textContent = "";
+  diagnosticsDialog.showModal();
+  try {
+    const result = await api(`/api/diagnostics/${jobId}`);
+    diagnosticsReason.textContent = result.reason ?? "";
+    diagnosticsLog.textContent = result.log?.trim() ? result.log : labels.diagnostics_empty;
+  } catch (error) {
+    diagnosticsLog.textContent = labels[error.message] ?? labels.connection;
+  }
+}
+
+copyDiagnostics.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(diagnosticsLog.textContent);
+    diagnosticsFeedback.textContent = labels.copied;
+  } catch {
+    diagnosticsFeedback.textContent = labels.copy_failed;
+  }
+});
+closeDiagnostics.addEventListener("click", () => diagnosticsDialog.close());
 
 async function busy(form, action, feedbackNode) {
   const buttons = form.querySelectorAll("button");

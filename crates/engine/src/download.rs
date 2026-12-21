@@ -3,6 +3,7 @@
 //! Output lines are passed to the caller unchanged; the engine parses
 //! `VIDEO_PROGRESS` lines, `已下載：<path>` results and error lines.
 
+use crate::diagnostics::Diagnostics;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -117,10 +118,12 @@ fn signal(pid: u32, _kill: bool) {
 }
 
 /// Runs one step, forwarding each output line; returns success and stdout lines.
-fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, merge: bool, on_line: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
+/// The command and its exit code are recorded in `diag` for the job's diagnostic log.
+fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, merge: bool, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
     if control.canceled() {
         return (false, Vec::new());
     }
+    diag.command(program, args);
     let mut command = Command::new(program);
     command.args(args).env("PATH", &tools.path).env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -138,6 +141,7 @@ fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, mer
         Ok(child) => child,
         Err(error) => {
             on_line(&format!("ERROR: {}: {error}", program.display()));
+            diag.note(format!("  無法啟動：{error}"));
             return (false, Vec::new());
         }
     };
@@ -170,7 +174,9 @@ fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, mer
         }
     }
     readers.into_iter().for_each(|reader| { let _ = reader.join(); });
-    let success = child.wait().map(|status| status.success()).unwrap_or(false);
+    let status = child.wait();
+    let success = status.as_ref().map(|s| s.success()).unwrap_or(false);
+    diag.exit(success, status.ok().and_then(|s| s.code()));
     *control.pid.lock().unwrap() = None;
     (success && !control.canceled(), stdout)
 }
@@ -241,9 +247,10 @@ fn needs_browser(lines: &[String]) -> bool {
 /// video before starting, the browser detector looks for the player's media URL.
 /// `name` (from [`chosen_name`]) replaces the video title in the file name.
 /// `audio` requests an audio-only download (m4a); see [`format_flags`].
-pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, control: &Control, on_line: &mut dyn FnMut(&str)) -> bool {
+pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, control: &Control, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> bool {
     if let Some(tool) = tools.missing() {
         on_line(&format!("ERROR: 缺少 {tool}"));
+        diag.note(format!("ERROR: 缺少 {tool}"));
         return false;
     }
     let Some(ytdlp) = tools.ytdlp() else { return false };
@@ -257,7 +264,7 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
     args.extend([marker.as_os_str().to_owned(), "--".into(), url.into()]);
     let mut seen = Vec::new();
-    let (success, _) = step(tools, &ytdlp, &args, control, true, &mut |line| {
+    let (success, _) = step(tools, &ytdlp, &args, control, true, diag, &mut |line| {
         seen.push(line.to_string());
         on_line(line);
     });
@@ -270,7 +277,7 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
         return false;
     };
     on_line("改用 Playwright 偵測影片來源。");
-    let (found, stdout) = step(tools, &tools.python, &[detector.into_os_string(), url.into()], control, false, on_line);
+    let (found, stdout) = step(tools, &tools.python, &[detector.into_os_string(), url.into()], control, false, diag, on_line);
     let Some(media) = stdout.iter().rev().find(|line| !line.trim().is_empty()).filter(|_| found) else {
         return false;
     };
@@ -280,7 +287,20 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     let mut args = options(directory, &template);
     args.extend(format_flags(audio).into_iter().map(OsString::from));
     args.extend(["--".into(), media.trim().into()]);
-    step(tools, &ytdlp, &args, control, true, on_line).0
+    step(tools, &ytdlp, &args, control, true, diag, on_line).0
+}
+
+/// First line of `<program> --version` (or ffmpeg's `-version`), for the log.
+/// Best-effort and quick; a missing or slow tool simply yields `None`.
+pub fn tool_version(program: &Path) -> Option<String> {
+    let arg = if program.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("ffmpeg") || n.contains("ffprobe")) {
+        "-version"
+    } else {
+        "--version"
+    };
+    let output = Command::new(program).arg(arg).stdin(Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines().next().map(|line| line.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]
@@ -363,7 +383,8 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/muxed.mp4");
         let out = dir.join("out");
         let control = Control::default();
-        let ok = download(&tools, &url, Some("clip"), &out, true, &control, &mut |_| {});
+        let mut diag = Diagnostics::new();
+        let ok = download(&tools, &url, Some("clip"), &out, true, &control, &mut diag, &mut |_| {});
         assert!(ok, "audio-only download of a muxed source should succeed");
         let produced: Vec<_> = std::fs::read_dir(&out)
             .unwrap()

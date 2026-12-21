@@ -3,12 +3,14 @@
 //! Runs inside the host app (macOS/Windows) or as the standalone `video-engine`
 //! service. Data files are compatible with the original Python engine.
 
+pub mod diagnostics;
 pub mod download;
 pub mod files;
 mod http;
 mod manage;
 pub mod media;
 mod net;
+pub mod retry;
 mod sync;
 pub mod push;
 pub mod supervisor;
@@ -94,6 +96,9 @@ struct Queue {
     processes: HashMap<String, Arc<Control>>,
     active: HashSet<String>,
     progress: HashMap<String, Value>,
+    /// Jobs currently retrying after a transient failure: job id → `{done, total}`,
+    /// surfaced to clients as "重試中 done/total". Cleared when the job settles.
+    retry: HashMap<String, Value>,
 }
 
 pub(crate) struct Engine {
@@ -109,6 +114,9 @@ pub(crate) struct Engine {
     trusted_proxy: Option<IpAddr>,
     tools: Tools,
     managed: tools::Manager,
+    /// Base backoff before each retry of a transiently-failed download. Defaults
+    /// to [`retry::BASE_DELAYS`]; shrunk by tests so the retry path runs fast.
+    retry_delays: Vec<Duration>,
     /// One lock guards the job table and in-memory queue state together.
     db: Mutex<Connection>,
     queue: Mutex<Queue>,
@@ -176,6 +184,12 @@ pub(crate) fn migrate_jobs(db: &Connection) -> rusqlite::Result<()> {
     let has_kind: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='kind'")?.exists([])?;
     if !has_kind {
         db.execute_batch("ALTER TABLE jobs ADD COLUMN kind TEXT NOT NULL DEFAULT 'video'")?;
+    }
+    // Masked, size-capped diagnostic log kept for a failed job and shown on demand.
+    // Nullable and ignored by older engines, so the table stays backward compatible.
+    let has_diagnostics: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='diagnostics'")?.exists([])?;
+    if !has_diagnostics {
+        db.execute_batch("ALTER TABLE jobs ADD COLUMN diagnostics TEXT")?;
     }
     Ok(())
 }
@@ -286,6 +300,7 @@ impl Engine {
             trusted_proxy: settings.trusted_proxy,
             tools,
             managed,
+            retry_delays: retry::BASE_DELAYS.to_vec(),
             db: Mutex::new(db),
             queue: Mutex::new(Queue::default()),
             devices: Mutex::new(devices),
@@ -298,6 +313,13 @@ impl Engine {
 
     fn unfiled(&self) -> String {
         self.layout.unfiled()
+    }
+
+    /// Plain-language failure text for a stored error code, from the bundled
+    /// locale. Clients prefer this; older clients fall back to the raw `error`
+    /// code, and this returns `None` for a code the locale does not cover.
+    pub(crate) fn reason_text(&self, code: &str) -> Option<String> {
+        self.locale.get(code).and_then(Value::as_str).map(str::to_string)
     }
 
     /// Finds a finished file (or a legacy library entry) inside the library.
@@ -431,12 +453,16 @@ impl Engine {
     fn run(self: &Arc<Self>, job_id: &str, url: &str, folder: Option<String>, name: Option<String>, audio: bool) {
         let directory = self.layout.root.join(job_id);
         let folder = folder.unwrap_or_else(|| self.unfiled().to_string());
-        let mut error = "download_failed";
+        let mut reason = "download_failed";
         let mut published: Option<Vec<String>> = None;
-        let mut files: Vec<String> = Vec::new();
+        let mut final_files: Vec<String> = Vec::new();
+        let total_retries = self.retry_delays.len();
+        let mut diag = diagnostics::Diagnostics::new();
+        diag.note(format!("Reelden 診斷 — 任務 {}", job_id.get(..8).unwrap_or(job_id)));
+        diag.note(format!("模式：{}", if audio { "只下載音訊" } else { "影片" }));
         'attempt: {
             if !net::parse_url(url).is_ok_and(|address| net::public_host(&address)) {
-                error = "invalid";
+                reason = "invalid";
                 break 'attempt;
             }
             let control = Arc::new(Control::default());
@@ -446,29 +472,81 @@ impl Engine {
                     break 'attempt;
                 }
                 if !self.layout.disk_ready() {
-                    error = "disk";
+                    reason = "disk";
                     break 'attempt;
                 }
                 self.queue.lock().unwrap().processes.insert(job_id.to_string(), control.clone());
             }
-            let mut errors: Vec<String> = Vec::new();
             let resolved_dir = files::resolve(&directory);
-            let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, &control, &mut |line| {
-                if let Some(current) = read_progress(line) {
-                    self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
-                } else if let Some(path) = line.strip_prefix("已下載：") {
-                    let path = Path::new(path);
-                    if files::resolve(path).parent() == Some(resolved_dir.as_path()) && path.is_file() {
-                        files.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
+
+            // One download attempt. The directory is reused across retries so
+            // yt-dlp resumes its partial fragments; files are recollected each
+            // time, so a retry never publishes or counts a file twice.
+            let attempt = |n: u32| -> retry::Step<&'static str> {
+                {
+                    let db = self.db.lock().unwrap();
+                    if self.status(&db, job_id).as_deref() != Some("running") || self.stopping.load(Ordering::SeqCst) {
+                        return retry::Step::Fatal("interrupted");
                     }
-                } else if line.contains("ERROR:") || line.contains("Playwright") || line.contains("加密媒體") {
-                    errors.push(line.chars().take(500).collect());
-                    let excess = errors.len().saturating_sub(12);
-                    errors.drain(..excess);
+                    if !self.layout.disk_ready() {
+                        reason = "disk";
+                        return retry::Step::Fatal("disk");
+                    }
                 }
-            });
-            if !(success && !files.is_empty()) {
-                error = failure_reason(&errors);
+                // A fresh attempt is actively downloading again: drop the retry badge.
+                self.queue.lock().unwrap().retry.remove(job_id);
+                diag.blank();
+                diag.note(format!("嘗試 {n}/{}", total_retries + 1));
+                let mut errors: Vec<String> = Vec::new();
+                let mut files: Vec<String> = Vec::new();
+                let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, &control, &mut diag, &mut |line| {
+                    if let Some(current) = read_progress(line) {
+                        self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
+                    } else if let Some(path) = line.strip_prefix("已下載：") {
+                        let path = Path::new(path);
+                        if files::resolve(path).parent() == Some(resolved_dir.as_path()) && path.is_file() {
+                            files.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
+                        }
+                    } else if line.contains("ERROR:") || line.contains("Playwright") || line.contains("加密媒體") {
+                        errors.push(line.chars().take(500).collect());
+                        let excess = errors.len().saturating_sub(12);
+                        errors.drain(..excess);
+                    }
+                });
+                if success && !files.is_empty() {
+                    final_files = files;
+                    return retry::Step::Done;
+                }
+                let failure = diagnostics::classify(&errors);
+                reason = failure.code;
+                diag.note(format!("  → {}（{}）", failure.code, if failure.retryable { "暫時，將重試" } else { "永久" }));
+                for line in &errors {
+                    diag.note(format!("  {line}"));
+                }
+                if failure.retryable {
+                    // Keep the badge visible through the backoff and the next attempt.
+                    self.queue.lock().unwrap().retry.insert(job_id.to_string(), json!({ "done": n, "total": total_retries }));
+                    retry::Step::Retry(failure.code)
+                } else {
+                    retry::Step::Fatal(failure.code)
+                }
+            };
+
+            // Interruptible backoff: a cancel or shutdown ends the wait at once.
+            let sleep = |dur: Duration| -> bool {
+                let deadline = std::time::Instant::now() + dur;
+                while std::time::Instant::now() < deadline {
+                    if control.canceled() || self.stopping.load(Ordering::SeqCst) {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                true
+            };
+            let delays: Vec<Duration> = (1..=total_retries as u32).map(|n| retry::schedule(n, &self.retry_delays)).collect();
+            let outcome = retry::run(&delays, sleep, attempt);
+            self.queue.lock().unwrap().retry.remove(job_id);
+            if outcome.failure.is_some() {
                 break 'attempt;
             }
             {
@@ -477,12 +555,12 @@ impl Engine {
                     break 'attempt;
                 }
                 if !self.layout.disk_ready() {
-                    error = "disk";
+                    reason = "disk";
                     break 'attempt;
                 }
                 let _ = db.execute("UPDATE jobs SET status='saving' WHERE id=?1", params![job_id]);
             }
-            published = files::publish_files(&self.layout, &directory, &files, &folder, url).ok();
+            published = files::publish_files(&self.layout, &directory, &final_files, &folder, url).ok();
         }
         let notice: Option<bool>;
         {
@@ -490,6 +568,7 @@ impl Engine {
             let mut queue = self.queue.lock().unwrap();
             queue.processes.remove(job_id);
             queue.progress.remove(job_id);
+            queue.retry.remove(job_id);
             let status = self.status(&db, job_id).unwrap_or_default();
             notice = if published.is_some() {
                 Some(true)
@@ -502,17 +581,34 @@ impl Engine {
                 let title = Path::new(&names[0]).file_stem().and_then(|s| s.to_str()).unwrap_or("");
                 let title = title.rsplit_once(" [").map_or(title, |(head, _)| head);
                 db.execute(
-                    "UPDATE jobs SET status='done', title=?1, files=?2, folder=?3, error=NULL WHERE id=?4",
+                    "UPDATE jobs SET status='done', title=?1, files=?2, folder=?3, error=NULL, diagnostics=NULL WHERE id=?4",
                     params![title, serde_json::to_string(names).unwrap_or_default(), folder, job_id],
                 )
             } else if status == "canceling" || status == "canceled" {
-                db.execute("UPDATE jobs SET status='canceled', error=NULL WHERE id=?1", params![job_id])
+                db.execute("UPDATE jobs SET status='canceled', error=NULL, diagnostics=NULL WHERE id=?1", params![job_id])
             } else if status == "removing" {
                 Ok(0)
             } else if self.stopping.load(Ordering::SeqCst) {
                 db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?1", params![job_id])
             } else {
-                db.execute("UPDATE jobs SET status='failed', error=?1 WHERE id=?2", params![error, job_id])
+                // Record the diagnostic log with the failure, with tool versions on top.
+                let mut header = Vec::new();
+                if let Some(path) = self.tools.ytdlp() {
+                    if let Some(v) = download::tool_version(&path) {
+                        header.push(format!("yt-dlp：{v}"));
+                    }
+                }
+                if let Some(path) = self.tools.find("ffmpeg").and_then(|p| download::tool_version(&p).map(|v| (p, v))) {
+                    header.push(format!("ffmpeg：{}", path.1));
+                }
+                if !header.is_empty() {
+                    header.push(String::new());
+                    diag.prepend(header);
+                }
+                db.execute(
+                    "UPDATE jobs SET status='failed', error=?1, diagnostics=?2 WHERE id=?3",
+                    params![reason, diag.render(), job_id],
+                )
             };
             queue.active.remove(job_id);
         }
@@ -522,7 +618,7 @@ impl Engine {
             let _ = std::thread::Builder::new().name("video-push".into()).spawn(move || engine.notify(&job_id, done));
         }
         if published.is_some() {
-            for name in &files {
+            for name in &final_files {
                 let _ = std::fs::remove_file(directory.join(name));
             }
             let _ = std::fs::remove_dir(&directory);
@@ -653,25 +749,6 @@ fn read_progress(line: &str) -> Option<Value> {
     }))
 }
 
-fn failure_reason(lines: &[String]) -> &'static str {
-    static PATTERNS: OnceLock<[Regex; 3]> = OnceLock::new();
-    let [protected, unavailable, unsupported] = PATTERNS.get_or_init(|| [
-        Regex::new(r"drm|加密媒體").unwrap(),
-        Regex::new(r"http(?: error)? [45]\d\d|cloudflare|captcha|log.?in").unwrap(),
-        Regex::new(r"unsupported url|no (?:video )?formats|未偵測到|unable to extract").unwrap(),
-    ]);
-    let output = lines.join("\n").to_lowercase();
-    if protected.is_match(&output) {
-        "protected"
-    } else if unavailable.is_match(&output) {
-        "unavailable"
-    } else if unsupported.is_match(&output) {
-        "unsupported"
-    } else {
-        "download_failed"
-    }
-}
-
 /// A running engine: HTTP server plus download workers.
 pub struct Instance {
     engine: Arc<Engine>,
@@ -775,10 +852,9 @@ mod tests {
         assert_eq!((estimate["percent"].as_u64(), estimate["estimated"].as_bool()), (Some(25), Some(true)));
         assert!(read_progress("VIDEO_PROGRESS 5 NA NA").unwrap()["percent"].is_null());
         assert!(read_progress("[download] 5%").is_none());
-        assert_eq!(failure_reason(&["ERROR: HTTP Error 403: Forbidden".into()]), "unavailable");
-        assert_eq!(failure_reason(&["ERROR: This video is DRM protected".into()]), "protected");
-        assert_eq!(failure_reason(&["ERROR: Unsupported URL: x".into()]), "unsupported");
-        assert_eq!(failure_reason(&[]), "download_failed");
+        // Failure classification now lives in `diagnostics::classify` (see its tests);
+        // a 403 is treated as the retryable, intermittent case rather than permanent.
+        assert_eq!(diagnostics::classify(&["ERROR: HTTP Error 403: Forbidden".into()]).code, "temporary");
     }
 
     #[test]
@@ -821,5 +897,212 @@ mod tests {
         assert!(!wants_audio(""));
         // Any unexpected/legacy value stays a normal video download.
         assert!(!wants_audio("AUDIO"));
+    }
+
+    #[test]
+    fn migration_adds_a_nullable_diagnostics_column() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        migrate_jobs(&db).unwrap();
+        let has: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='diagnostics'").unwrap().exists([]).unwrap();
+        assert!(has, "jobs should have a diagnostics column after migration");
+        // Nullable: a row inserted the old way (no diagnostics) still works.
+        db.execute("INSERT INTO jobs(id,url,title,host,status) VALUES('a','u','t','h','queued')", []).unwrap();
+        let d: Option<String> = db.query_row("SELECT diagnostics FROM jobs WHERE id='a'", [], |r| r.get(0)).unwrap();
+        assert!(d.is_none());
+    }
+
+    // ---- Offline end-to-end retry tests driven by a fake yt-dlp ----
+    //
+    // A shell stub stands in for yt-dlp so the whole `run()` path — retry on a
+    // transient 403, give up on a permanent error, publish exactly once, and the
+    // masked diagnostic log — is exercised without any network. Unix-only (the
+    // stub is a shell script); Windows coverage is the unit tests above.
+    #[cfg(unix)]
+    mod e2e {
+        use super::*;
+        use download::Tools;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Fixture {
+            engine: Arc<Engine>,
+            counter: PathBuf,
+            state: PathBuf,
+            library: PathBuf,
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.state);
+                let _ = std::fs::remove_dir_all(&self.library);
+            }
+        }
+
+        /// Writes `body` to an executable file at `path`.
+        fn script(path: &Path, body: &str) {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        /// Builds an engine whose yt-dlp is a stub that fails its first
+        /// `fail_times` real downloads, then (if `then_succeed`) produces a file.
+        /// `sleep_secs` is how long each real attempt lingers (so a cancel can land
+        /// mid-attempt). Retry backoff is shrunk to milliseconds so the test is fast.
+        fn fixture(fail_times: u32, then_succeed: bool, error_line: &str, sleep_secs: &str) -> Fixture {
+            let tag = video_core::devices::token(8);
+            let base = std::env::temp_dir().join(format!("reelden-e2e-{tag}"));
+            let state = base.join("state");
+            let library = base.join("library");
+            let bin = base.join("bin");
+            for dir in [&state, &library, &bin] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let counter = base.join("count");
+            // ffmpeg/ffprobe just need to exist for Tools::missing() to pass.
+            for tool in ["ffmpeg", "ffprobe"] {
+                script(&bin.join(tool), "#!/bin/sh\nexit 0\n");
+            }
+            let ytdlp = bin.join("yt-dlp");
+            let stub = format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in --version) echo 'yt-dlp 9.9.9 (fake)'; exit 0;; esac\n\
+                 C='{counter}'\n\
+                 n=$(cat \"$C\" 2>/dev/null || echo 0); n=$((n+1)); echo \"$n\" > \"$C\"\n\
+                 sleep {sleep_secs}\n\
+                 if [ \"$n\" -le {fail_times} ]; then echo '{error_line}' >&2; exit 1; fi\n\
+                 if [ '{succeed}' != '1' ]; then echo '{error_line}' >&2; exit 1; fi\n\
+                 out=''; prev=''\n\
+                 for a in \"$@\"; do if [ \"$prev\" = '--paths' ]; then out=\"$a\"; fi; prev=\"$a\"; done\n\
+                 printf 'fake-video' > \"$out/clip.mp4\"\n\
+                 echo \"已下載：$out/clip.mp4\"\n\
+                 exit 0\n",
+                counter = counter.display(),
+                fail_times = fail_times,
+                error_line = error_line,
+                succeed = if then_succeed { "1" } else { "0" },
+                sleep_secs = sleep_secs,
+            );
+            script(&ytdlp, &stub);
+
+            let settings = crate::Settings {
+                library: Some(library.clone()),
+                volume: library.clone(),
+                state: state.clone(),
+                bind: "127.0.0.1".parse().unwrap(),
+                port: 0,
+                peers: vec!["127.0.0.1".into()],
+                hosts: None,
+                public_url: None,
+                extra_origins: Vec::new(),
+                trusted_proxy: None,
+                detector: None,
+            };
+            let mut engine = Engine::open(&settings).unwrap();
+            // The stub's shell needs cat/sleep/printf, so keep the system bins on
+            // PATH; the fake ffmpeg/ffprobe in `bin` come first and win.
+            let mut dirs = vec![bin.clone()];
+            dirs.extend(["/bin", "/usr/bin"].map(PathBuf::from));
+            engine.tools = Tools {
+                ytdlp: Some(ytdlp),
+                python: PathBuf::from("python3"),
+                detector: None,
+                path: std::env::join_paths(&dirs).unwrap(),
+            };
+            engine.retry_delays = vec![Duration::from_millis(1); 3];
+            Fixture { engine: Arc::new(engine), counter, state, library }
+        }
+
+        fn insert_running_job(engine: &Engine, url: &str) -> String {
+            let id = video_core::devices::token(32);
+            engine.db.lock().unwrap().execute(
+                "INSERT INTO jobs(id,url,title,host,status,kind) VALUES(?1,?2,?3,'','running','video')",
+                params![id, url, url],
+            ).unwrap();
+            id
+        }
+
+        fn attempts(fx: &Fixture) -> u32 {
+            std::fs::read_to_string(&fx.counter).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+        }
+
+        fn job_row(engine: &Engine, id: &str) -> (String, Option<String>, Option<String>) {
+            engine.db.lock().unwrap().query_row(
+                "SELECT status,error,diagnostics FROM jobs WHERE id=?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).unwrap()
+        }
+
+        // A public IP literal: parse_url/public_host accept it without any DNS,
+        // and the stub — not the network — produces the result.
+        const URL: &str = "https://1.1.1.1/watch?v=dTESTvideoID";
+
+        #[test]
+        fn intermittent_403_is_retried_then_succeeds_without_duplicates() {
+            let fx = fixture(2, true, "ERROR: unable to download: HTTP Error 403: Forbidden", "0");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, error, diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "done", "a transient 403 should be retried until it succeeds (error={error:?}, attempts={}, diag={diag:?})", attempts(&fx));
+            assert!(error.is_none(), "a succeeded job has no error");
+            assert_eq!(attempts(&fx), 3, "two 403s then one success = three attempts");
+
+            // Published exactly once: one file in the library, none left in the job dir.
+            let folder = fx.engine.unfiled();
+            let dest = fx.engine.layout.safe_folder(&folder).unwrap();
+            let produced: Vec<_> = std::fs::read_dir(&dest).unwrap().filter_map(Result::ok)
+                .filter(|e| e.path().extension().map(|x| x == "mp4").unwrap_or(false)).collect();
+            assert_eq!(produced.len(), 1, "exactly one published file, no duplicates");
+            assert!(!fx.engine.layout.root.join(&id).exists(), "the temporary job dir is cleaned up");
+        }
+
+        #[test]
+        fn permanent_error_is_not_retried_and_records_a_masked_log() {
+            let fx = fixture(99, false, "ERROR: Video unavailable. This video has been removed by the uploader", "0");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, error, diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "failed");
+            assert_eq!(error.as_deref(), Some("removed"), "a removed video is permanent");
+            assert_eq!(attempts(&fx), 1, "a permanent error must not be retried");
+
+            let log = diag.expect("a failed job stores a diagnostic log");
+            assert!(log.contains("嘗試 1/4"), "log records the attempt: {log}");
+            assert!(log.contains("yt-dlp 9.9.9"), "log records the tool version: {log}");
+            assert!(log.contains("HTTP") || log.contains("removed") || log.contains("unavailable"), "log keeps the error summary: {log}");
+            // The home-directory user name is masked even though temp paths appear.
+            if let Some(home) = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).file_name().map(|n| n.to_string_lossy().into_owned())) {
+                if !home.is_empty() && home != "root" {
+                    assert!(!log.contains(&home), "home user name must be masked: {log}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_cancel_during_retry_stops_the_job() {
+            // Always-403 so it would keep retrying; each attempt lingers 0.2s so the
+            // canceller lands during the first attempt and must stop the whole job.
+            let fx = fixture(99, false, "ERROR: HTTP Error 403: Forbidden", "0.2");
+            let id = insert_running_job(&fx.engine, URL);
+            let engine = fx.engine.clone();
+            let job = id.clone();
+            // Cancel shortly after the run starts: set status and signal the control.
+            let canceller = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let control = {
+                    let db = engine.db.lock().unwrap();
+                    let _ = db.execute("UPDATE jobs SET status='canceling' WHERE id=?1", params![job]);
+                    engine.queue.lock().unwrap().processes.get(&job).cloned()
+                };
+                if let Some(control) = control {
+                    control.cancel();
+                }
+            });
+            fx.engine.run(&id, URL, None, None, false);
+            let _ = canceller.join();
+            let (status, _error, _diag) = job_row(&fx.engine, &id);
+            assert!(status == "canceled" || status == "canceling", "a cancel during retry settles as canceled, got {status}");
+        }
     }
 }
