@@ -42,14 +42,23 @@ HOW TO REVIEW WITHOUT A COMPUTER (Demo mode):
 2. A built-in sample library opens: Home (continue watching / recently added),
    Library (folders and categories) and Downloads (a sample item in progress).
 3. Tap any video to play it. Demo playback uses a sample clip bundled inside the
-   app that plays entirely on-device; Demo mode makes no network requests.
+   app that plays entirely on-device; Demo mode makes no network requests. The
+   seeded library also includes one finished audio-only item that plays a separate
+   bundled audio-only clip (no video track).
 4. Management works on the on-device sample library: rename/move/delete videos,
    create/rename/delete folders and categories, and add a link from the Downloads
    tab. Deleting a video removes it; renaming a folder moves its videos.
 5. Share Extension: while in Demo mode, open an app that can share a web link (e.g.
-   Safari), tap Share → Reelden, pick a folder, tap "加入下載" ("Add"). The link is
-   queued and really appears in the demo library when you return to the app. No
-   computer and no network are involved in Demo mode.
+   Safari), tap Share → Reelden, pick a folder (optionally "只下載音訊" / audio only),
+   tap "加入下載" ("Add"). The link appears in the demo library when you return to the
+   app. No computer and no network are involved in Demo mode.
+
+   Note on adding/sharing in Demo mode: a link added from the Downloads tab or the
+   share sheet (video or audio) is simulated as a queued download and stays queued —
+   it does not actually fetch or complete on-device (Demo.swift `add` creates a
+   `queued` job). The finished, playable samples — including the one audio-only item
+   — are the items pre-seeded in the library (Demo.swift `seed`), not the ones you
+   add during review.
 
 CONNECTION & PRIVACY:
 - Besides same-network / Tailscale direct connections, the host can be configured

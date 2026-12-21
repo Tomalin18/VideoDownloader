@@ -86,7 +86,10 @@ enum Palette {
         return hues[Int(hash % UInt32(hues.count))]
     }
 
-    /// The web poster gradient (app.css `.poster` art) in CSS `hsl()`.
+    /// A brand gradient in this item's poster hue. It shares the hue with the web
+    /// (same HUES/hueOf, see `hue(for:)`) and the poster's gradient style, but is a
+    /// simpler two-colour linear form, not the web's exact multi-layer gradient
+    /// (app.css `.poster-art` uses two radials plus a linear).
     static func gradient(for key: String) -> LinearGradient {
         let hue = Double(hue(for: key))
         return LinearGradient(colors: [Color(hslHue: hue, 0.38, 0.28),
@@ -96,8 +99,8 @@ enum Palette {
 }
 
 extension Color {
-    /// CSS `hsl()` so posters match the web (app.css) exactly; SwiftUI's own
-    /// `Color(hue:saturation:brightness:)` is HSB, not HSL.
+    /// A CSS `hsl()` colour (SwiftUI's own `Color(hue:saturation:brightness:)` is
+    /// HSB, not HSL), so a value written as a web `hsl()` renders the same here.
     init(hslHue h: Double, _ s: Double, _ l: Double) {
         let hue = (h.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360) / 60
         let c = (1 - abs(2 * l - 1)) * s
