@@ -201,13 +201,14 @@ App Store 5.2.3 禁止 App 從第三方來源下載媒體。App 內「加入網�
 
 引擎已改寫為 Rust 並內嵌於主機 App；yt-dlp／ffmpeg 內嵌與簽章放在 M6，避免在核心流程未驗證前投入打包成本。
 
-### 進度（2026-12-21）
+### 進度（2026-12-21，0.2.0）
 
 | 里程碑 | 已完成（含自動化或模擬器實測） | 尚待（需外部資源） |
 |---|---|---|
 | M0–M2、M5 | 全部 | 使用者實機驗收 |
 | M3 | Relay 伺服器與主機通道；每台主機獨立子網域；Pro 授權（Ed25519）即帳號；每月中繼用量計量與限額；直連優先（App 內自動測速，切到較快的 Tailscale／直連位址，一次性交接不需重新配對） | 部署 Relay：網域、wildcard 憑證、主機（`docs/RELAY.md`） |
 | M4 | Windows 交叉編譯並連結；CI 涵蓋 macOS／Windows／Linux；iPhone App（Tauri）：掃碼配對、Share Extension（分享選單 → 帶入下載表單）、切換主機，已在模擬器走完整流程；下載完成通知（Web Push，Chrome 經 FCM 實測送達） | Windows 實機驗收（Homebrew 的 Wine 已停用，需實機或 CI）；Apple 開發者帳號、TestFlight、原生 App 推播（APNs） |
+| M7 | iPhone 原生 App（SwiftUI）P0 全部：原生配對（掃描、貼上、Safari「用 App 開啟」）、多台電腦與連線狀態、首頁／片庫／搜尋、原生播放器（續播、進度回寫、自動下一集、子母畫面、AirPlay、倍速、背景播放、行動網路省流量）、App 內加入與佇列；Mac 與 iPhone 同一版本號（0.2.0），TestFlight 已上傳 | 使用者實機驗收；P1：APNs 推播、睡眠定時、手勢、離線下載、字幕；Android 原生版（Kotlin＋Media3）待排程 |
 | M6 | yt-dlp／ffmpeg 自動安裝與更新（SHA-256 驗證）；App 自動更新；簽章／公證發佈流程；Stripe 訂閱：付款連結、Webhook（簽章驗證、冪等）、取消／退款即停用、換機以授權碼恢復（`docs/RELEASE.md`、`docs/RELAY.md`） | Apple Developer ID、更新簽章金鑰、Stripe 帳號與產品設定 |
 
 ## 11. 成功指標
