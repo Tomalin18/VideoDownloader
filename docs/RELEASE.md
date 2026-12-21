@@ -36,3 +36,13 @@ cd apps/host
 cargo tauri build --bundles app            # 未簽章，自己測試用
 cargo tauri build --config tauri.release.conf.json   # 需先設定上表環境變數
 ```
+
+## iPhone App（TestFlight）
+
+版本號與主機 App 相同（工作區 `Cargo.toml`），組建號為 UTC 時間戳。
+
+```sh
+ASC_KEY_ID=<Key ID> ASC_ISSUER_ID=<Issuer ID> ASC_KEY_PATH=<AuthKey_xxx.p8 路徑> apps/ios/release.sh
+```
+
+需先在 Xcode 登入 Apple ID（發佈簽章用）。上傳後約 10 分鐘處理完成，內部測試群組會自動取得新版。TestFlight 預設不會自動更新，測試者需在 TestFlight App 按「更新」，或開啟該 App 的「自動更新」。

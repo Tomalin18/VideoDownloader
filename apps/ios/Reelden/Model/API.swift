@@ -1,0 +1,179 @@
+// The host's HTTP API (crates/engine/src/http.rs), signed in with the device cookie.
+
+import AVFoundation
+import Foundation
+
+struct JobList: Decodable {
+    let jobs: [Job]
+    let folders: [String]
+    let disk: Bool
+}
+
+struct Job: Decodable, Identifiable, Hashable {
+    struct Download: Decodable, Hashable {
+        let bytes: Int64?
+        let percent: Int?
+    }
+
+    struct Watched: Decodable, Hashable {
+        let seconds: Double
+        let duration: Double
+        let updated_at: Int64
+    }
+
+    let id: String
+    let title: String
+    let host: String
+    let status: String
+    let error: String?
+    let files: [String]
+    let folder: String
+    let progress: Download?
+    let variants: [[String]]?
+    let watched: [String: Watched]?
+
+    var isDone: Bool { status == "done" }
+    var isActive: Bool { ["queued", "running", "canceling"].contains(status) }
+}
+
+/// One playable file of a finished job (most jobs have exactly one).
+struct Video: Identifiable, Hashable {
+    let job: Job
+    let position: Int
+
+    var id: String { "\(job.id)/\(position)" }
+    var file: String { job.files[position] }
+    var title: String {
+        job.files.count > 1 ? (file as NSString).deletingPathExtension : job.title
+    }
+    var folder: String { job.folder }
+    var watched: Job.Watched? { job.watched?[String(position)] }
+    var variants: [String] { job.variants?[safe: position] ?? [] }
+
+    /// Seconds to resume from (nil when unwatched or practically finished).
+    var resume: Double? {
+        guard let watched, watched.seconds > 5 else { return nil }
+        if watched.duration > 0, watched.seconds / watched.duration >= 0.95 { return nil }
+        return watched.seconds
+    }
+
+    var isFinished: Bool {
+        guard let watched, watched.duration > 0 else { return false }
+        return watched.seconds / watched.duration >= 0.95
+    }
+
+    var fraction: Double? {
+        guard let watched, watched.duration > 0 else { return nil }
+        return min(1, watched.seconds / watched.duration)
+    }
+
+    /// AVPlayer plays MP4/MOV (H.264/HEVC/AAC). Other files play from the host's
+    /// compatible copy once it has been prepared.
+    var needsCompat: Bool {
+        !["mp4", "m4v", "mov"].contains((file as NSString).pathExtension.lowercased())
+    }
+
+    var isPlayable: Bool { !needsCompat || variants.contains("compat") }
+}
+
+enum Quality: String, CaseIterable, Identifiable {
+    /// Original file (or the compatible copy when the original can't play).
+    case original
+    /// The host's 720p copy, for cellular data.
+    case compact
+    var id: String { rawValue }
+}
+
+struct APIError: Error, Equatable {
+    let code: String
+    let status: Int
+}
+
+struct API {
+    let host: Host
+
+    private var session: URLSession { URLSession.shared }
+
+    func request(_ path: String, method: String = "GET", body: [String: Any]? = nil, timeout: TimeInterval = 15) -> URLRequest {
+        var request = URLRequest(url: URL(string: host.origin + path)!, timeoutInterval: timeout)
+        request.httpMethod = method
+        request.httpShouldHandleCookies = false
+        request.setValue("\(SharedStore.cookie)=\(host.token)", forHTTPHeaderField: "Cookie")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            // The host accepts writes only as same-origin JSON.
+            request.setValue(host.origin, forHTTPHeaderField: "Origin")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        return request
+    }
+
+    @discardableResult
+    func send(_ request: URLRequest) async throws -> Data {
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let code = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["error"] as? String
+            throw APIError(code: code ?? "http_\(status)", status: status)
+        }
+        return data
+    }
+
+    func jobs() async throws -> JobList {
+        try JSONDecoder().decode(JobList.self, from: try await send(request("/api/jobs")))
+    }
+
+    func folders() async throws -> FolderList {
+        try JSONDecoder().decode(FolderList.self, from: try await send(request("/api/folders")))
+    }
+
+    func add(url: String, folder: String, name: String?) async throws {
+        var body: [String: Any] = ["urls": url, "folder": folder]
+        if let name, !name.isEmpty { body["name"] = name }
+        try await send(request("/api/jobs", method: "POST", body: body))
+    }
+
+    func change(_ job: Job, _ action: String) async throws {
+        try await send(request("/api/jobs/\(job.id)/\(action)", method: "POST", body: [:]))
+    }
+
+    func addFolder(_ name: String) async throws {
+        try await send(request("/api/folders", method: "POST", body: ["folder": name]))
+    }
+
+    func saveProgress(_ video: Video, seconds: Double, duration: Double) async {
+        let body: [String: Any] = ["id": video.job.id, "position": video.position, "seconds": seconds, "duration": duration]
+        _ = try? await send(request("/api/progress", method: "POST", body: body))
+    }
+
+    func thumbnail(_ video: Video) -> URLRequest {
+        request("/thumb/\(video.job.id)/\(video.position)")
+    }
+
+    /// Player item for a video; AVPlayer sends the device cookie with every range request.
+    func asset(_ video: Video, quality: Quality) -> AVURLAsset {
+        var path = "/stream/\(video.job.id)/\(video.position)"
+        if quality == .compact, video.variants.contains("compact") {
+            path += "?q=compact"
+        } else if video.needsCompat {
+            path += "?q=compat"
+        }
+        let cookie = HTTPCookie(properties: [
+            .name: SharedStore.cookie, .value: host.token, .domain: host.url.host ?? "",
+            .path: "/", .secure: "TRUE",
+        ])
+        return AVURLAsset(url: URL(string: host.origin + path)!, options: [AVURLAssetHTTPCookiesKey: [cookie].compactMap { $0 }])
+    }
+}
+
+struct FolderList: Decodable {
+    let folders: [String]
+    let categories: [String]
+    let unfiled: String
+    let disk: Bool
+}
+
+extension Array {
+    subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
+}
