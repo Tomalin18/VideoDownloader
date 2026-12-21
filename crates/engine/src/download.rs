@@ -214,6 +214,18 @@ fn options(directory: &Path, template: &str) -> Vec<OsString> {
     .collect()
 }
 
+/// yt-dlp format selection. Audio-only prefers the AAC-in-m4a stream (which
+/// yt-dlp copies without re-encoding) and otherwise extracts the best audio to
+/// m4a, so every result plays in Safari and AVPlayer. Video mode adds nothing,
+/// keeping yt-dlp's default behaviour unchanged.
+fn format_flags(audio: bool) -> Vec<&'static str> {
+    if audio {
+        vec!["-f", "bestaudio[ext=m4a]/bestaudio", "-x", "--audio-format", "m4a", "--audio-quality", "0"]
+    } else {
+        Vec::new()
+    }
+}
+
 fn needs_browser(lines: &[String]) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
@@ -225,7 +237,8 @@ fn needs_browser(lines: &[String]) -> bool {
 /// Downloads `url` into `directory`. yt-dlp runs first; if it cannot find a
 /// video before starting, the browser detector looks for the player's media URL.
 /// `name` (from [`chosen_name`]) replaces the video title in the file name.
-pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, control: &Control, on_line: &mut dyn FnMut(&str)) -> bool {
+/// `audio` requests an audio-only download (m4a); see [`format_flags`].
+pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, control: &Control, on_line: &mut dyn FnMut(&str)) -> bool {
     if let Some(tool) = tools.missing() {
         on_line(&format!("ERROR: 缺少 {tool}"));
         return false;
@@ -237,6 +250,7 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
     let _ = std::fs::write(&marker, b"");
     let mut args = options(directory, &named(name, NAME_SUFFIX));
+    args.extend(format_flags(audio).into_iter().map(OsString::from));
     args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
     args.extend([marker.as_os_str().to_owned(), "--".into(), url.into()]);
     let mut seen = Vec::new();
@@ -261,6 +275,24 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     let digest = hex::encode(Sha256::digest(url.as_bytes()));
     let template = named(name, &format!("[browser-{}].%(ext)s", &digest[..16]));
     let mut args = options(directory, &template);
+    args.extend(format_flags(audio).into_iter().map(OsString::from));
     args.extend(["--".into(), media.trim().into()]);
     step(tools, &ytdlp, &args, control, true, on_line).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_only_selects_and_extracts_m4a() {
+        let audio = format_flags(true);
+        assert!(audio.contains(&"-x"), "audio mode must extract audio");
+        assert!(audio.windows(2).any(|w| w == ["--audio-format", "m4a"]), "audio mode must standardise on m4a");
+        assert!(
+            audio.windows(2).any(|w| w == ["-f", "bestaudio[ext=m4a]/bestaudio"]),
+            "audio mode must prefer the copyable m4a stream"
+        );
+        assert!(format_flags(false).is_empty(), "video mode adds no format/extract flags");
+    }
 }

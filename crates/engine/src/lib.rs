@@ -447,7 +447,7 @@ impl Engine {
             }
             let mut errors: Vec<String> = Vec::new();
             let resolved_dir = files::resolve(&directory);
-            let success = download::download(&self.tools, url, name.as_deref(), &directory, &control, &mut |line| {
+            let success = download::download(&self.tools, url, name.as_deref(), &directory, false, &control, &mut |line| {
                 if let Some(current) = read_progress(line) {
                     self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
                 } else if let Some(path) = line.strip_prefix("已下載：") {
