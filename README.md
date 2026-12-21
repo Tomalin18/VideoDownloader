@@ -18,6 +18,12 @@
 
 <h3 align="center"><a href="https://github.com/Tomalin18/VideoDownloader/releases/latest"><ins>下載 Reelden</ins></a> &nbsp;·&nbsp; <a href="docs/PRD.md"><ins>產品規劃 →</ins></a></h3>
 
+## 0.6.1 更新
+
+- YouTube 間歇性 403 會自動重試，下載失敗時提供更清楚的原因。
+- 可複製不含隱私的診斷；為保護隱私只保存已知格式的錯誤，其餘顯示「N 行未保存」。
+- iPhone 可直接切換已配對的主機。
+
 ## 功能
 
 <table>

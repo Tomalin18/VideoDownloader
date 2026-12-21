@@ -58,8 +58,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 0.6.0
-        CFBundleVersion: "202612211419"
+        CFBundleShortVersionString: 0.6.1
+        CFBundleVersion: "202612212353"
     entitlements:
       path: video-mobile_iOS/video-mobile_iOS.entitlements
       properties:
@@ -113,8 +113,8 @@ targets:
       path: ShareExtension/Info.plist
       properties:
         CFBundleDisplayName: Reelden
-        CFBundleShortVersionString: 0.6.0
-        CFBundleVersion: "202612211419"
+        CFBundleShortVersionString: 0.6.1
+        CFBundleVersion: "202612212353"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
