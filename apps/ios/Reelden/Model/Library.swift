@@ -14,6 +14,30 @@ enum Connection: Equatable {
     case offline
 }
 
+/// What VoiceOver should announce once a host switch settles. Pure, so it's unit
+/// testable. A result is announced only for the switch that's still current
+/// (`fresh` == same generation and still the current host); a stale switch
+/// (superseded by a later one) stays silent, and a still-connecting one waits.
+enum SwitchAnnouncement {
+    static func key(connection: Connection, fresh: Bool) -> String? {
+        guard fresh else { return nil }
+        switch connection {
+        case .ready: return "home.switched"
+        case .signedOut: return "home.switch_needs_pairing"
+        case .offline: return "home.switch_failed"
+        case .connecting, .unpaired: return nil
+        }
+    }
+
+    /// Whether a just-finished switch is still the one the user is waiting on: no
+    /// later switch has superseded it (same generation) and it is still the current
+    /// host. Pure, so the "announce only the current switch" rule is unit-testable
+    /// and a B→C race can't make B's stale result speak.
+    static func isCurrent(generation gen: Int, latest: Int, currentOrigin: String?, target: String) -> Bool {
+        gen == latest && currentOrigin == target
+    }
+}
+
 @Observable
 final class AppModel {
     let hosts = HostStore()
@@ -26,6 +50,9 @@ final class AppModel {
     private(set) var unfiled = ""
     /// Set by deep links and pairing pages; RootView shows the pairing flow.
     var pairingLink: String?
+    /// Selected bottom tab (0 home, 1 library, 2 downloads, 3 settings). Owned by
+    /// the model so the home host menu's "manage hosts" can jump to settings.
+    var tab = 0
 
     private var polling: Task<Void, Never>?
     /// Bumped whenever the current host changes. A `refresh()` captures it before
@@ -34,11 +61,26 @@ final class AppModel {
     private(set) var generation = 0
     var refreshToken: Int { generation }
 
+    #if DEBUG
+    /// Test seam: when set, `refresh()` fetches the job list through this instead of
+    /// the network, so a test can drive the real 401 / offline branches (and their
+    /// resulting connection state and switch announcement) deterministically. nil in
+    /// every production path.
+    var jobsOverride: (() async throws -> JobList)?
+    #endif
+
     init() {
         connection = hosts.current == nil ? .unpaired : .connecting
     }
 
     var api: API? { hosts.current.map(API.init) }
+
+    private func fetchJobs(_ api: API) async throws -> JobList {
+        #if DEBUG
+        if let jobsOverride { return try await jobsOverride() }
+        #endif
+        return try await api.jobs()
+    }
 
     // MARK: Refresh
 
@@ -49,8 +91,9 @@ final class AppModel {
             return
         }
         let token = generation
+        let host = hosts.current
         do {
-            let list = try await api.jobs()
+            let list = try await fetchJobs(api)
             guard token == generation else { return }
             var categories = categoryNames
             var unfiledFolder = unfiled
@@ -63,13 +106,25 @@ final class AppModel {
                 unfiledFolder = info.unfiled
             }
             ingest(list, categories: categories, unfiled: unfiledFolder, token: token)
+            mark(host, .ok)
         } catch let error as APIError where error.status == 401 {
             guard token == generation else { return }
             connection = .signedOut
+            mark(host, .needsPairing)
         } catch {
             guard token == generation else { return }
             if connection != .ready || jobs.isEmpty { connection = .offline }
+            mark(host, .offline)
         }
+    }
+
+    /// Records the reachability of the host a refresh was talking to, but only for
+    /// a real (non-demo) host that is still the current one, so a late response
+    /// from a host we've since switched away from can't mislabel the new host.
+    @MainActor
+    private func mark(_ host: Host?, _ status: HostStatus) {
+        guard let host, !host.isDemo, host.origin == hosts.current?.origin else { return }
+        hosts.mark(host.origin, status)
     }
 
     /// Applies a fetched list only if the current host hasn't changed since the
@@ -103,9 +158,14 @@ final class AppModel {
         polling = nil
     }
 
+    /// Switches to `host` and returns the generation this switch ran under, so a
+    /// caller can tell whether it's still the current switch before announcing a
+    /// result (a later switch bumps the generation and makes this one stale).
     @MainActor
-    func switchTo(_ host: Host) async {
+    @discardableResult
+    func switchTo(_ host: Host) async -> Int {
         generation += 1
+        let gen = generation
         hosts.select(host)
         jobs = []
         folders = []
@@ -113,6 +173,7 @@ final class AppModel {
         unfiled = ""
         connection = .connecting
         await refresh()
+        return gen
     }
 
     @MainActor

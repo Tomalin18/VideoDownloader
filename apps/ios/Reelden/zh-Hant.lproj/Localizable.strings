@@ -11,6 +11,18 @@
 "home.empty.title" = "片庫還是空的";
 "home.empty.body" = "在支援分享連結的 App 按「分享」→ Reelden，或在「下載」頁貼上網址，影片會存到你的電腦。";
 "home.see_all" = "全部";
+"home.manage_hosts" = "管理主機…";
+"home.host.current" = "目前主機 %@";
+"home.host.switch_hint" = "切換主機";
+"home.host.offline" = "目前連不上";
+"home.host.needs_pairing" = "需要重新配對";
+/* VoiceOver label joining a host name (%1) and its status (%2); a translation may change the separator or order. */
+"home.host.accessibility" = "%1$@，%2$@";
+"home.switching" = "已切換到 %@，載入中";
+"home.switched" = "%@ 已載入";
+"home.switch_failed" = "連不上 %@";
+"home.switch_needs_pairing" = "%@ 需要重新配對";
+"home.loading" = "載入中";
 
 /* Library */
 "library.search" = "搜尋片庫";
