@@ -6,6 +6,7 @@
 pub mod download;
 pub mod files;
 mod http;
+mod manage;
 pub mod media;
 mod net;
 pub mod push;
@@ -14,7 +15,7 @@ pub mod tools;
 
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -80,7 +81,7 @@ impl Settings {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 struct LibraryEntry {
     title: String,
     file: String,
@@ -215,6 +216,7 @@ impl Engine {
             )
         };
         setup().map_err(|_| engine_error("state_unwritable"))?;
+        let library = adopt_library(&db, &settings.state, library);
         let tools = Tools::detect(settings.detector.clone(), Some(&settings.state));
         let media = Media::searching(tools.path.clone(), &settings.state);
         let managed = tools::Manager::new(&settings.state, tools.path.clone());
@@ -545,6 +547,41 @@ impl Engine {
         let db = self.db.lock().unwrap();
         let _ = db.execute("UPDATE jobs SET status='queued', error=NULL WHERE status='running'", []);
     }
+}
+
+/// Moves entries of the old library list into the job table so they can be renamed, moved and deleted
+/// like any download. Entries that don't sit directly in their folder stay read-only.
+fn adopt_library(db: &Connection, state: &Path, library: Vec<(String, LibraryEntry)>) -> Vec<(String, LibraryEntry)> {
+    if library.is_empty() {
+        return library;
+    }
+    let mut kept = Vec::new();
+    let mut adopted = 0;
+    for (index, (key, entry)) in library.into_iter().enumerate() {
+        let name = entry.file.rsplit('/').next().unwrap_or("").to_string();
+        let direct = entry.folder.as_ref().is_some_and(|folder| entry.file == format!("{folder}/{name}"));
+        // Negative row ids keep these listed after every real download, as before.
+        let inserted = direct && db.execute(
+            "INSERT OR IGNORE INTO jobs(rowid,id,url,title,host,status,files,folder) VALUES(?1,?2,'',?3,'','done',?4,?5)",
+            params![-(index as i64) - 1, key, entry.title, serde_json::to_string(&[&name]).unwrap_or_default(), entry.folder],
+        ).is_ok();
+        if inserted {
+            adopted += 1;
+        } else {
+            kept.push((key, entry));
+        }
+    }
+    if adopted > 0 {
+        let path = state.join("library.json");
+        let _ = std::fs::copy(&path, state.join("library.json.adopted"));
+        let remaining: serde_json::Map<String, Value> = kept.iter()
+            .filter_map(|(key, entry)| serde_json::to_value(entry).ok().map(|v| (key.clone(), v)))
+            .collect();
+        if let Ok(bytes) = serde_json::to_vec_pretty(&remaining) {
+            let _ = std::fs::write(&path, bytes);
+        }
+    }
+    kept
 }
 
 fn read_progress(line: &str) -> Option<Value> {

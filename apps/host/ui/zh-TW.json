@@ -2,7 +2,8 @@
   "app": "Reelden",
   "tray": {
     "status": "狀態：{status}",
-    "open_web": "開啟片庫網頁",
+    "library": "開啟片庫",
+    "open_web": "在瀏覽器開啟片庫",
     "pair": "配對手機…",
     "devices": "裝置管理…",
     "setup": "設定…",
@@ -18,7 +19,11 @@
     "failed": "無法啟動",
     "stopped": "已停止"
   },
+  "library": {
+    "device_name": "這台電腦（Reelden）"
+  },
   "windows": {
+    "library": "Reelden",
     "setup": "設定",
     "pair": "配對手機",
     "devices": "裝置管理"
@@ -52,6 +57,7 @@
     "pair": "3. 配對手機",
     "pair_hint": "用手機相機掃描 QR Code，在這台電腦確認後即可使用。",
     "open_pair": "配對手機",
+    "open_library": "開啟片庫",
     "approve_link": "前往 Tailscale 啟用",
     "relay_hint": "建議：開啟連線服務，手機在任何網路都能直接連回這台電腦，不需要設定路由器或安裝 VPN。影片不會存放在雲端。",
     "enable_relay": "開啟連線服務",

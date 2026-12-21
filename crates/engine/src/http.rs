@@ -48,8 +48,10 @@ pub fn router(engine: Shared) -> Router {
         .route("/", get(index))
         .route("/api/labels", get(labels))
         .route("/api/jobs", get(list_jobs).post(add_jobs))
+        .route("/api/jobs/{job_id}", post(edit_job))
         .route("/api/jobs/{job_id}/{action}", post(change_job))
         .route("/api/folders", get(list_folders).post(add_folder))
+        .route("/api/folders/{action}", post(change_folder))
         .route("/files/{job_id}/{position}", get(download_file))
         .route("/watch/{job_id}/{position}", get(watch))
         .route("/stream/{job_id}/{position}", get(stream))
@@ -426,7 +428,62 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response()
 }
 
+fn outcome(result: crate::manage::Outcome) -> Response {
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err("missing") => error(StatusCode::NOT_FOUND, "missing"),
+        Err(code) if code.starts_with("invalid") => error(StatusCode::BAD_REQUEST, code),
+        Err(code) => error(StatusCode::CONFLICT, code),
+    }
+}
+
+/// Renames a finished video ({"name"}) and/or moves it to another folder ({"folder"}).
+async fn edit_job(State(engine): State<Shared>, Params(job_id): Params<String>, Payload(payload): Payload) -> Response {
+    let field = |key: &str| match payload.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(error(StatusCode::BAD_REQUEST, if key == "name" { "invalid_name" } else { "invalid_folder" })),
+    };
+    let (name, folder) = match (field("name"), field("folder")) {
+        (Ok(name), Ok(folder)) => (name, folder),
+        (Err(response), _) | (_, Err(response)) => return response,
+    };
+    if name.is_none() && folder.is_none() {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    }
+    let engine = engine.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        if let Some(folder) = folder {
+            engine.move_job(&job_id, &folder)?;
+        }
+        if let Some(name) = name {
+            engine.rename_job(&job_id, &name)?;
+        }
+        Ok(())
+    }).await.unwrap_or(Err("job_changed"));
+    outcome(result)
+}
+
+/// Renames ({"folder", "name"}) or deletes ({"folder"}) a folder.
+async fn change_folder(State(engine): State<Shared>, Params(action): Params<String>, Payload(payload): Payload) -> Response {
+    let Some(folder) = payload.get("folder").and_then(Value::as_str).map(str::to_string) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_folder");
+    };
+    let name = payload.get("name").and_then(Value::as_str).map(str::to_string);
+    let engine = engine.clone();
+    let result = match (action.as_str(), name) {
+        ("rename", Some(name)) => tokio::task::spawn_blocking(move || engine.rename_folder(&folder, &name)).await,
+        ("delete", _) => tokio::task::spawn_blocking(move || engine.delete_folder(&folder)).await,
+        _ => return error(StatusCode::NOT_FOUND, "missing"),
+    };
+    outcome(result.unwrap_or(Err("job_changed")))
+}
+
 async fn change_job(State(engine): State<Shared>, Params((job_id, action)): Params<(String, String)>) -> Response {
+    if action == "delete" {
+        let engine = engine.clone();
+        return outcome(tokio::task::spawn_blocking(move || engine.delete_job(&job_id)).await.unwrap_or(Err("job_changed")));
+    }
     let db = engine.db.lock().unwrap();
     let Some(status) = engine.status(&db, &job_id) else {
         return error(StatusCode::NOT_FOUND, "missing");

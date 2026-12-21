@@ -27,6 +27,30 @@
 "video.mark_unwatched" = "標記為未看";
 "video.preparing" = "電腦正在把這部影片轉成 iPhone 可播放的格式，請稍候。";
 
+/* Library management */
+"manage.rename" = "重新命名";
+"manage.rename_title" = "重新命名影片";
+"manage.name" = "名稱";
+"manage.move" = "搬移到…";
+"manage.move_title" = "搬移到資料夾";
+"manage.delete" = "刪除";
+"manage.delete_title %@" = "刪除「%@」？";
+"manage.delete_selected %lld" = "刪除 %lld 部影片？";
+"manage.delete_message" = "檔案會從電腦上刪除，無法復原。";
+"manage.save" = "儲存";
+"manage.cancel" = "取消";
+"manage.select" = "選取影片";
+"manage.selected %lld" = "已選 %lld 部";
+"manage.done" = "完成";
+"manage.failed" = "無法完成";
+"folder.new" = "新增資料夾";
+"folder.new_in %@" = "在「%@」新增資料夾";
+"folder.name" = "資料夾名稱";
+"folder.create" = "建立";
+"folder.rename" = "重新命名資料夾";
+"folder.delete" = "刪除資料夾";
+"folder.delete_title %@" = "刪除資料夾「%@」？";
+"folder.delete_message" = "只能刪除空的資料夾，裡面的影片請先搬走或刪除。";
 /* Player */
 "player.next" = "下一集";
 "player.next_in %lld" = "%lld 秒後播放下一集";
@@ -105,5 +129,17 @@
 "error.invalid_folder" = "請選擇有效的資料夾。";
 "error.disk" = "電腦上的影片硬碟沒有接上。";
 "error.too_many" = "一次最多加入 30 個網址。";
+"error.invalid_name" = "請輸入有效的名稱。";
+"error.missing" = "找不到這部影片，可能已被刪除。";
+"error.job_changed" = "狀態已更新，請再試一次。";
+"error.name_exists" = "同一個資料夾裡已經有這個名稱。";
+"error.folder_exists" = "這個資料夾名稱已存在。";
+"error.folder_failed" = "無法建立資料夾，請確認影片硬碟可寫入。";
+"error.folder_busy" = "這個資料夾有影片正在下載，完成後再試。";
+"error.folder_locked" = "預設資料夾不能更改。";
+"error.folder_not_empty" = "資料夾裡還有影片，請先搬走或刪除。";
+"error.rename_failed" = "無法重新命名，請確認影片硬碟可寫入。";
+"error.move_failed" = "無法搬移，請確認影片硬碟可寫入。";
+"error.delete_failed" = "無法刪除，請確認影片硬碟可寫入。";
 "error.offline" = "連不到你的電腦，請稍後再試。";
 "error.unknown" = "發生錯誤，請稍後再試。";

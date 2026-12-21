@@ -30,6 +30,17 @@ const folderName = document.querySelector("#folder-name");
 const folderCategory = document.querySelector("#folder-category");
 const folderFeedback = document.querySelector("#folder-feedback");
 const template = document.querySelector("#job-template");
+const editDialog = document.querySelector("#edit-dialog");
+const editVideo = document.querySelector("#edit-video");
+const editName = document.querySelector("#edit-name");
+const editFolder = document.querySelector("#edit-folder-select");
+const editFeedback = document.querySelector("#edit-feedback");
+const folderEditDialog = document.querySelector("#folder-edit-dialog");
+const renameFolder = document.querySelector("#rename-folder");
+const renameFolderName = document.querySelector("#rename-folder-name");
+const folderEditFeedback = document.querySelector("#folder-edit-feedback");
+const editFolderButton = document.querySelector("#edit-folder");
+let editing = null;
 const rows = new Map();
 // Inside the phone app: offer going back to its start page to pair another host.
 if (/\bVideoDownloaderApp\//.test(navigator.userAgent)) {
@@ -234,6 +245,12 @@ function updateJob(job) {
       link.download = filename;
       actions.append(link);
     });
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "btn small";
+    edit.textContent = labels.edit;
+    edit.addEventListener("click", () => openEdit(job.id));
+    actions.append(edit);
   } else {
     if (["queued", "running"].includes(job.status)) actions.append(jobButton(job, "cancel", "stop"));
     if (["canceled", "failed"].includes(job.status)) actions.append(jobButton(job, "retry", "retry"));
@@ -292,6 +309,9 @@ function renderFolders() {
   backCategory.hidden = !selected;
   backCategory.textContent = category ?? "";
   folderTitle.textContent = selected ? folderLabel(current) : category ?? "";
+  const path = selected && (byFolder.has(current) ? current : `${labels.categories.video}/${current}`);
+  editFolderButton.hidden = !selected || path === `${labels.categories.video}/${labels.unfiled}`;
+  editFolderButton.dataset.folder = path || "";
   categoryEmpty.hidden = true;
   if (selected) {
     renderRows(library, selected.sort((a, b) => orderTitles.compare(a.title, b.title)));
@@ -335,7 +355,7 @@ function renderFolders() {
 function renderRecent(jobs) {
   const items = jobs.filter(job => job.status === "done" && job.host).slice(0, 10);
   recentSection.hidden = items.length === 0;
-  const signature = JSON.stringify(items.map(job => [job.id, job.title, job.playable, finishedHere.has(job.id)]));
+  const signature = JSON.stringify(items.map(job => [job.id, job.title, job.folder, job.playable, finishedHere.has(job.id)]));
   if (signature === recentSignature) return;
   recentSignature = signature;
   recent.replaceChildren(...items.map(job => posterItem(job, 0, art => {
@@ -360,7 +380,7 @@ function renderContinue(jobs) {
   items.sort((a, b) => b.state.updated_at - a.state.updated_at);
   const shown = items.slice(0, 10);
   continueSection.hidden = shown.length === 0;
-  const signature = JSON.stringify(shown.map(item => [item.job.id, item.position, Math.round(item.ratio * 100)]));
+  const signature = JSON.stringify(shown.map(item => [item.job.id, item.job.title, item.job.folder, item.position, Math.round(item.ratio * 100)]));
   if (signature === continueSignature) return;
   continueSignature = signature;
   continueList.replaceChildren(...shown.map(item => {
@@ -397,6 +417,15 @@ function renderSearch() {
   renderRows(searchResults, matches);
 }
 
+function folderOptions(names) {
+  return Object.values(labels.categories).map(category => {
+    const group = document.createElement("optgroup");
+    group.label = category;
+    group.append(...names.filter(name => categoryFor(name) === category).map(name => new Option(folderLabel(name), name)));
+    return group;
+  }).filter(group => group.children.length > 0);
+}
+
 async function refresh() {
   const version = ++requestVersion;
   try {
@@ -414,13 +443,7 @@ async function refresh() {
     if (signature !== selectionSignature) {
       selectionSignature = signature;
       const previous = saveFolder.value;
-      const groups = Object.values(labels.categories).map(category => {
-        const group = document.createElement("optgroup");
-        group.label = category;
-        group.append(...names.filter(name => categoryFor(name) === category).map(name => new Option(folderLabel(name), name)));
-        return group;
-      }).filter(group => group.children.length > 0);
-      saveFolder.replaceChildren(...groups);
+      saveFolder.replaceChildren(...folderOptions(names));
       saveFolder.value = names.includes(previous) ? previous : `${labels.categories.video}/${labels.unfiled}`;
     }
     const active = jobs.filter(job => job.status !== "done");
@@ -493,6 +516,83 @@ createFolder.addEventListener("submit", async event => {
     folderFeedback.textContent = labels[error.message] ?? labels.connection;
   } finally {
     button.disabled = false;
+  }
+});
+
+// Renaming, moving and deleting finished videos, and renaming or deleting folders.
+function openEdit(jobId) {
+  const job = latest.jobs.find(item => item.id === jobId);
+  if (!job) return;
+  editing = job;
+  editName.value = job.title;
+  editFolder.replaceChildren(...folderOptions(latest.folders));
+  editFolder.value = job.folder;
+  editFeedback.textContent = "";
+  editDialog.showModal();
+}
+
+async function busy(form, action, feedbackNode) {
+  const buttons = form.querySelectorAll("button");
+  if ([...buttons].some(button => button.disabled)) return false;
+  buttons.forEach(button => { button.disabled = true; });
+  try {
+    await action();
+    await refresh();
+    return true;
+  } catch (error) {
+    feedbackNode.textContent = labels[error.message] ?? labels.connection;
+    return false;
+  } finally {
+    buttons.forEach(button => { button.disabled = false; });
+  }
+}
+
+editVideo.addEventListener("submit", async event => {
+  event.preventDefault();
+  const job = editing;
+  const body = {};
+  if (editName.value.trim() !== job.title) body.name = editName.value;
+  if (editFolder.value !== job.folder) body.folder = editFolder.value;
+  if (!Object.keys(body).length) return editDialog.close();
+  if (await busy(editVideo, () => api(`/api/jobs/${job.id}`, body), editFeedback)) editDialog.close();
+});
+document.querySelector("#close-edit").addEventListener("click", () => editDialog.close());
+document.querySelector("#delete-video").addEventListener("click", async () => {
+  const job = editing;
+  if (!confirm(labels.delete_video_confirm.replace("{name}", job.title))) return;
+  if (await busy(editVideo, () => api(`/api/jobs/${job.id}/delete`, {}), editFeedback)) {
+    rows.get(job.id)?.remove();
+    rows.delete(job.id);
+    editDialog.close();
+  }
+});
+
+editFolderButton.addEventListener("click", () => {
+  renameFolderName.value = folderLabel(editFolderButton.dataset.folder);
+  folderEditFeedback.textContent = "";
+  folderEditDialog.showModal();
+});
+document.querySelector("#close-folder-edit").addEventListener("click", () => folderEditDialog.close());
+renameFolder.addEventListener("submit", async event => {
+  event.preventDefault();
+  const folder = editFolderButton.dataset.folder;
+  const name = renameFolderName.value.trim();
+  const renamed = `${folder.split("/")[0]}/${name}`;
+  const done = await busy(renameFolder, () => api("/api/folders/rename", {folder, name}), folderEditFeedback);
+  if (!done) return;
+  folderEditDialog.close();
+  const url = new URL(location.href);
+  url.searchParams.set("folder", renamed);
+  history.replaceState({}, "", url);
+  folderSignature = "";
+  renderFolders();
+});
+document.querySelector("#delete-folder").addEventListener("click", async () => {
+  const folder = editFolderButton.dataset.folder;
+  if (!confirm(labels.delete_folder_confirm.replace("{name}", folderLabel(folder)))) return;
+  if (await busy(renameFolder, () => api("/api/folders/delete", {folder}), folderEditFeedback)) {
+    folderEditDialog.close();
+    openFolder(categoryFor(folder));
   }
 });
 

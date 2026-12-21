@@ -245,6 +245,7 @@ dialog form, .pairing-content { padding: 24px; margin: 0; }
 dialog h2 { font-size: 1.15rem; margin-bottom: 18px; }
 dialog label + select, dialog label + input { margin-bottom: 14px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+.dialog-actions .danger:first-child { margin-right: auto; }
 @keyframes rise { from { opacity: 0; transform: translateY(8px) scale(.98); } }
 
 /* ---------- Watch ---------- */

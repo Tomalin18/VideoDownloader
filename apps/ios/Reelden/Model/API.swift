@@ -138,8 +138,27 @@ struct API {
         try await send(request("/api/jobs/\(job.id)/\(action)", method: "POST", body: [:]))
     }
 
-    func addFolder(_ name: String) async throws {
-        try await send(request("/api/folders", method: "POST", body: ["folder": name]))
+    /// Creates "category/name"; returns the new folder's full name.
+    @discardableResult
+    func addFolder(_ name: String, category: String) async throws -> String {
+        let data = try await send(request("/api/folders", method: "POST", body: ["name": name, "category": category]))
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["folder"] as? String ?? "\(category)/\(name)"
+    }
+
+    func renameFolder(_ folder: String, to name: String) async throws {
+        try await send(request("/api/folders/rename", method: "POST", body: ["folder": folder, "name": name]))
+    }
+
+    func deleteFolder(_ folder: String) async throws {
+        try await send(request("/api/folders/delete", method: "POST", body: ["folder": folder]))
+    }
+
+    /// Renames a finished video and/or moves it to another folder.
+    func edit(_ job: Job, name: String? = nil, folder: String? = nil) async throws {
+        var body: [String: Any] = [:]
+        if let name { body["name"] = name }
+        if let folder { body["folder"] = folder }
+        try await send(request("/api/jobs/\(job.id)", method: "POST", body: body))
     }
 
     func saveProgress(_ video: Video, seconds: Double, duration: Double) async {

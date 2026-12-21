@@ -317,6 +317,9 @@ async fn revoke_device(host: State<'_, Host>, id: String) -> CommandResult<()> {
 
 #[tauri::command]
 fn open_window(app: AppHandle, kind: String) -> CommandResult<()> {
+    if kind == "library" {
+        return show_library(&app);
+    }
     show_window(&app, &kind)
 }
 
@@ -379,6 +382,65 @@ fn show_window(app: &AppHandle, kind: &str) -> CommandResult<()> {
     Ok(())
 }
 
+/// The library (the host's web app) in a window of its own, signed in as this computer.
+/// Without a remote address yet, setup comes first.
+fn show_library(app: &AppHandle) -> CommandResult<()> {
+    if let Some(window) = app.get_webview_window("library") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    let host = app.state::<Host>();
+    let (Ok(origin), true) = (host.public_url(), host.config().library.is_some()) else {
+        return show_window(app, "setup");
+    };
+    // Used only if this window isn't signed in yet: the pairing page claims it as an
+    // owner device named after this computer (crates/engine/web/static/pair.js).
+    let invitation = host.store()?.invite(&origin, None, Role::Owner)?;
+    let sign_in = serde_json::json!({ "invite": invitation.url, "name": label("library.device_name") });
+    let script = format!(
+        "if (location.origin === {origin}) window.__REELDEN_HOST__ = Object.freeze({sign_in});",
+        origin = Value::String(origin.clone()),
+    );
+    let start = format!("{origin}/").parse().map_err(|e| Error::with("public_url_invalid", e))?;
+    let opener = app.clone();
+    let home = origin.clone();
+    let window = WebviewWindowBuilder::new(app, "library", WebviewUrl::External(start))
+        .title(label("windows.library"))
+        .inner_size(1120.0, 780.0)
+        .min_inner_size(720.0, 520.0)
+        .initialization_script(&script)
+        // Other sites open in the browser, never inside the signed-in window.
+        .on_navigation(move |url| {
+            let inside = url.origin().ascii_serialization() == home;
+            if !inside && matches!(url.scheme(), "http" | "https") {
+                let _ = opener.opener().open_url(url.as_str(), None::<&str>);
+            }
+            inside
+        })
+        .build()
+        .map_err(|e| Error::with("unknown", e))?;
+    // A Dock icon and app switcher entry while the library is open; menu bar only otherwise.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+        let handle = app.clone();
+        window.on_window_event(move |event| {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            }
+        });
+    }
+    let _ = window.set_focus();
+    Ok(())
+}
+
+/// Opens the main window: the library once set up, otherwise setup.
+fn show_main(app: &AppHandle) {
+    let _ = show_library(app);
+}
+
 /// Lets this computer's browser in as an owner device and opens the library.
 fn open_library_web(app: &AppHandle) -> CommandResult<()> {
     let host = app.state::<Host>();
@@ -408,6 +470,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[
         &status,
         &PredefinedMenuItem::separator(app)?,
+        &MenuItem::with_id(app, "library", label("tray.library"), true, None::<&str>)?,
         &MenuItem::with_id(app, "open_web", label("tray.open_web"), true, None::<&str>)?,
         &MenuItem::with_id(app, "pair", label("tray.pair"), true, None::<&str>)?,
         &MenuItem::with_id(app, "devices", label("tray.devices"), true, None::<&str>)?,
@@ -424,6 +487,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip(label("app"))
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id().as_ref() {
+            "library" => show_main(app),
             "open_web" => { let _ = open_library_web(app); }
             "pair" | "devices" | "setup" => { let _ = show_window(app, event.id().as_ref()); }
             "restart" => app.state::<Host>().engine.restart(),
@@ -462,9 +526,7 @@ fn main() {
     // A separate VIDEO_STATE is a separate host (tests, second library), so only
     // the default instance is kept single.
     if std::env::var_os("VIDEO_STATE").is_none() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            let _ = show_window(app, "setup");
-        }));
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)));
     }
     if let Some((key, _)) = UPDATER {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().pubkey(key).build());
@@ -495,7 +557,10 @@ fn main() {
             // Installed copies start at login by default (PRD M1); once only, so turning it
             // off in the menu sticks. Test copies with their own VIDEO_STATE are left alone.
             let marker = app.state::<Host>().state.join(".autostart-default");
-            if !cfg!(debug_assertions) && std::env::var_os("VIDEO_STATE").is_none() && !marker.exists() {
+            let installed = !cfg!(debug_assertions) && std::env::var_os("VIDEO_STATE").is_none();
+            if !installed {
+                // Development and test copies never touch the installed app's login item.
+            } else if !marker.exists() {
                 let _ = app.autolaunch().enable();
                 let _ = std::fs::write(&marker, b"");
             } else if legacy_login_item() {
@@ -508,8 +573,10 @@ fn main() {
             build_tray(app.handle())?;
             // Opened by hand: show the window. Started at login: stay in the menu bar.
             let at_login = std::env::args().any(|arg| arg == HIDDEN_FLAG);
-            if !saved.is_complete() || !at_login {
+            if !saved.is_complete() {
                 let _ = show_window(app.handle(), "setup");
+            } else if !at_login {
+                show_main(app.handle());
             }
             tauri::async_runtime::spawn(renew_license(app.handle().clone()));
             if UPDATER.is_some() {
@@ -533,7 +600,7 @@ fn main() {
         RunEvent::Exit => app.state::<Host>().engine.shutdown(),
         // Opening the app again (Finder, Launchpad, Dock) brings its window back.
         #[cfg(target_os = "macos")]
-        RunEvent::Reopen { .. } => { let _ = show_window(app, "setup"); }
+        RunEvent::Reopen { .. } => show_main(app),
         _ => {}
     });
 }

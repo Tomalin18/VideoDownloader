@@ -7,8 +7,12 @@ let pairingLabels;
 let pairingState;
 let pollingPair = false;
 
+// The Mac app's library window brings its own owner invitation and device name
+// (apps/host/src/main.rs show_library) and signs itself in without asking.
+const hostWindow = window.__REELDEN_HOST__;
 // Fragments stay outside HTTP/access logs; remove the invitation before any API call.
-const incomingPairing = location.hash.slice(1);
+const incomingPairing = location.hash.slice(1)
+  || (hostWindow && !sessionStorage.getItem("video-pairing") ? hostWindow.invite.split("#")[1] ?? "" : "");
 const invitationLink = `${location.origin}/pair#${incomingPairing}`;
 history.replaceState(null, "", location.pathname);
 try {
@@ -102,8 +106,9 @@ async function startPairing() {
     if (!pairingState) return;
     if (pairingState.token) {
       pairForm.hidden = false;
-      document.querySelector("#device-name").value = pairingState.name ?? "";
+      document.querySelector("#device-name").value = pairingState.name ?? hostWindow?.name ?? "";
       pairFeedback.textContent = "";
+      if (hostWindow) pairForm.requestSubmit();
     } else await pollPairing();
   } catch {
     setTimeout(startPairing, 2500);
