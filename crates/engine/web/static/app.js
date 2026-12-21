@@ -3,6 +3,7 @@
 const form = document.querySelector("#submit");
 const submit = form.querySelector('button[type="submit"]');
 const input = document.querySelector("#urls");
+const audioOnly = document.querySelector("#audio-only");
 const feedback = document.querySelector("#feedback");
 const list = document.querySelector("#jobs");
 const transfers = document.querySelector("#transfers");
@@ -129,7 +130,8 @@ function initialOf(text) {
 
 const ICONS = {
   play: '<path d="M7 4.5v15l12-7.5z"/>',
-  save: '<path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/>'
+  save: '<path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/>',
+  music: '<path d="M9 18V6l10-2v12M9 18a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Zm10-2a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z"/>'
 };
 
 function icon(name, filled = false) {
@@ -167,7 +169,17 @@ function posterItem(job, position, extra) {
   const play = document.createElement("span");
   play.className = "poster-play";
   play.append(icon(playable ? "play" : "save", playable));
-  art.append(thumb(job.id, position), initial, play);
+  // Audio has no thumbnail; show the folder initial and an audio badge instead.
+  if (job.kind === "audio") {
+    art.classList.add("audio");
+    art.append(initial, play);
+    const badge = document.createElement("span");
+    badge.className = "badge-audio";
+    badge.append(icon("music"), document.createTextNode(labels.audio_badge ?? ""));
+    art.append(badge);
+  } else {
+    art.append(thumb(job.id, position), initial, play);
+  }
   extra?.(art);
   const title = document.createElement("span");
   title.className = "poster-title";
@@ -213,7 +225,8 @@ function updateJob(job) {
   row.querySelector("h3").textContent = job.title;
   const thumbBox = row.querySelector(".job-thumb");
   thumbBox.style.setProperty("--hue", hueOf(job.folder ?? job.title));
-  if (job.status === "done" && !thumbBox.firstChild && job.playable?.[0]) thumbBox.append(thumb(job.id, 0));
+  thumbBox.classList.toggle("audio", job.kind === "audio");
+  if (job.status === "done" && !thumbBox.firstChild && job.kind !== "audio" && job.playable?.[0]) thumbBox.append(thumb(job.id, 0));
   const error = row.querySelector(".error");
   error.hidden = !job.error;
   error.textContent = labels[job.error] ?? "";
@@ -519,8 +532,9 @@ form.addEventListener("submit", async event => {
   submitting = true;
   submit.disabled = true;
   try {
-    await api("/api/jobs", {urls: input.value, folder: saveFolder.value});
+    await api("/api/jobs", {urls: input.value, folder: saveFolder.value, audio: audioOnly.checked});
     input.value = "";
+    audioOnly.checked = false;
     feedback.textContent = "";
   } catch (error) {
     feedback.textContent = labels[error.message] ?? labels.connection;

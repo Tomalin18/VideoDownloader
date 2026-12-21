@@ -7,6 +7,8 @@ const quality = document.querySelector("#quality");
 const {job, position, src} = video.dataset;
 const variants = (video.dataset.variants || "").split(",").filter(Boolean);
 const original = video.dataset.original === "1";
+// Audio-only items have no picture; mark the page so the player shows art.
+document.body.classList.toggle("audio", video.dataset.kind === "audio");
 const QUALITY_KEY = "video-quality";
 let resumeAt = Number(video.dataset.resume) || 0;
 let requestedAt = 0;

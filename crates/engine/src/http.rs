@@ -647,6 +647,7 @@ async fn watch(State(engine): State<Shared>, Params((job_id, position)): Params<
         ("resume", format!("{resume:.1}")),
         ("variants", names.join(",")),
         ("original", if original { "1".into() } else { "0".into() }),
+        ("kind", if files::audio_type(&source).is_some() { "audio".into() } else { "video".into() }),
         ("next_link", next),
     ])
 }

@@ -34,6 +34,7 @@
         <div class="composer-bar">
           <div class="field"><label for="save-folder">{{ t.folder }}</label><select id="save-folder" disabled></select></div>
           <button id="new-folder" type="button" disabled aria-label="{{ t.new_folder }}"><svg class="icon plus" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="label-text">{{ t.new_folder }}</span></button>
+          <label class="audio-toggle"><input type="checkbox" id="audio-only"> {{ t.audio_only }}</label>
           <button type="submit" disabled>{{ t.add }}</button>
         </div>
         <p id="feedback" role="status"></p>
