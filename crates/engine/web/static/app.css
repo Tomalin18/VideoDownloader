@@ -294,7 +294,7 @@ dialog label + select, dialog label + input { margin-bottom: 14px; }
   .folders { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .watch-page { width: 100%; padding-top: 0; }
   .watch-page nav, .watch-page h1, .watch-meta { padding: 0 16px; }
-  .watch-page nav { padding-top: 12px; }
+  .watch-page nav { padding-top: calc(12px + env(safe-area-inset-top)); }
   .player { border-radius: 0; border-left: 0; border-right: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
