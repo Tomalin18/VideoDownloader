@@ -663,10 +663,16 @@ async fn stream(State(engine): State<Shared>, Extension(context): Extension<Cont
         Err(response) => return response,
     };
     if let Some(variant) = query.q.as_deref().and_then(Variant::parse) {
-        return match engine.media.variant_path(&source, variant).filter(|p| p.is_file()) {
-            Some(path) => media(engine, device_id(&context), path, "video/mp4", false, &headers).await,
-            None => error(StatusCode::NOT_FOUND, "missing"),
-        };
+        if let Some(path) = engine.media.variant_path(&source, variant).filter(|p| p.is_file()) {
+            return media(engine, device_id(&context), path, "video/mp4", false, &headers).await;
+        }
+        // Audio-only files never get transcoded variants, yet some clients (older
+        // iPhone builds) always request one; the original is already phone-friendly,
+        // so serve it instead of 404. Video keeps 404ing when its variant is absent.
+        if let Some(mime) = files::audio_type(&source) {
+            return media(engine, device_id(&context), source, mime, false, &headers).await;
+        }
+        return error(StatusCode::NOT_FOUND, "missing");
     }
     match files::media_type(&source) {
         Some(mime) => media(engine, device_id(&context), source, mime, false, &headers).await,
@@ -991,6 +997,101 @@ mod tests {
         assert_eq!(requested_kind(&json!({ "audio": false })), Ok("video"));
         assert_eq!(requested_kind(&json!({ "audio": null })), Ok("video"));
         assert_eq!(requested_kind(&json!({ "audio": "yes" })), Err(()));
+    }
+
+    /// Removes the throwaway dirs when the test ends (unlinking still-open files
+    /// is fine on the unix test hosts; best-effort elsewhere).
+    struct TempDirs {
+        state: PathBuf,
+        library: PathBuf,
+    }
+
+    impl Drop for TempDirs {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.state);
+            let _ = std::fs::remove_dir_all(&self.library);
+        }
+    }
+
+    /// Builds an engine over throwaway state/library dirs and plants one finished
+    /// job whose single file is `name` (written with `bytes`), returning the job id.
+    /// The file only needs the right extension: streaming checks the type by name.
+    /// The returned [`TempDirs`] cleans the dirs up when it is dropped.
+    fn engine_with_file(name: &str, kind: &str, bytes: &[u8]) -> (Shared, String, TempDirs) {
+        let tag = devices::token(8);
+        let state = std::env::temp_dir().join(format!("reelden-http-state-{tag}"));
+        let library = std::env::temp_dir().join(format!("reelden-http-lib-{tag}"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let settings = crate::Settings {
+            library: Some(library.clone()),
+            volume: library.clone(),
+            state: state.clone(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            peers: vec!["127.0.0.1".into()],
+            hosts: None,
+            public_url: None,
+            extra_origins: Vec::new(),
+            trusted_proxy: None,
+            detector: None,
+        };
+        let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
+        let folder = engine.unfiled();
+        let dir = engine.layout.safe_folder(&folder).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), bytes).unwrap();
+        let id = devices::token(16);
+        engine.db.lock().unwrap().execute(
+            "INSERT INTO jobs(id,url,title,host,status,folder,files,kind) VALUES(?1,'',?2,'','done',?3,?4,?5)",
+            params![id, name, folder, format!("[{:?}]", name), kind],
+        ).unwrap();
+        (engine, id, TempDirs { state, library })
+    }
+
+    fn context() -> Extension<Context> {
+        Extension(Context { device: None, origin: "https://127.0.0.1".into(), token: None })
+    }
+
+    /// P1-b: audio has no transcoded variants, so a `?q=compat` request (sent by
+    /// older iPhone builds that always ask by quality) must serve the original
+    /// m4a rather than 404.
+    #[tokio::test]
+    async fn audio_quality_request_serves_the_original() {
+        let (engine, id, _dirs) = engine_with_file("song.m4a", "audio", b"fake-m4a-bytes");
+        let response = stream(
+            State(engine), context(), Params((id, "0".into())),
+            Query(StreamQuery { q: Some("compat".into()) }), HeaderMap::new(),
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
+    }
+
+    /// Audio streaming must honour byte ranges so seeking works (206 Partial Content).
+    #[tokio::test]
+    async fn audio_stream_supports_range() {
+        let (engine, id, _dirs) = engine_with_file("song.m4a", "audio", b"0123456789");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        let response = stream(
+            State(engine), context(), Params((id, "0".into())),
+            Query(StreamQuery { q: None }), headers,
+        ).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4");
+        assert_eq!(response.headers().get(header::CONTENT_RANGE).unwrap(), "bytes 0-3/10");
+    }
+
+    /// The audio fallback must stay scoped to audio: a video whose compat copy is
+    /// not prepared still 404s on `?q=compat` (the client should check variants).
+    #[tokio::test]
+    async fn video_quality_request_without_variant_still_404s() {
+        let (engine, id, _dirs) = engine_with_file("clip.webm", "video", b"fake-webm-bytes");
+        let response = stream(
+            State(engine), context(), Params((id, "0".into())),
+            Query(StreamQuery { q: Some("compat".into()) }), HeaderMap::new(),
+        ).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
 
