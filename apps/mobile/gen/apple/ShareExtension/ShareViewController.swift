@@ -43,9 +43,12 @@ final class ShareViewController: UIViewController {
     private var folder: String?
     private var unfiled: String?
 
+    private let dim = UIView()
     private let card = UIView()
     private let titleLabel = UILabel()
     private let pageLabel = UILabel()
+    private let nameField = UITextField()
+    private var nameBox: UIView?
     private let linkLabel = UILabel()
     private let folderButton = UIButton(type: .system)
     private let hostButton = UIButton(type: .system)
@@ -53,9 +56,20 @@ final class ShareViewController: UIViewController {
     private let statusLabel = UILabel()
     private let spinner = UIActivityIndicatorView(style: .medium)
 
+    // A small card over the page being shared, instead of the system's full-height sheet.
+    override init(nibName: String?, bundle: Bundle?) {
+        super.init(nibName: nibName, bundle: bundle)
+        modalPresentationStyle = .overFullScreen
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        modalPresentationStyle = .overFullScreen
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = Palette.background
+        view.backgroundColor = .clear
         overrideUserInterfaceStyle = .dark
         build()
         hosts = (defaults?.array(forKey: "hosts") as? [[String: String]] ?? []).compactMap { entry in
@@ -69,26 +83,55 @@ final class ShareViewController: UIViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // A compact sheet: just the form, not a full-screen page.
-        if let sheet = sheetPresentationController ?? navigationController?.sheetPresentationController {
-            sheet.detents = [.custom { _ in 330 }]
-            sheet.prefersGrabberVisible = true
+        // The system still frames extensions as a full-height sheet; make that frame see-through
+        // so only the card shows over the page being shared.
+        var container = view.superview
+        while let current = container {
+            current.backgroundColor = .clear
+            current.layer.shadowOpacity = 0
+            container = current.superview
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        view.layoutIfNeeded()
+        card.transform = CGAffineTransform(translationX: 0, y: card.bounds.height)
+        UIView.animate(withDuration: 0.32, delay: 0, usingSpringWithDamping: 0.9, initialSpringVelocity: 0) {
+            self.dim.alpha = 1
+            self.card.transform = .identity
         }
     }
 
     // MARK: Layout
 
     private func build() {
+        dim.backgroundColor = UIColor.black.withAlphaComponent(0.25)
+        dim.alpha = 0
+        dim.frame = view.bounds
+        dim.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        dim.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(cancelTapped)))
+        view.addSubview(dim)
+
         card.backgroundColor = Palette.background
         card.layer.cornerRadius = 22
         card.layer.cornerCurve = .continuous
+        card.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         card.translatesAutoresizingMaskIntoConstraints = false
+        // Hidden until it slides up in viewDidAppear.
+        card.transform = CGAffineTransform(translationX: 0, y: 1000)
         view.addSubview(card)
+
+        let grabber = UIView()
+        grabber.backgroundColor = Palette.field
+        grabber.layer.cornerRadius = 2.5
+        grabber.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(grabber)
 
         let cancel = UIButton(type: .system)
         cancel.setTitle(text("cancel", "取消"), for: .normal)
         cancel.tintColor = Palette.secondary
-        cancel.addAction(UIAction { [weak self] _ in self?.close() }, for: .touchUpInside)
+        cancel.addAction(UIAction { [weak self] _ in self?.cancelTapped() }, for: .touchUpInside)
 
         titleLabel.text = text("title", "加入 Reelden")
         titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
@@ -109,6 +152,25 @@ final class ShareViewController: UIViewController {
         page.axis = .vertical
         page.spacing = 4
         let pageBox = boxed(page)
+
+        nameField.placeholder = text("name_placeholder", "檔名（留空則用影片標題）")
+        nameField.attributedPlaceholder = NSAttributedString(
+            string: nameField.placeholder ?? "", attributes: [.foregroundColor: Palette.secondary])
+        nameField.font = .systemFont(ofSize: 16)
+        nameField.textColor = .white
+        nameField.tintColor = Palette.accent
+        nameField.clearButtonMode = .whileEditing
+        nameField.returnKeyType = .done
+        nameField.autocorrectionType = .no
+        nameField.addAction(UIAction { [weak self] _ in self?.nameField.resignFirstResponder() }, for: .editingDidEndOnExit)
+        let nameIcon = UIImageView(image: UIImage(systemName: "character.cursor.ibeam"))
+        nameIcon.tintColor = .white
+        nameIcon.setContentHuggingPriority(.required, for: .horizontal)
+        let nameRow = UIStackView(arrangedSubviews: [nameIcon, nameField])
+        nameRow.spacing = 10
+        nameRow.alignment = .center
+        let nameBox = boxed(nameRow)
+        self.nameBox = nameBox
 
         style(menuButton: folderButton, symbol: "folder")
         style(menuButton: hostButton, symbol: "desktopcomputer")
@@ -135,10 +197,11 @@ final class ShareViewController: UIViewController {
         statusLabel.textColor = Palette.secondary
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
+        statusLabel.isHidden = true
         spinner.color = Palette.secondary
         spinner.hidesWhenStopped = true
 
-        let stack = UIStackView(arrangedSubviews: [header, pageBox, folderButton, hostButton, sendButton, statusLabel])
+        let stack = UIStackView(arrangedSubviews: [header, pageBox, nameBox, folderButton, hostButton, sendButton, statusLabel])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(18, after: header)
@@ -151,11 +214,16 @@ final class ShareViewController: UIViewController {
         NSLayoutConstraint.activate([
             card.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             card.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            card.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
+            card.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            grabber.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
+            grabber.centerXAnchor.constraint(equalTo: card.centerXAnchor),
+            grabber.widthAnchor.constraint(equalToConstant: 36),
+            grabber.heightAnchor.constraint(equalToConstant: 5),
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 20),
             stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 22),
+            // Follows the keyboard while the name is edited; the safe area otherwise.
+            stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -12),
             spinner.centerYAnchor.constraint(equalTo: sendButton.centerYAnchor),
             spinner.trailingAnchor.constraint(equalTo: sendButton.trailingAnchor, constant: -18),
         ])
@@ -206,6 +274,7 @@ final class ShareViewController: UIViewController {
         linkLabel.text = shared.absoluteString
         guard host != nil else {
             folderButton.isHidden = true
+            nameBox?.isHidden = true
             return fail(text("not_paired", "請先打開 Reelden App 連上你的電腦，之後就能在這裡直接加入下載。"))
         }
         updateHostMenu()
@@ -290,6 +359,7 @@ final class ShareViewController: UIViewController {
     @MainActor
     private func send() async {
         guard let host, let shared, let folder else { return }
+        nameField.resignFirstResponder()
         sendButton.isEnabled = false
         folderButton.isEnabled = false
         spinner.startAnimating()
@@ -297,7 +367,11 @@ final class ShareViewController: UIViewController {
         var request = request(host, path: "/api/jobs")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: ["urls": shared.absoluteString, "folder": folder])
+        var body = ["urls": shared.absoluteString, "folder": folder]
+        if let name = nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            body["name"] = name
+        }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         defer { spinner.stopAnimating() }
         do {
             let (_, response) = try await URLSession.shared.data(for: request)
@@ -343,8 +417,17 @@ final class ShareViewController: UIViewController {
         sendButton.isEnabled = false
     }
 
+    @objc private func cancelTapped() {
+        close()
+    }
+
     private func close() {
-        extensionContext?.completeRequest(returningItems: nil)
+        UIView.animate(withDuration: 0.22, animations: {
+            self.dim.alpha = 0
+            self.card.transform = CGAffineTransform(translationX: 0, y: self.card.bounds.height)
+        }, completion: { _ in
+            self.extensionContext?.completeRequest(returningItems: nil)
+        })
     }
 
     // MARK: Shared item

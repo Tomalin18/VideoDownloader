@@ -71,7 +71,7 @@ fn download_cli(args: &[String]) -> ExitCode {
             eprintln!("請提供有效的 HTTP 或 HTTPS 網址。");
             return ExitCode::from(2);
         }
-        ok &= download::download(&tools, &url, &directory, &control, &mut |line| println!("{line}"));
+        ok &= download::download(&tools, &url, None, &directory, &control, &mut |line| println!("{line}"));
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

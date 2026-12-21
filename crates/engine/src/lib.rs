@@ -182,6 +182,11 @@ impl Engine {
             if !has_folder {
                 db.execute_batch("ALTER TABLE jobs ADD COLUMN folder TEXT")?;
             }
+            // File name chosen when the download was added (otherwise the video title).
+            let has_name: bool = db.prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='name'")?.exists([])?;
+            if !has_name {
+                db.execute_batch("ALTER TABLE jobs ADD COLUMN name TEXT")?;
+            }
             db.execute_batch("CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY COLLATE NOCASE)")?;
             // Where each file was left off, shared by all devices ("continue watching").
             db.execute_batch(
@@ -349,27 +354,27 @@ impl Engine {
             }
             let job = {
                 let db = self.db.lock().unwrap();
-                let job: Option<(String, String, Option<String>)> = db
-                    .query_row("SELECT id,url,folder FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                let job: Option<(String, String, Option<String>, Option<String>)> = db
+                    .query_row("SELECT id,url,folder,name FROM jobs WHERE status='queued' ORDER BY rowid LIMIT 1", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
                     })
                     .optional()
                     .ok()
                     .flatten();
-                if let Some((id, _, _)) = &job {
+                if let Some((id, ..)) = &job {
                     let _ = db.execute("UPDATE jobs SET status='running' WHERE id=?1", params![id]);
                     self.queue.lock().unwrap().active.insert(id.clone());
                 }
                 job
             };
             match job {
-                Some((id, url, folder)) => self.run(&id, &url, folder),
+                Some((id, url, folder, name)) => self.run(&id, &url, folder, name),
                 None => std::thread::sleep(Duration::from_millis(500)),
             }
         }
     }
 
-    fn run(self: &Arc<Self>, job_id: &str, url: &str, folder: Option<String>) {
+    fn run(self: &Arc<Self>, job_id: &str, url: &str, folder: Option<String>, name: Option<String>) {
         let directory = self.layout.root.join(job_id);
         let folder = folder.unwrap_or_else(|| self.unfiled().to_string());
         let mut error = "download_failed";
@@ -394,7 +399,7 @@ impl Engine {
             }
             let mut errors: Vec<String> = Vec::new();
             let resolved_dir = files::resolve(&directory);
-            let success = download::download(&self.tools, url, &directory, &control, &mut |line| {
+            let success = download::download(&self.tools, url, name.as_deref(), &directory, &control, &mut |line| {
                 if let Some(current) = read_progress(line) {
                     self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
                 } else if let Some(path) = line.strip_prefix("已下載：") {
