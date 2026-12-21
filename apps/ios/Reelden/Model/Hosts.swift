@@ -9,7 +9,12 @@ import Observation
 enum SharedStore {
     static let group = "group.app.reelden.mobile"
     static let cookie = "__Host-video-device"
+    #if os(macOS)
+    // The Mac app has no share extension, and a "group." suite would need an App Group.
+    static var defaults: UserDefaults { .standard }
+    #else
     static var defaults: UserDefaults { UserDefaults(suiteName: group) ?? .standard }
+    #endif
 }
 
 struct Host: Codable, Hashable, Identifiable {

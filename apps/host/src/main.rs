@@ -382,19 +382,46 @@ fn show_window(app: &AppHandle, kind: &str) -> CommandResult<()> {
     Ok(())
 }
 
-/// The library (the host's web app) in a window of its own, signed in as this computer.
-/// Without a remote address yet, setup comes first.
+/// The native Mac library app shipped inside this bundle (Contents/Helpers), when it can run
+/// here (macOS 14+). Debug builds may point REELDEN_LIBRARY_APP at a local build.
+#[cfg(target_os = "macos")]
+fn native_library() -> Option<PathBuf> {
+    let bundled = std::env::current_exe().ok()?.parent()?.parent()?.join("Helpers/Reelden Library.app");
+    let local = cfg!(debug_assertions).then(|| std::env::var_os("REELDEN_LIBRARY_APP").map(PathBuf::from)).flatten();
+    let app = local.into_iter().chain([bundled]).find(|path| path.is_dir())?;
+    let version = std::process::Command::new("sw_vers").arg("-productVersion").output().ok()?;
+    let major: u32 = String::from_utf8_lossy(&version.stdout).split('.').next()?.trim().parse().ok()?;
+    (major >= 14).then_some(app)
+}
+
+/// The library in its own window, signed in as this computer: the native Mac app when
+/// available, otherwise the host's web app in a window. Without a remote address yet,
+/// setup comes first.
 fn show_library(app: &AppHandle) -> CommandResult<()> {
+    let host = app.state::<Host>();
+    let (Ok(origin), true) = (host.public_url(), host.config().library.is_some()) else {
+        return show_window(app, "setup");
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(native) = native_library() {
+        // The app ignores the invitation when it is already signed in to this computer.
+        let invitation = host.store()?.invite(&origin, None, Role::Owner)?;
+        let link = tauri::Url::parse_with_params(
+            "reelden-library://signin",
+            &[("link", invitation.url.as_str()), ("name", label("library.device_name").as_str())],
+        )
+        .map_err(|e| Error::with("unknown", e))?;
+        let opened = std::process::Command::new("open").arg("-a").arg(&native).arg(link.as_str()).status();
+        if opened.is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
+    }
     if let Some(window) = app.get_webview_window("library") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
         return Ok(());
     }
-    let host = app.state::<Host>();
-    let (Ok(origin), true) = (host.public_url(), host.config().library.is_some()) else {
-        return show_window(app, "setup");
-    };
     // Used only if this window isn't signed in yet: the pairing page claims it as an
     // owner device named after this computer (crates/engine/web/static/pair.js).
     let invitation = host.store()?.invite(&origin, None, Role::Owner)?;

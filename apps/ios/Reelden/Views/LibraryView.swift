@@ -92,22 +92,6 @@ struct FolderRow: View {
     }
 }
 
-/// Rename / delete entries for a folder's context menu (none for the default folder).
-struct FolderMenuItems: View {
-    @Environment(AppModel.self) private var model
-    let folder: String
-    @Binding var action: FolderAction?
-
-    var body: some View {
-        if model.isEditable(folder) {
-            Button { action = .rename(folder: folder) } label: { Label("folder.rename", systemImage: "pencil") }
-            Button(role: .destructive) { action = .delete(folder: folder) } label: {
-                Label("folder.delete", systemImage: "trash")
-            }
-        }
-    }
-}
-
 struct FolderView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
