@@ -1,8 +1,9 @@
 //! Library management: renaming, moving and deleting finished videos, and renaming or deleting folders.
 
 use crate::download::chosen_name;
+use crate::files::valid_title;
 use crate::media::Media;
-use crate::Engine;
+use crate::{load_taxonomy, Engine};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,18 @@ struct Finished {
 
 /// Statuses that may still write into a job's folder.
 const WRITING: &str = "'running','saving','canceling'";
+
+/// Whether a folder holds nothing but Finder metadata; if so, that metadata is removed.
+fn only_clutter(directory: &Path, names: &[std::ffi::OsString]) -> bool {
+    let clutter = |name: &std::ffi::OsString| name.to_str().is_some_and(|n| n == ".DS_Store" || n.starts_with("._"));
+    if !names.iter().all(clutter) {
+        return false;
+    }
+    for name in names {
+        let _ = fs::remove_file(directory.join(name));
+    }
+    true
+}
 
 fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
@@ -145,7 +158,7 @@ impl Engine {
         }
         let folder = self.registered(db, folder).ok_or("missing")?;
         let Some((category, _)) = folder.split_once('/') else { return Err("folder_locked") };
-        if folder.eq_ignore_ascii_case(self.unfiled()) {
+        if folder.eq_ignore_ascii_case(&self.unfiled()) {
             return Err("folder_locked");
         }
         let busy = db
@@ -210,13 +223,154 @@ impl Engine {
         let directory = self.layout.safe_folder(&folder).ok_or("invalid_folder")?;
         if let Ok(entries) = fs::read_dir(&directory) {
             let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
-            if names.iter().any(|name| name != ".DS_Store") {
+            if !only_clutter(&directory, &names) {
                 return Err("folder_not_empty");
             }
-            let _ = fs::remove_file(directory.join(".DS_Store"));
             fs::remove_dir(&directory).map_err(|_| "delete_failed")?;
         }
         db.execute("DELETE FROM folders WHERE name=?1", params![folder]).map_err(|_| "delete_failed")?;
+        Ok(())
+    }
+
+    fn reload_taxonomy(&self, db: &Connection) {
+        if let Ok(taxonomy) = load_taxonomy(db) {
+            self.layout.set_taxonomy(taxonomy);
+        }
+    }
+
+    /// Stored spelling of a category.
+    fn category(&self, category: &str) -> Option<String> {
+        self.layout.categories().into_iter().find(|c| c.to_lowercase() == category.to_lowercase())
+    }
+
+    /// Whether some folder already uses `name` as its title (folder titles can't repeat a category).
+    pub(crate) fn folder_titled(&self, db: &Connection, name: &str) -> bool {
+        let lowered = name.to_lowercase();
+        db.prepare("SELECT name FROM folders")
+            .and_then(|mut s| s.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>())
+            .unwrap_or_default()
+            .iter()
+            .any(|folder| folder.split_once('/').is_some_and(|(_, title)| title.to_lowercase() == lowered))
+    }
+
+    /// Adds a category and its folder on disk.
+    pub(crate) fn add_category(&self, name: &str) -> Outcome {
+        let name = name.trim();
+        if !valid_title(name) {
+            return Err("invalid_category");
+        }
+        if !self.layout.disk_ready() {
+            return Err("disk");
+        }
+        let db = self.db.lock().unwrap();
+        if self.category(name).is_some() || self.folder_titled(&db, name) {
+            return Err("category_exists");
+        }
+        let path = self.layout.videos.join(name);
+        if path.exists() && !path.is_dir() {
+            return Err("category_exists");
+        }
+        fs::create_dir_all(&path).map_err(|_| "folder_failed")?;
+        db.execute("INSERT OR IGNORE INTO categories(name) VALUES(?1)", params![name]).map_err(|_| "folder_failed")?;
+        self.reload_taxonomy(&db);
+        Ok(())
+    }
+
+    /// Renames a category on disk and in every folder, video and setting that names it.
+    pub(crate) fn rename_category(&self, category: &str, name: &str) -> Outcome {
+        let name = name.trim();
+        if !valid_title(name) {
+            return Err("invalid_category");
+        }
+        if !self.layout.disk_ready() {
+            return Err("disk");
+        }
+        let db = self.db.lock().unwrap();
+        let category = self.category(category).ok_or("missing")?;
+        if name == category {
+            return Ok(());
+        }
+        let same = name.to_lowercase() == category.to_lowercase();
+        if !same && (self.category(name).is_some() || self.folder_titled(&db, name)) {
+            return Err("category_exists");
+        }
+        let (source, target) = (self.layout.videos.join(&category), self.layout.videos.join(name));
+        if !same && target.exists() {
+            return Err("category_exists");
+        }
+        let prefix = format!("{category}/");
+        let busy = db
+            .prepare(&format!("SELECT 1 FROM jobs WHERE substr(folder,1,?2)=?1 AND status IN ({WRITING})"))
+            .and_then(|mut statement| statement.exists(params![prefix, prefix.chars().count()]))
+            .unwrap_or(true);
+        if busy {
+            return Err("folder_busy");
+        }
+        // Prepared versions are keyed by path, so note each file's key before the move.
+        let mut keys: Vec<(String, PathBuf)> = Vec::new();
+        for folder in fs::read_dir(&source).into_iter().flatten().flatten() {
+            for file in fs::read_dir(folder.path()).into_iter().flatten().flatten() {
+                if let (Some(key), Ok(relative)) = (Media::key(&real(&file.path())), file.path().strip_prefix(&source)) {
+                    keys.push((key, relative.to_path_buf()));
+                }
+            }
+        }
+        if source.exists() {
+            fs::rename(&source, &target).map_err(|_| "rename_failed")?;
+        } else {
+            fs::create_dir_all(&target).map_err(|_| "rename_failed")?;
+        }
+        for (key, relative) in keys {
+            self.media.carry(&key, &real(&target.join(relative)));
+        }
+        let length = prefix.chars().count();
+        let renamed = format!("{name}/");
+        let _ = db.execute("UPDATE categories SET name=?1 WHERE name=?2", params![name, category]);
+        let _ = db.execute(
+            "UPDATE folders SET name=?1 || substr(name,?3+1) WHERE substr(name,1,?3)=?2",
+            params![renamed, prefix, length],
+        );
+        let _ = db.execute(
+            "UPDATE jobs SET folder=?1 || substr(folder,?3+1) WHERE substr(folder,1,?3)=?2",
+            params![renamed, prefix, length],
+        );
+        let _ = db.execute(
+            "UPDATE meta SET value=?1 || substr(value,?3+1) WHERE key='unfiled' AND substr(value,1,?3)=?2",
+            params![renamed, prefix, length],
+        );
+        self.reload_taxonomy(&db);
+        Ok(())
+    }
+
+    /// Deletes a category that has no folders; the one holding the default folder stays.
+    pub(crate) fn delete_category(&self, category: &str) -> Outcome {
+        if !self.layout.disk_ready() {
+            return Err("disk");
+        }
+        let db = self.db.lock().unwrap();
+        let category = self.category(category).ok_or("missing")?;
+        if self.unfiled().split_once('/').is_some_and(|(c, _)| c == category) {
+            return Err("category_locked");
+        }
+        let prefix = format!("{category}/");
+        let used = db
+            .prepare("SELECT 1 FROM jobs WHERE substr(folder,1,?2)=?1 AND status != 'removing'")
+            .and_then(|mut statement| statement.exists(params![prefix, prefix.chars().count()]))
+            .unwrap_or(true);
+        if used {
+            return Err("category_not_empty");
+        }
+        let directory = self.layout.videos.join(&category);
+        if let Ok(entries) = fs::read_dir(&directory) {
+            let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+            if !only_clutter(&directory, &names) {
+                return Err("category_not_empty");
+            }
+            fs::remove_dir(&directory).map_err(|_| "delete_failed")?;
+        }
+        let _ = db.execute("DELETE FROM folders WHERE substr(name,1,?2)=?1", params![prefix, prefix.chars().count()]);
+        db.execute("DELETE FROM categories WHERE name=?1", params![category]).map_err(|_| "delete_failed")?;
+        self.reload_taxonomy(&db);
         Ok(())
     }
 }

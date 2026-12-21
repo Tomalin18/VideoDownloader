@@ -1,0 +1,276 @@
+//! Keeps the library in step with its folder on disk: categories, folders and videos
+//! added in Finder appear, and ones removed there disappear.
+
+use crate::files::{hidden_entry, valid_title};
+use crate::{load_taxonomy, Engine};
+use rusqlite::{params, Connection};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use unicode_normalization::UnicodeNormalization;
+use video_core::devices;
+
+/// File types picked up from the library folder.
+const VIDEO_EXTENSIONS: [&str; 14] =
+    ["mp4", "m4v", "webm", "mov", "ogv", "mkv", "avi", "wmv", "flv", "ts", "m2ts", "mpg", "mpeg", "3gp"];
+
+const INTERVAL: Duration = Duration::from_secs(10);
+
+/// What one pass saw on disk.
+#[derive(Default)]
+struct Snapshot {
+    /// Category directory names.
+    categories: Vec<String>,
+    /// `category/folder` → video files in it with their sizes.
+    folders: Vec<(String, String, Vec<(String, u64)>)>,
+}
+
+/// Changes seen once and waiting for a second pass to confirm them.
+#[derive(Default)]
+pub(crate) struct Pending {
+    /// New files with the size seen last time; a file is added once its size stops changing.
+    sizes: HashMap<PathBuf, u64>,
+    /// Things missing from disk last time (categories, folders and job ids).
+    missing: HashSet<String>,
+}
+
+/// Case- and Unicode-form-insensitive key for comparing names from disk with stored ones.
+fn key(text: &str) -> String {
+    text.nfc().collect::<String>().to_lowercase()
+}
+
+fn visible_entries(path: &Path) -> Vec<fs::DirEntry> {
+    let Ok(entries) = fs::read_dir(path) else { return Vec::new() };
+    entries.flatten().filter(|e| e.file_name().to_str().is_some_and(|n| !hidden_entry(n))).collect()
+}
+
+fn is_video(name: &str) -> bool {
+    Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_lowercase().as_str()))
+}
+
+impl Engine {
+    pub(crate) fn syncer(self: &Arc<Self>) {
+        let mut pending = Pending::default();
+        while !self.stopping.load(Ordering::SeqCst) {
+            self.sync_library(&mut pending);
+            let mut waited = Duration::ZERO;
+            while waited < INTERVAL && !self.stopping.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(200));
+                waited += Duration::from_millis(200);
+            }
+        }
+    }
+
+    /// Reads the library folder without holding the database lock.
+    fn snapshot(&self) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        for entry in visible_entries(&self.layout.videos) {
+            let Some(category) = entry.file_name().to_str().map(str::to_string) else { continue };
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) || !valid_title(&category) {
+                continue;
+            }
+            for folder in visible_entries(&entry.path()) {
+                let Some(name) = folder.file_name().to_str().map(str::to_string) else { continue };
+                if !folder.file_type().is_ok_and(|t| t.is_dir()) || !valid_title(&name) {
+                    continue;
+                }
+                let videos = visible_entries(&folder.path())
+                    .into_iter()
+                    .filter_map(|file| {
+                        let name = file.file_name().to_str()?.to_string();
+                        let metadata = file.metadata().ok()?;
+                        (metadata.is_file() && is_video(&name)).then_some((name, metadata.len()))
+                    })
+                    .collect();
+                snapshot.folders.push((category.clone(), name, videos));
+            }
+            snapshot.categories.push(category);
+        }
+        snapshot
+    }
+
+    /// One pass: adds what appeared on disk and drops what is gone for two passes in a row.
+    pub(crate) fn sync_library(&self, pending: &mut Pending) {
+        if !self.layout.disk_ready() {
+            return;
+        }
+        {
+            let db = self.db.lock().unwrap();
+            let created: bool = db.prepare("SELECT 1 FROM meta WHERE key='created'").and_then(|mut s| s.exists([])).unwrap_or(true);
+            if !created {
+                for category in self.layout.categories() {
+                    let _ = fs::create_dir_all(self.layout.videos.join(category));
+                }
+                let _ = db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('created','1')", []);
+            }
+        }
+        if let Some(unfiled) = self.layout.safe_folder(&self.unfiled()) {
+            let _ = fs::create_dir_all(unfiled);
+        }
+        let snapshot = self.snapshot();
+        let db = self.db.lock().unwrap();
+        if !self.layout.disk_ready() {
+            return;
+        }
+        let missing = std::mem::take(&mut pending.missing);
+        let confirmed = |item: &str, now: &mut HashSet<String>| {
+            now.insert(item.to_string());
+            missing.contains(item)
+        };
+        let mut now_missing = HashSet::new();
+
+        // Categories.
+        let stored = self.layout.categories();
+        let on_disk: HashMap<String, &String> = snapshot.categories.iter().map(|c| (key(c), c)).collect();
+        let unfiled = self.unfiled();
+        let unfiled_category = unfiled.split_once('/').map(|(c, _)| c.to_string()).unwrap_or_default();
+        let mut changed = false;
+        for category in &stored {
+            if !on_disk.contains_key(&key(category)) && key(category) != key(&unfiled_category)
+                && confirmed(&format!("category:{}", key(category)), &mut now_missing)
+            {
+                let _ = db.execute("DELETE FROM categories WHERE name=?1", params![category]);
+                changed = true;
+            }
+        }
+        let known: HashSet<String> = stored.iter().map(|c| key(c)).collect();
+        for category in &snapshot.categories {
+            if !known.contains(&key(category)) && !self.folder_titled(&db, category) {
+                let _ = db.execute("INSERT OR IGNORE INTO categories(name) VALUES(?1)", params![category]);
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(taxonomy) = load_taxonomy(&db) {
+                self.layout.set_taxonomy(taxonomy);
+            }
+        }
+        // Stored spelling of each category, by key.
+        let spelling: HashMap<String, String> = self.layout.categories().into_iter().map(|c| (key(&c), c)).collect();
+
+        // Folders.
+        let registered: Vec<String> = db
+            .prepare("SELECT name FROM folders")
+            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+            .unwrap_or_default();
+        let registered_keys: HashSet<String> = registered.iter().map(|f| key(f)).collect();
+        let disk_folders: HashSet<String> = snapshot.folders.iter().map(|(c, f, _)| key(&format!("{c}/{f}"))).collect();
+        for folder in &registered {
+            let folder_key = key(folder);
+            if disk_folders.contains(&folder_key) || folder_key == key(&unfiled) {
+                continue;
+            }
+            // Downloads still waiting for this folder recreate it instead.
+            if self.waiting_for(&db, folder) {
+                if let Some(path) = self.layout.safe_folder(folder) {
+                    let _ = fs::create_dir_all(path);
+                }
+                continue;
+            }
+            if confirmed(&format!("folder:{folder_key}"), &mut now_missing) {
+                let _ = db.execute("DELETE FROM folders WHERE name=?1", params![folder]);
+            }
+        }
+        let mut folder_names: HashMap<String, String> = registered.iter().map(|f| (key(f), f.clone())).collect();
+        for (category, folder, _) in &snapshot.folders {
+            let Some(category) = spelling.get(&key(category)) else { continue };
+            let name = format!("{category}/{folder}");
+            if registered_keys.contains(&key(&name)) || self.layout.safe_folder(&name).is_none() {
+                continue;
+            }
+            if db.execute("INSERT OR IGNORE INTO folders(name) VALUES(?1)", params![name]).is_ok() {
+                folder_names.insert(key(&name), name);
+            }
+        }
+
+        // Videos.
+        let mut known_files: HashSet<String> = HashSet::new();
+        let mut writing: HashSet<String> = HashSet::new();
+        let mut finished: Vec<(String, String, Vec<String>)> = Vec::new();
+        if let Ok(mut statement) = db.prepare("SELECT id,status,folder,files FROM jobs WHERE folder IS NOT NULL") {
+            let rows = statement.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            });
+            for (id, status, folder, files) in rows.into_iter().flatten().flatten() {
+                let files: Vec<String> = serde_json::from_str(&files).unwrap_or_default();
+                for name in &files {
+                    known_files.insert(key(&format!("{folder}/{name}")));
+                }
+                if matches!(status.as_str(), "running" | "saving" | "canceling") {
+                    writing.insert(key(&folder));
+                } else if status == "done" {
+                    finished.push((id, folder, files));
+                }
+            }
+        }
+        for (_, entry) in &self.library {
+            known_files.insert(key(&entry.file));
+        }
+        for (id, folder, files) in finished {
+            let Some(directory) = self.layout.safe_folder(&folder) else { continue };
+            let gone = !files.is_empty() && files.iter().all(|name| !directory.join(name).exists());
+            if gone && confirmed(&format!("job:{id}"), &mut now_missing) {
+                let _ = db.execute("DELETE FROM progress WHERE job_id=?1", params![id]);
+                let _ = db.execute("DELETE FROM playback WHERE job_id=?1", params![id]);
+                let _ = db.execute("DELETE FROM jobs WHERE id=?1", params![id]);
+            }
+        }
+        let mut sizes = HashMap::new();
+        for (category, folder, videos) in &snapshot.folders {
+            let folder_key = key(&format!("{category}/{folder}"));
+            let Some(folder) = folder_names.get(&folder_key) else { continue };
+            if writing.contains(&folder_key) {
+                continue;
+            }
+            let Some(directory) = self.layout.safe_folder(folder) else { continue };
+            let mut fresh: Vec<&(String, u64)> = videos
+                .iter()
+                .filter(|(name, _)| !known_files.contains(&key(&format!("{folder}/{name}"))))
+                .collect();
+            fresh.sort_by_key(|(name, _)| name.to_lowercase());
+            for (name, size) in fresh {
+                let path = directory.join(name);
+                if pending.sizes.get(&path) != Some(size) {
+                    sizes.insert(path, *size);
+                    continue;
+                }
+                if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == *size) {
+                    continue;
+                }
+                let title = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name).to_string();
+                let _ = db.execute(
+                    "INSERT INTO jobs(id,url,title,host,status,folder,files) VALUES(?1,'',?2,'','done',?3,?4)",
+                    params![devices::token(16), title, folder, serde_json::to_string(&[name]).unwrap_or_default()],
+                );
+            }
+        }
+        pending.sizes = sizes;
+        pending.missing = now_missing;
+    }
+
+    /// Whether downloads that have not finished yet are headed for `folder`.
+    fn waiting_for(&self, db: &Connection, folder: &str) -> bool {
+        db.prepare("SELECT 1 FROM jobs WHERE folder=?1 AND status NOT IN ('done','failed','canceled','removing')")
+            .and_then(|mut s| s.exists(params![folder]))
+            .unwrap_or(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decomposed_kana_match_composed() {
+        assert_eq!(key("ビデオ"), key("ヒ\u{3099}テ\u{3099}オ"));
+        assert_eq!(key("パン"), key("ハ\u{309A}ン"));
+        assert_eq!(key("がっこう"), key("か\u{3099}っこう"));
+        assert_eq!(key("ず"), key("す\u{3099}"));
+        assert_ne!(key("ハ\u{3099}"), key("パ"));
+        assert_eq!(key("Anime"), key("anime"));
+        assert_eq!(key("Cafe\u{301}"), key("Café"));
+    }
+}

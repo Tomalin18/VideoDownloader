@@ -6,6 +6,9 @@ import Foundation
 struct JobList: Decodable {
     let jobs: [Job]
     let folders: [String]
+    /// Missing from hosts before 0.5.0.
+    let categories: [String]?
+    let unfiled: String?
     let disk: Bool
 }
 
@@ -151,6 +154,18 @@ struct API {
 
     func deleteFolder(_ folder: String) async throws {
         try await send(request("/api/folders/delete", method: "POST", body: ["folder": folder]))
+    }
+
+    func addCategory(_ name: String) async throws {
+        try await send(request("/api/categories/add", method: "POST", body: ["name": name]))
+    }
+
+    func renameCategory(_ category: String, to name: String) async throws {
+        try await send(request("/api/categories/rename", method: "POST", body: ["category": category, "name": name]))
+    }
+
+    func deleteCategory(_ category: String) async throws {
+        try await send(request("/api/categories/delete", method: "POST", body: ["category": category]))
     }
 
     /// Renames a finished video and/or moves it to another folder.

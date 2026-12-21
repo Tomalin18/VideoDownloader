@@ -9,6 +9,7 @@ mod http;
 mod manage;
 pub mod media;
 mod net;
+mod sync;
 pub mod push;
 pub mod supervisor;
 pub mod tools;
@@ -130,6 +131,18 @@ pub(crate) struct Located {
     pub folder: String,
 }
 
+/// Categories and default folder of libraries made before categories could be changed.
+const LEGACY_CATEGORIES: [&str; 2] = ["アニメ", "ビデオ"];
+const LEGACY_UNFILED: &str = "未分類";
+
+/// Categories in the order they were added, and the default folder.
+pub(crate) fn load_taxonomy(db: &Connection) -> rusqlite::Result<files::Taxonomy> {
+    let mut statement = db.prepare("SELECT name FROM categories ORDER BY rowid")?;
+    let categories = statement.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    let unfiled = db.query_row("SELECT value FROM meta WHERE key='unfiled'", [], |r| r.get(0)).optional()?.unwrap_or_default();
+    Ok(files::Taxonomy { categories, unfiled })
+}
+
 fn engine_error(code: &str) -> String {
     code.to_string()
 }
@@ -137,11 +150,7 @@ fn engine_error(code: &str) -> String {
 impl Engine {
     fn open(settings: &Settings) -> Result<Self, String> {
         let locale: Value = serde_json::from_str(LOCALE).map_err(|_| engine_error("locale"))?;
-        let categories: Vec<String> = locale["categories"].as_object().map(|map| {
-            map.values().filter_map(|v| v.as_str().map(str::to_string)).collect()
-        }).unwrap_or_default();
-        let unfiled = format!("{}/{}", locale["categories"]["video"].as_str().unwrap_or(""), locale["unfiled"].as_str().unwrap_or(""));
-        let layout = Layout::new(settings.library.clone(), settings.volume.clone(), categories, unfiled.clone());
+        let layout = Layout::new(settings.library.clone(), settings.volume.clone(), Vec::new(), String::new());
         let public_url = settings.public_url.as_deref().map(video_core::devices::public_origin).transpose()
             .map_err(|_| engine_error("public_url_invalid"))?;
         if settings.trusted_proxy.is_some_and(|ip| !ip.is_loopback()) {
@@ -188,7 +197,28 @@ impl Engine {
             if !has_name {
                 db.execute_batch("ALTER TABLE jobs ADD COLUMN name TEXT")?;
             }
-            db.execute_batch("CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY COLLATE NOCASE)")?;
+            let existing: bool = db.prepare("SELECT 1 FROM sqlite_master WHERE name='folders'")?.exists([])?;
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS folders (name TEXT PRIMARY KEY COLLATE NOCASE);
+                 CREATE TABLE IF NOT EXISTS categories (name TEXT PRIMARY KEY COLLATE NOCASE);
+                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )?;
+            let unfiled: Option<String> = db.query_row("SELECT value FROM meta WHERE key='unfiled'", [], |r| r.get(0)).optional()?;
+            if unfiled.is_none() {
+                // Libraries from before custom categories keep their original ones.
+                let legacy = existing || layout.videos.join(LEGACY_CATEGORIES[1]).is_dir();
+                let names: Vec<String> = if legacy {
+                    LEGACY_CATEGORIES.iter().map(|c| c.to_string()).collect()
+                } else {
+                    ["anime", "video"].iter().filter_map(|key| locale["categories"][key].as_str().map(str::to_string)).collect()
+                };
+                for name in &names {
+                    db.execute("INSERT OR IGNORE INTO categories(name) VALUES(?1)", params![name])?;
+                }
+                let folder = if legacy { LEGACY_UNFILED.to_string() } else { locale["unfiled"].as_str().unwrap_or("").to_string() };
+                let unfiled = format!("{}/{folder}", names.last().map(String::as_str).unwrap_or(""));
+                db.execute("INSERT INTO meta(key,value) VALUES('unfiled',?1)", params![unfiled])?;
+            }
             // Where each file was left off, shared by all devices ("continue watching").
             db.execute_batch(
                 "CREATE TABLE IF NOT EXISTS progress (
@@ -204,6 +234,9 @@ impl Engine {
                     stalls INTEGER NOT NULL, stall_ms INTEGER NOT NULL, network TEXT, created_at INTEGER NOT NULL
                  );",
             )?;
+            let taxonomy = load_taxonomy(&db)?;
+            let unfiled = taxonomy.unfiled.clone();
+            layout.set_taxonomy(taxonomy);
             db.execute("INSERT OR IGNORE INTO folders(name) VALUES(?1)", params![unfiled])?;
             for (_, entry) in &library {
                 db.execute("INSERT OR IGNORE INTO folders(name) VALUES(?1)", params![entry.folder.as_deref().unwrap_or(&unfiled)])?;
@@ -244,8 +277,8 @@ impl Engine {
         })
     }
 
-    fn unfiled(&self) -> &str {
-        &self.layout.unfiled
+    fn unfiled(&self) -> String {
+        self.layout.unfiled()
     }
 
     /// Finds a finished file (or a legacy library entry) inside the library.
@@ -655,6 +688,8 @@ pub fn launch(settings: Settings) -> Result<Instance, String> {
     workers.push(std::thread::Builder::new().name("video-transcoder".into()).spawn(move || transcoder.transcoder()).unwrap());
     let remover = engine.clone();
     workers.push(std::thread::Builder::new().name("video-remover".into()).spawn(move || remover.remover()).unwrap());
+    let syncer = engine.clone();
+    workers.push(std::thread::Builder::new().name("video-sync".into()).spawn(move || syncer.syncer()).unwrap());
     // Not joined: a tool download may take minutes and must not delay shutdown.
     let maintainer = engine.clone();
     let _ = std::thread::Builder::new().name("video-tools".into()).spawn(move || {

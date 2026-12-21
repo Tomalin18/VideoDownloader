@@ -223,6 +223,9 @@ progress:indeterminate::-webkit-progress-bar { background: transparent; }
 .folder-card:hover { background: none; border: 0; }
 .folder-card .poster-art { aspect-ratio: 4 / 3; }
 .folder-card:hover .poster-art { transform: translateY(-3px); border-color: var(--line-strong); }
+.add-card .poster-art { background: none; border-style: dashed; color: var(--text-3); }
+.add-card:hover .poster-art { color: var(--accent); }
+.add-card .icon { width: 28px; height: 28px; }
 .folder-label { display: block; margin-top: 10px; font-weight: 600; font-size: .92rem; overflow-wrap: anywhere; }
 .folder-label small { display: block; color: var(--text-3); font-weight: 500; font-size: .78rem; margin-top: 2px; }
 #library .job { background: transparent; border-color: transparent; border-bottom-color: var(--line); border-radius: 0; padding: 14px 4px; }

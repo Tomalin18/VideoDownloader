@@ -21,7 +21,7 @@ final class AppModel {
     private(set) var jobs: [Job] = []
     private(set) var folders: [String] = []
     private(set) var diskReady = true
-    /// The host's categories and default folder (from /api/folders).
+    /// The host's categories and default folder.
     private(set) var categoryNames: [String] = []
     private(set) var unfiled = ""
     /// Set by deep links and pairing pages; RootView shows the pairing flow.
@@ -49,7 +49,10 @@ final class AppModel {
             folders = list.folders
             diskReady = list.disk
             connection = .ready
-            if categoryNames.isEmpty, let info = try? await api.folders() {
+            if let categories = list.categories, let unfiled = list.unfiled {
+                categoryNames = categories
+                self.unfiled = unfiled
+            } else if categoryNames.isEmpty, let info = try? await api.folders() {
                 categoryNames = info.categories
                 unfiled = info.unfiled
             }
@@ -131,6 +134,9 @@ final class AppModel {
         }
         return seen
     }
+
+    /// The category holding the default folder; it can't be deleted.
+    var unfiledCategory: String { unfiled.components(separatedBy: "/").first ?? "" }
 
     func folders(in category: String) -> [String] {
         folders.filter { $0 == category || $0.hasPrefix(category + "/") }
