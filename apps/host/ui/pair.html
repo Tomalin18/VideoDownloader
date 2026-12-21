@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head><meta charset="utf-8"><title></title><link rel="stylesheet" href="host.css"></head>
+<body>
+  <section class="center">
+    <h1 data-t="pair.scan"></h1>
+    <div id="qr" class="qr"></div>
+    <p id="expires" class="muted"></p>
+    <div class="row">
+      <span class="grow"></span>
+      <button id="copy" data-t="pair.copy"></button>
+      <button id="regenerate" data-t="pair.regenerate"></button>
+      <span class="grow"></span>
+    </div>
+  </section>
+  <section>
+    <h2 data-t="pair.requests"></h2>
+    <p id="empty" class="hint" data-t="pair.no_requests"></p>
+    <ul id="requests" class="list"></ul>
+  </section>
+  <p id="feedback" class="feedback" role="status"></p>
+  <script src="host.js"></script>
+  <script src="pair.js"></script>
+</body>
+</html>

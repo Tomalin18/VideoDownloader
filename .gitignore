@@ -6,3 +6,6 @@ __pycache__/
 .env.*
 !.env.example
 *.sqlite3*
+target/
+apps/host/gen/
+apps/mobile/gen/schemas/

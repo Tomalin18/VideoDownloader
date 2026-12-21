@@ -1,0 +1,951 @@
+//! HTTP API, pages and media streaming, with the same URLs and JSON as before
+//! so the existing web frontend works unchanged.
+
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, FromRequest, Path as Params, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use base64::Engine as _;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use regex::Regex;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Map, Value};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+use crate::media::Variant;
+use crate::{files, net, Engine};
+use video_core::devices::{self, Device, Role, COOKIE};
+
+type Shared = Arc<Engine>;
+
+const QUERY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+#[derive(Clone)]
+struct Context {
+    device: Option<Device>,
+    /// Origin this request arrived on (relay, Tailscale…), used for new invitations.
+    origin: String,
+    /// The device's own cookie value (for handing it to another address).
+    token: Option<String>,
+}
+
+/// Device cookie. `Lax` so opening the library from another app or site keeps the
+/// device signed in; cross-site POSTs are refused by the Origin check instead.
+fn device_cookie(token: &str, expires_at: i64) -> Option<HeaderValue> {
+    let age = (expires_at - devices::now()).max(0);
+    HeaderValue::from_str(&format!("{COOKIE}={token}; Max-Age={age}; Secure; HttpOnly; SameSite=Lax; Path=/")).ok()
+}
+
+pub fn router(engine: Shared) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/api/labels", get(labels))
+        .route("/api/jobs", get(list_jobs).post(add_jobs))
+        .route("/api/jobs/{job_id}/{action}", post(change_job))
+        .route("/api/folders", post(add_folder))
+        .route("/files/{job_id}/{position}", get(download_file))
+        .route("/watch/{job_id}/{position}", get(watch))
+        .route("/stream/{job_id}/{position}", get(stream))
+        .route("/pair", get(pair))
+        .route("/api/pairing/claim", post(claim_device))
+        .route("/api/pairing/status", post(pairing_status))
+        .route("/devices", get(device_settings))
+        .route("/api/devices", get(list_devices))
+        .route("/api/pairing/invitations", post(invite_device))
+        .route("/api/pairing/{invite_id}/{action}", post(decide_pairing))
+        .route("/api/devices/{device_id}/revoke", post(revoke_device))
+        .route("/static/{name}", get(static_file))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/thumb/{job_id}/{position}", get(thumbnail))
+        .route("/api/progress", post(save_progress))
+        .route("/api/origins", get(origins))
+        .route("/api/push", get(push_key).post(push_subscribe))
+        .route("/api/push/unsubscribe", post(push_unsubscribe))
+        .route("/sw.js", get(service_worker))
+        .route("/handoff/start", get(handoff_start))
+        .route("/handoff", get(handoff))
+        .fallback(|| async { error(StatusCode::NOT_FOUND, "missing") })
+        .layer(middleware::from_fn_with_state(engine.clone(), guard))
+        .with_state(engine)
+}
+
+fn error(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({ "error": code }))).into_response()
+}
+
+fn device_error(error: video_core::Error) -> Response {
+    let status = match error.code.as_str() {
+        "forbidden" => StatusCode::FORBIDDEN,
+        "missing" => StatusCode::NOT_FOUND,
+        "pairing_expired" => StatusCode::GONE,
+        "invalid_device_name" => StatusCode::BAD_REQUEST,
+        "device_store" | "state_unwritable" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::CONFLICT,
+    };
+    self::error(status, &error.code)
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_string())
+}
+
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        other => other,
+    }
+}
+
+/// Access control applied to every request, then common security headers.
+async fn guard(State(engine): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, mut request: Request, next: Next) -> Response {
+    let mut response = match admit(&engine, canonical(peer.ip()), &mut request) {
+        Ok(()) => next.run(request).await,
+        Err(response) => response,
+    };
+    let headers = response.headers_mut();
+    if !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if let Ok(csp) = HeaderValue::from_str(&engine.csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    response
+}
+
+fn admit(engine: &Engine, peer: IpAddr, request: &mut Request) -> Result<(), Response> {
+    let headers = request.headers();
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let name = net::host_name(&host).to_lowercase();
+    if host.is_empty() || !engine.hosts.iter().any(|allowed| allowed.eq_ignore_ascii_case(&name)) {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid"));
+    }
+    // Only the local HTTPS proxy may declare the original scheme.
+    let proxy = engine.trusted_proxy == Some(peer);
+    let secure = proxy
+        && headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("https"));
+    let origin = format!("{}://{}", if secure { "https" } else { "http" }, host);
+    let allowed = engine.networks.iter().any(|network| network.contains(peer));
+    if !allowed && !(proxy && secure && engine.origins.contains(&origin)) {
+        return Err(error(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    if !secure {
+        if let (Some(public), true) = (&engine.public_url, matches!(*request.method(), Method::GET | Method::HEAD)) {
+            let target = format!("{public}{}", request.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/"));
+            return Err((StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, target)]).into_response());
+        }
+        return Err(error(StatusCode::UPGRADE_REQUIRED, "https_required"));
+    }
+    if request.method() == Method::POST {
+        let json_body = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
+            .map(|v| v.split(';').next().unwrap_or("").trim().to_lowercase())
+            .is_some_and(|mime| mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json")));
+        let same_origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some(origin.as_str());
+        if !json_body || !same_origin {
+            return Err(error(StatusCode::FORBIDDEN, "forbidden"));
+        }
+    }
+    let token = cookie(headers, COOKIE);
+    let device = engine.devices.lock().unwrap().authenticate(token.as_deref());
+    let token = device.as_ref().and(token);
+    let path = request.uri().path();
+    let public = matches!(path, "/pair" | "/handoff" | "/sw.js" | "/api/labels" | "/api/pairing/claim" | "/api/pairing/status" | "/manifest.webmanifest")
+        || path.starts_with("/static/");
+    if !public && device.is_none() {
+        if path == "/" || path == "/devices" || path.starts_with("/watch/") {
+            return Err((StatusCode::FOUND, [(header::LOCATION, "/pair")]).into_response());
+        }
+        return Err(error(StatusCode::UNAUTHORIZED, "pairing_required"));
+    }
+    request.extensions_mut().insert(Context { device, origin, token });
+    Ok(())
+}
+
+/// JSON request body limited to 64 KB, like the original service.
+struct Payload(Value);
+
+impl<S: Send + Sync> FromRequest<S> for Payload {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, _: &S) -> Result<Self, Response> {
+        let bytes = axum::body::to_bytes(request.into_body(), 65536)
+            .await
+            .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "too_many"))?;
+        serde_json::from_slice(&bytes).map(Payload).map_err(|_| error(StatusCode::BAD_REQUEST, "invalid"))
+    }
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&#34;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Fills `{{ t.key }}` from the locale (escaped) and `{{ name }}` from `values`
+/// (already-safe HTML).
+fn render(engine: &Engine, template: &str, values: &[(&str, String)]) -> Response {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| Regex::new(r"\{\{ ([a-z_]+(?:\.[a-z_]+)?) \}\}").unwrap());
+    let html = pattern.replace_all(template, |captures: &regex::Captures| {
+        let key = &captures[1];
+        match key.strip_prefix("t.") {
+            Some(label) => escape(engine.locale[label].as_str().unwrap_or("")),
+            None => values.iter().find(|(name, _)| *name == key).map(|(_, v)| v.clone()).unwrap_or_default(),
+        }
+    });
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html.into_owned()).into_response()
+}
+
+fn owner(context: &Context) -> Result<&Device, Response> {
+    context.device.as_ref().filter(|d| d.role == "owner").ok_or_else(|| error(StatusCode::FORBIDDEN, "forbidden"))
+}
+
+async fn index(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
+    let owner_link = if context.device.as_ref().is_some_and(|d| d.role == "owner") {
+        format!(r#"<a class="btn small" href="/devices">{}</a>"#, escape(engine.locale["devices"].as_str().unwrap_or("")))
+    } else {
+        String::new()
+    };
+    let options: String = engine.layout.categories.iter().map(|c| format!("<option>{}</option>", escape(c))).collect();
+    let mut response = render(&engine, include_str!("../web/templates/index.html"), &[("owner_link", owner_link), ("category_options", options)]);
+    // Re-issue the cookie so devices paired before the SameSite change get the current attributes.
+    if let (Some(token), Some(device)) = (&context.token, &context.device) {
+        if let Some(value) = device_cookie(token, device.expires_at) {
+            response.headers_mut().insert(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+async fn labels(State(engine): State<Shared>) -> Response {
+    Json(engine.locale.clone()).into_response()
+}
+
+async fn list_jobs(State(engine): State<Shared>) -> Response {
+    let mut jobs = Vec::new();
+    let folders: Vec<String>;
+    let mut watched: std::collections::HashMap<String, Map<String, Value>> = std::collections::HashMap::new();
+    {
+        let db = engine.db.lock().unwrap();
+        let queue = engine.queue.lock().unwrap();
+        let mut statement = db
+            .prepare("SELECT id,title,host,status,error,files,folder FROM jobs WHERE status != 'removing' ORDER BY rowid DESC")
+            .unwrap();
+        let rows = statement.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?))
+        });
+        for (id, title, host, status, error, files, folder) in rows.into_iter().flatten().flatten() {
+            let files: Vec<String> = serde_json::from_str(&files).unwrap_or_default();
+            let asset = match (&folder, files.as_slice()) {
+                (Some(folder), [only]) => Value::String(format!("{folder}/{only}")),
+                _ => Value::Null,
+            };
+            jobs.push(json!({
+                "id": id, "title": title, "host": host, "status": status, "error": error,
+                "playable": files.iter().map(|f| files::playable(f)).collect::<Vec<_>>(),
+                "files": files, "folder": folder.unwrap_or_else(|| engine.unfiled().to_string()),
+                "asset": asset, "progress": queue.progress.get(&id).cloned(),
+            }));
+        }
+        let mut statement = db.prepare("SELECT name FROM folders ORDER BY name COLLATE NOCASE").unwrap();
+        folders = statement.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
+        let mut statement = db.prepare("SELECT job_id,position,seconds,duration,updated_at FROM progress").unwrap();
+        let rows = statement.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, i64>(4)?))
+        });
+        for (id, position, seconds, duration, updated) in rows.into_iter().flatten().flatten() {
+            watched.entry(id).or_insert_with(Map::new).insert(
+                position.to_string(),
+                json!({ "seconds": seconds, "duration": duration, "updated_at": updated }),
+            );
+        }
+    }
+    let mounted = engine.layout.disk_ready();
+    if mounted {
+        for (key, entry) in &engine.library {
+            if let Some(source) = engine.layout.archived_file(&entry.file) {
+                jobs.push(json!({
+                    "id": key, "title": entry.title, "host": "", "status": "done", "error": null, "progress": null,
+                    "files": [source.file_name().and_then(|n| n.to_str()).unwrap_or("")], "playable": [true],
+                    "folder": entry.folder.clone().unwrap_or_else(|| engine.unfiled().to_string()), "asset": entry.file,
+                }));
+            }
+        }
+    }
+    // Playback state and prepared versions for finished files.
+    for job in jobs.iter_mut().filter(|job| job["status"] == "done") {
+        let id = job["id"].as_str().unwrap_or("").to_string();
+        let count = job["files"].as_array().map_or(0, Vec::len);
+        let mut variants = Vec::new();
+        let mut playable = Vec::new();
+        for position in 0..count {
+            let ready = engine.locate(&id, position).map(|found| engine.media.ready(&found.path)).unwrap_or_default();
+            let original = job["playable"][position].as_bool().unwrap_or(false);
+            playable.push(original || ready.contains(&Variant::Compat));
+            variants.push(ready);
+        }
+        job["playable"] = json!(playable);
+        job["variants"] = json!(variants);
+        job["watched"] = watched.remove(&id).map(Value::Object).unwrap_or(Value::Null);
+    }
+    let space = engine.space().map(|(free, total)| json!({
+        "free": free, "total": total, "low": free < crate::LOW_FREE, "full": free < crate::MIN_FREE,
+    }));
+    Json(json!({ "jobs": jobs, "folders": folders, "disk": mounted, "space": space })).into_response()
+}
+
+async fn add_folder(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
+    let Some(payload) = payload.as_object() else {
+        return error(StatusCode::BAD_REQUEST, "invalid_folder");
+    };
+    let default = Value::String(engine.layout.categories.last().cloned().unwrap_or_default());
+    let category = payload.get("category").unwrap_or(&default);
+    let (Some(name), Some(category)) = (payload.get("name").and_then(Value::as_str), category.as_str()) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_folder");
+    };
+    if !engine.layout.categories.iter().any(|c| c == category) {
+        return error(StatusCode::BAD_REQUEST, "invalid_folder");
+    }
+    let folder = format!("{category}/{}", name.trim());
+    let Some(target) = engine.layout.safe_folder(&folder) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_folder");
+    };
+    if !engine.layout.disk_ready() {
+        return error(StatusCode::CONFLICT, "disk");
+    }
+    let db = engine.db.lock().unwrap();
+    let exists = db.query_row("SELECT 1 FROM folders WHERE name=?1", params![folder], |_| Ok(())).optional().ok().flatten().is_some();
+    if exists {
+        return error(StatusCode::CONFLICT, "folder_exists");
+    }
+    let created = target.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::create_dir(&target));
+    match created {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return error(StatusCode::CONFLICT, "folder_exists"),
+        Err(_) => return error(StatusCode::CONFLICT, "folder_failed"),
+    }
+    let _ = db.execute("INSERT INTO folders(name) VALUES(?1)", params![folder]);
+    (StatusCode::CREATED, Json(json!({ "folder": folder }))).into_response()
+}
+
+async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
+    let Some(text) = payload.get("urls").and_then(Value::as_str) else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let mut urls: Vec<&str> = Vec::new();
+    for url in text.split_whitespace() {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    if urls.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    }
+    if urls.len() > 30 {
+        return error(StatusCode::BAD_REQUEST, "too_many");
+    }
+    let Ok(parsed) = urls.iter().map(|url| net::parse_url(url).map(|address| (*url, address))).collect::<Result<Vec<_>, _>>() else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    if !engine.layout.disk_ready() {
+        return error(StatusCode::CONFLICT, "disk");
+    }
+    let unfiled = Value::String(engine.unfiled().to_string());
+    let Some(folder) = payload.get("folder").unwrap_or(&unfiled).as_str() else {
+        return error(StatusCode::BAD_REQUEST, "invalid_folder");
+    };
+    let mut db = engine.db.lock().unwrap();
+    let registered: Option<String> = db.query_row("SELECT name FROM folders WHERE name=?1", params![folder], |r| r.get(0)).optional().ok().flatten();
+    let Some(folder) = registered else {
+        return error(StatusCode::BAD_REQUEST, "invalid_folder");
+    };
+    let Ok(tx) = db.transaction() else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid");
+    };
+    for (url, address) in parsed {
+        let _ = tx.execute(
+            "INSERT INTO jobs(id,url,title,host,status,folder) VALUES(?1,?2,?3,?4,'queued',?5)",
+            params![devices::token(16), url, net::provisional_title(&address), address.host_str().unwrap_or(""), folder],
+        );
+    }
+    if tx.commit().is_err() {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid");
+    }
+    (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response()
+}
+
+async fn change_job(State(engine): State<Shared>, Params((job_id, action)): Params<(String, String)>) -> Response {
+    let db = engine.db.lock().unwrap();
+    let Some(status) = engine.status(&db, &job_id) else {
+        return error(StatusCode::NOT_FOUND, "missing");
+    };
+    let mut queue = engine.queue.lock().unwrap();
+    let control = queue.processes.get(&job_id).cloned();
+    let stop = |control: Option<Arc<crate::download::Control>>| {
+        if let Some(control) = control {
+            std::thread::spawn(move || control.cancel());
+        }
+    };
+    match (action.as_str(), status.as_str()) {
+        ("cancel", "running" | "queued") => {
+            let next = if status == "running" { "canceling" } else { "canceled" };
+            let _ = db.execute("UPDATE jobs SET status=?1 WHERE id=?2", params![next, job_id]);
+            stop(control);
+        }
+        ("remove", "running" | "queued" | "canceling" | "canceled" | "failed") => {
+            let _ = db.execute("UPDATE jobs SET status='removing' WHERE id=?1", params![job_id]);
+            if status == "running" {
+                stop(control);
+            }
+        }
+        ("retry", "canceled" | "failed") => {
+            if !engine.layout.disk_ready() {
+                return error(StatusCode::CONFLICT, "disk");
+            }
+            queue.progress.remove(&job_id);
+            let _ = db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?1", params![job_id]);
+        }
+        _ => return error(StatusCode::CONFLICT, "job_changed"),
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// Resolves a finished job's file (or a legacy library entry) inside the library.
+fn get_file(engine: &Engine, job_id: &str, position: &str) -> Result<(PathBuf, String, String), Response> {
+    let missing = || error(StatusCode::NOT_FOUND, "missing");
+    let position: usize = position.parse().map_err(|_| missing())?;
+    let found = engine.locate(job_id, position).ok_or_else(missing)?;
+    Ok((found.path, found.title, found.folder))
+}
+
+fn device_id(context: &Context) -> String {
+    context.device.as_ref().map(|d| d.id.clone()).unwrap_or_default()
+}
+
+async fn download_file(State(engine): State<Shared>, Extension(context): Extension<Context>,
+                       Params((job_id, position)): Params<(String, String)>, headers: HeaderMap) -> Response {
+    match get_file(&engine, &job_id, &position) {
+        Ok((source, _, _)) => {
+            let mime = files::video_type(&source).unwrap_or("application/octet-stream");
+            media(engine, device_id(&context), source, mime, true, &headers).await
+        }
+        Err(response) => response,
+    }
+}
+
+/// Natural order so "第 2 集" comes before "第 10 集".
+fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    let split = |text: &str| -> Vec<(bool, String)> {
+        let mut parts: Vec<(bool, String)> = Vec::new();
+        for c in text.chars() {
+            let digit = c.is_ascii_digit();
+            match parts.last_mut() {
+                Some((kind, part)) if *kind == digit => part.push(c),
+                _ => parts.push((digit, c.to_string())),
+            }
+        }
+        parts
+    };
+    let (left, right) = (split(&a.to_lowercase()), split(&b.to_lowercase()));
+    for ((da, pa), (db, pb)) in left.iter().zip(right.iter()) {
+        let order = if *da && *db {
+            pa.trim_start_matches('0').len().cmp(&pb.trim_start_matches('0').len()).then_with(|| pa.trim_start_matches('0').cmp(pb.trim_start_matches('0')))
+        } else {
+            pa.cmp(pb)
+        };
+        if order != std::cmp::Ordering::Equal {
+            return order;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
+async fn watch(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>) -> Response {
+    let (source, title, folder) = match get_file(&engine, &job_id, &position) {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let position: usize = position.parse().unwrap_or(0);
+    let ready = engine.media.ready(&source);
+    let original = files::video_type(&source).is_some();
+    if !original && !ready.contains(&Variant::Compat) {
+        return error(StatusCode::NOT_FOUND, "missing");
+    }
+    let resume: f64 = {
+        let db = engine.db.lock().unwrap();
+        db.query_row("SELECT seconds,duration FROM progress WHERE job_id=?1 AND position=?2", params![job_id, position as i64], |r| {
+            Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
+        })
+        .optional()
+        .ok()
+        .flatten()
+        .filter(|(seconds, duration)| *duration <= 0.0 || seconds / duration < 0.95)
+        .map_or(0.0, |(seconds, _)| seconds)
+    };
+    // Next episode in the same folder, in natural title order.
+    let mut siblings: Vec<_> = engine.finished().into_iter().filter(|(_, _, _, f)| *f == folder).collect();
+    siblings.sort_by(|a, b| natural(&a.2, &b.2).then(a.1.cmp(&b.1)));
+    let next = siblings.iter().position(|(id, p, _, _)| *id == job_id && *p == position)
+        .and_then(|index| siblings.get(index + 1))
+        .map(|(id, p, t, _)| format!(r#"<a class="btn small primary" id="next-link" href="/watch/{}/{}">{} · {}</a>"#,
+            escape(id), p, escape(engine.locale["next"].as_str().unwrap_or("")), escape(t)))
+        .unwrap_or_default();
+    let names: Vec<&str> = ready.iter().map(|v| match v { Variant::Compat => "compat", Variant::Compact => "compact" }).collect();
+    render(&engine, include_str!("../web/templates/watch.html"), &[
+        ("title", escape(&title)),
+        ("folder", escape(&folder.replace('/', " / "))),
+        ("back_url", escape(&format!("/?folder={}", utf8_percent_encode(&folder, QUERY)))),
+        ("stream_url", escape(&format!("/stream/{job_id}/{position}"))),
+        ("file_url", escape(&format!("/files/{job_id}/{position}"))),
+        ("job_id", escape(&job_id)),
+        ("position", position.to_string()),
+        ("resume", format!("{resume:.1}")),
+        ("variants", names.join(",")),
+        ("original", if original { "1".into() } else { "0".into() }),
+        ("next_link", next),
+    ])
+}
+
+#[derive(serde::Deserialize)]
+struct StreamQuery {
+    q: Option<String>,
+}
+
+async fn stream(State(engine): State<Shared>, Extension(context): Extension<Context>,
+                Params((job_id, position)): Params<(String, String)>, Query(query): Query<StreamQuery>, headers: HeaderMap) -> Response {
+    let source = match get_file(&engine, &job_id, &position) {
+        Ok((source, _, _)) => source,
+        Err(response) => return response,
+    };
+    if let Some(variant) = query.q.as_deref().and_then(Variant::parse) {
+        return match engine.media.variant_path(&source, variant).filter(|p| p.is_file()) {
+            Some(path) => media(engine, device_id(&context), path, "video/mp4", false, &headers).await,
+            None => error(StatusCode::NOT_FOUND, "missing"),
+        };
+    }
+    match files::video_type(&source) {
+        Some(mime) => media(engine, device_id(&context), source, mime, false, &headers).await,
+        None => error(StatusCode::NOT_FOUND, "missing"),
+    }
+}
+
+async fn thumbnail(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>) -> Response {
+    let source = match get_file(&engine, &job_id, &position) {
+        Ok((source, _, _)) => source,
+        Err(response) => return response,
+    };
+    static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    let _slot = SLOTS.get_or_init(|| tokio::sync::Semaphore::new(2)).acquire().await;
+    let worker = engine.clone();
+    let path = tokio::task::spawn_blocking(move || worker.media.thumbnail(&source)).await.ok().flatten();
+    match path.and_then(|path| std::fs::read(path).ok()) {
+        Some(bytes) => ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=86400")], bytes).into_response(),
+        None => error(StatusCode::NOT_FOUND, "missing"),
+    }
+}
+
+async fn save_progress(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
+    let (Some(id), Some(position), Some(seconds), Some(duration)) = (
+        payload["id"].as_str(), payload["position"].as_u64(), payload["seconds"].as_f64(), payload["duration"].as_f64(),
+    ) else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    if !(seconds.is_finite() && duration.is_finite() && seconds >= 0.0 && duration >= 0.0) || engine.locate(id, position as usize).is_none() {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    }
+    let now = devices::now();
+    let db = engine.db.lock().unwrap();
+    let _ = db.execute(
+        "INSERT INTO progress(job_id,position,seconds,duration,updated_at) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(job_id,position) DO UPDATE SET seconds=excluded.seconds,duration=excluded.duration,updated_at=excluded.updated_at",
+        params![id, position as i64, seconds, duration, now],
+    );
+    // Playback quality samples (start-up time and stalls) for M5 measurements.
+    if let Some(metrics) = payload.get("metrics").and_then(Value::as_object) {
+        let network: Option<String> = metrics.get("network").and_then(Value::as_str).map(|n| n.chars().take(16).collect());
+        let variant: Option<String> = metrics.get("variant").and_then(Value::as_str).and_then(Variant::parse).map(|v| format!("{v:?}").to_lowercase());
+        let _ = db.execute(
+            "INSERT INTO playback(job_id,position,variant,startup_ms,stalls,stall_ms,network,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id, position as i64, variant, metrics.get("startup_ms").and_then(Value::as_i64),
+                    metrics.get("stalls").and_then(Value::as_i64).unwrap_or(0), metrics.get("stall_ms").and_then(Value::as_i64).unwrap_or(0),
+                    network, now],
+        );
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn manifest(State(engine): State<Shared>) -> Response {
+    let name = engine.locale["app"].as_str().unwrap_or("VideoDownloader");
+    let body = json!({
+        "name": name, "short_name": name, "start_url": "/", "scope": "/", "display": "standalone",
+        "background_color": "#09090b", "theme_color": "#09090b", "lang": "zh-Hant",
+        "icons": [
+            { "src": "/static/icon-192.png", "sizes": "192x192", "type": "image/png" },
+            { "src": "/static/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+        ],
+        // Android / desktop share sheet: shared links land in the add form.
+        "share_target": { "action": "/", "method": "GET", "enctype": "application/x-www-form-urlencoded", "params": { "title": "add_title", "text": "add_text", "url": "add" } }
+    });
+    ([(header::CONTENT_TYPE, "application/manifest+json")], body.to_string()).into_response()
+}
+
+/// Parses a single `bytes=` range; `Err(())` means unsatisfiable.
+fn byte_range(value: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
+    let spec = value.trim().strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    let range = match (start.trim(), end.trim()) {
+        ("", suffix) => {
+            let length: u64 = suffix.parse().ok()?;
+            if length == 0 || size == 0 { return Some(Err(())); }
+            (size.saturating_sub(length), size - 1)
+        }
+        (start, end) => {
+            let start: u64 = start.parse().ok()?;
+            let end: u64 = if end.is_empty() { size.saturating_sub(1) } else { end.parse().ok()? };
+            if start >= size || end < start { return Some(Err(())); }
+            (start, end.min(size - 1))
+        }
+    };
+    Some(Ok(range))
+}
+
+/// Sends a file with HTTP Range support. While sending, the device is checked
+/// twice a second so revoking a device also stops streams already playing.
+async fn media(engine: Shared, device: String, path: PathBuf, mime: &str, attachment: bool, headers: &HeaderMap) -> Response {
+    let Ok(meta) = tokio::fs::metadata(&path).await else {
+        return error(StatusCode::NOT_FOUND, "missing");
+    };
+    let size = meta.len();
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+    let etag = format!("\"{modified:x}-{size:x}\"");
+    let if_range_ok = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()).is_none_or(|v| v == etag);
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).filter(|_| if_range_ok).and_then(|v| byte_range(v, size));
+    let (status, start, end) = match range {
+        Some(Err(())) => {
+            return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{size}"))]).into_response();
+        }
+        Some(Ok((start, end))) => (StatusCode::PARTIAL_CONTENT, start, end),
+        None => (StatusCode::OK, 0, size.saturating_sub(1)),
+    };
+    let length = if size == 0 { 0 } else { end - start + 1 };
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("video").to_string();
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    tokio::spawn(async move {
+        let Ok(mut file) = tokio::fs::File::open(&path).await else { return };
+        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return;
+        }
+        let mut remaining = length;
+        let mut checked = Instant::now() - Duration::from_secs(1);
+        let mut buffer = vec![0u8; 256 * 1024];
+        while remaining > 0 {
+            if checked.elapsed() >= Duration::from_millis(500) {
+                if !engine.devices.lock().unwrap().active(&device) {
+                    break;
+                }
+                checked = Instant::now();
+            }
+            let want = remaining.min(buffer.len() as u64) as usize;
+            match file.read(&mut buffer[..want]).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    remaining -= read as u64;
+                    if sender.send(Ok(Bytes::copy_from_slice(&buffer[..read]))).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut response = Response::new(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver)));
+    *response.status_mut() = status;
+    let out = response.headers_mut();
+    out.insert(header::CONTENT_TYPE, HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")));
+    out.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        out.insert(header::ETAG, value);
+    }
+    if status == StatusCode::PARTIAL_CONTENT {
+        out.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")).unwrap());
+    }
+    if attachment {
+        let fallback: String = name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' { c } else { '_' }).collect();
+        let value = format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{}", utf8_percent_encode(&name, QUERY));
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            out.insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
+    response
+}
+
+async fn pair(State(engine): State<Shared>) -> Response {
+    render(&engine, include_str!("../web/templates/pair.html"), &[])
+}
+
+fn pairing_fields<'a>(payload: &'a Value, keys: &[&str]) -> Result<&'a Map<String, Value>, Response> {
+    let object = payload.as_object().ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid"))?;
+    for key in keys {
+        let length = if *key == "id" { 32 } else { 64 };
+        if !object.get(*key).and_then(Value::as_str).is_some_and(|v| devices::is_hex(v, length)) {
+            return Err(error(StatusCode::BAD_REQUEST, "invalid"));
+        }
+    }
+    Ok(object)
+}
+
+fn pairing_response(result: devices::PairingStatus, claim: &str) -> Response {
+    let mut response = Json(json!({ "status": result.status, "expires_at": result.expires_at })).into_response();
+    if let Some(device) = result.device {
+        if let Some(value) = device_cookie(claim, device.expires_at) {
+            response.headers_mut().insert(header::SET_COOKIE, value);
+        }
+    }
+    response
+}
+
+async fn claim_device(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
+    let fields = match pairing_fields(&payload, &["id", "token", "claim"]) {
+        Ok(fields) => fields,
+        Err(response) => return response,
+    };
+    let field = |key: &str| fields[key].as_str().unwrap_or("");
+    let name = fields.get("name").and_then(Value::as_str);
+    let result = engine.devices.lock().unwrap().claim(field("id"), field("token"), field("claim"), name);
+    match result {
+        Ok(status) => pairing_response(status, field("claim")),
+        Err(e) => device_error(e),
+    }
+}
+
+async fn pairing_status(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
+    let fields = match pairing_fields(&payload, &["id", "claim"]) {
+        Ok(fields) => fields,
+        Err(response) => return response,
+    };
+    let claim = fields["claim"].as_str().unwrap_or("");
+    let result = engine.devices.lock().unwrap().status(fields["id"].as_str().unwrap_or(""), claim);
+    match result {
+        Ok(status) => pairing_response(status, claim),
+        Err(e) => device_error(e),
+    }
+}
+
+async fn device_settings(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
+    match owner(&context) {
+        Ok(_) => render(&engine, include_str!("../web/templates/devices.html"), &[]),
+        Err(response) => response,
+    }
+}
+
+async fn list_devices(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
+    let owner = match owner(&context) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    let result = engine.devices.lock().unwrap().listing(Some(&owner.id));
+    match result {
+        Ok(listing) => Json(json!({ "devices": listing.devices, "invitations": listing.invitations, "current_id": owner.id })).into_response(),
+        Err(e) => device_error(e),
+    }
+}
+
+async fn invite_device(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
+    let owner = match owner(&context) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    // Invite on the address the owner is using, falling back to the primary one.
+    let origin = if engine.origins.contains(&context.origin) { Some(context.origin.clone()) } else { engine.public_url.clone() };
+    let Some(origin) = origin else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "pairing_unconfigured");
+    };
+    let invitation = engine.devices.lock().unwrap().invite(&origin, Some(&owner.id), Role::Member);
+    let invitation = match invitation {
+        Ok(invitation) => invitation,
+        Err(e) => return device_error(e),
+    };
+    let qr = video_core::qr_svg(&invitation.url).unwrap_or_default();
+    let qr = format!("data:image/svg+xml;base64,{}", base64::engine::general_purpose::STANDARD.encode(qr));
+    (StatusCode::CREATED, Json(json!({ "id": invitation.id, "expires_at": invitation.expires_at, "url": invitation.url, "qr": qr })))
+        .into_response()
+}
+
+async fn decide_pairing(State(engine): State<Shared>, Extension(context): Extension<Context>,
+                        Params((invite_id, action)): Params<(String, String)>) -> Response {
+    let owner = match owner(&context) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    if action != "approve" && action != "cancel" {
+        return error(StatusCode::NOT_FOUND, "missing");
+    }
+    let result = engine.devices.lock().unwrap().decide(Some(&owner.id), &invite_id, action == "approve");
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => device_error(e),
+    }
+}
+
+async fn revoke_device(State(engine): State<Shared>, Extension(context): Extension<Context>,
+                       Params(device_id): Params<String>) -> Response {
+    let owner = match owner(&context) {
+        Ok(owner) => owner,
+        Err(response) => return response,
+    };
+    let result = engine.devices.lock().unwrap().revoke(Some(&owner.id), &device_id);
+    match result {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => device_error(e),
+    }
+}
+
+async fn static_file(Params(name): Params<String>) -> Response {
+    let (body, mime) = match name.as_str() {
+        "app.css" => (include_str!("../web/static/app.css"), "text/css; charset=utf-8"),
+        "app.js" => (include_str!("../web/static/app.js"), "text/javascript; charset=utf-8"),
+        "device-api.js" => (include_str!("../web/static/device-api.js"), "text/javascript; charset=utf-8"),
+        "devices.js" => (include_str!("../web/static/devices.js"), "text/javascript; charset=utf-8"),
+        "pair.js" => (include_str!("../web/static/pair.js"), "text/javascript; charset=utf-8"),
+        "watch.js" => (include_str!("../web/static/watch.js"), "text/javascript; charset=utf-8"),
+        "icon-192.png" | "icon-512.png" | "apple-touch-icon.png" => {
+            let bytes: &'static [u8] = match name.as_str() {
+                "icon-192.png" => include_bytes!("../web/static/icon-192.png"),
+                "icon-512.png" => include_bytes!("../web/static/icon-512.png"),
+                _ => include_bytes!("../web/static/apple-touch-icon.png"),
+            };
+            return ([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "public, max-age=604800")], bytes).into_response();
+        }
+        _ => return error(StatusCode::NOT_FOUND, "missing"),
+    };
+    ([(header::CONTENT_TYPE, mime)], body).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges() {
+        assert_eq!(byte_range("bytes=0-99", 1000), Some(Ok((0, 99))));
+        assert_eq!(byte_range("bytes=900-", 1000), Some(Ok((900, 999))));
+        assert_eq!(byte_range("bytes=-100", 1000), Some(Ok((900, 999))));
+        assert_eq!(byte_range("bytes=990-2000", 1000), Some(Ok((990, 999))));
+        assert_eq!(byte_range("bytes=1000-", 1000), Some(Err(())));
+        assert_eq!(byte_range("bytes=0-1,5-6", 1000), None);
+        assert_eq!(escape("<a\"&'>"), "&lt;a&#34;&amp;&#39;&gt;");
+    }
+}
+
+/// Every address of this host, primary first (the phone app picks the fastest).
+async fn origins(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
+    Json(json!({ "origins": engine.origins, "current": context.origin })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct HandoffStart {
+    to: String,
+}
+
+/// Sends a paired device to another address of this host with a one-time link,
+/// so it does not need to pair again there.
+async fn handoff_start(State(engine): State<Shared>, Extension(context): Extension<Context>,
+                       Query(query): Query<HandoffStart>) -> Response {
+    let (Some(token), true) = (context.token.clone(), engine.origins.contains(&query.to)) else {
+        return (StatusCode::FOUND, [(header::LOCATION, "/".to_string())]).into_response();
+    };
+    let nonce = devices::token(32);
+    {
+        let mut handoffs = engine.handoffs.lock().unwrap();
+        let now = devices::now();
+        handoffs.retain(|_, (_, expires)| *expires > now);
+        handoffs.insert(nonce.clone(), (token, now + 60));
+    }
+    (StatusCode::FOUND, [(header::LOCATION, format!("{}/handoff?n={nonce}", query.to))]).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct HandoffQuery {
+    n: String,
+}
+
+async fn handoff(State(engine): State<Shared>, Query(query): Query<HandoffQuery>) -> Response {
+    let found = engine.handoffs.lock().unwrap().remove(&query.n).filter(|(_, expires)| *expires > devices::now());
+    let device = found.as_ref().and_then(|(token, _)| engine.devices.lock().unwrap().authenticate(Some(token)));
+    let (Some((token, _)), Some(device)) = (found, device) else {
+        return (StatusCode::FOUND, [(header::LOCATION, "/pair")]).into_response();
+    };
+    let mut response = (StatusCode::FOUND, [(header::LOCATION, "/")]).into_response();
+    if let Some(value) = device_cookie(&token, device.expires_at) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+/// Service worker: shows notifications and opens the finished video when tapped.
+async fn service_worker() -> Response {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../web/static/sw.js")).into_response()
+}
+
+async fn push_key(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
+    let Some(vapid) = &engine.vapid else { return error(StatusCode::SERVICE_UNAVAILABLE, "push_unavailable") };
+    let device = context.device.map(|d| d.id).unwrap_or_default();
+    let subscribed: Vec<String> = engine.db.lock().unwrap()
+        .prepare("SELECT endpoint FROM push WHERE device_id=?1")
+        .and_then(|mut s| s.query_map(rusqlite::params![device], |r| r.get(0)).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default();
+    Json(json!({ "key": vapid.public_key(), "endpoints": subscribed })).into_response()
+}
+
+async fn push_subscribe(State(engine): State<Shared>, Extension(context): Extension<Context>, Payload(body): Payload) -> Response {
+    let endpoint = body["endpoint"].as_str().unwrap_or("");
+    let p256dh = body["keys"]["p256dh"].as_str().unwrap_or("");
+    let auth = body["keys"]["auth"].as_str().unwrap_or("");
+    let short = |v: &str, max: usize| !v.is_empty() && v.len() <= max && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=".contains(&b));
+    if !crate::push::valid_endpoint(endpoint) || endpoint.len() > 1024 || !short(p256dh, 128) || !short(auth, 64) {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    }
+    let Some(device) = context.device else { return error(StatusCode::UNAUTHORIZED, "pairing_required") };
+    let saved = engine.db.lock().unwrap().execute(
+        "INSERT INTO push(endpoint, device_id, p256dh, auth, created_at) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(endpoint) DO UPDATE SET device_id=excluded.device_id, p256dh=excluded.p256dh, auth=excluded.auth",
+        rusqlite::params![endpoint, device.id, p256dh, auth, devices::now()],
+    );
+    match saved {
+        Ok(_) => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "state_unwritable"),
+    }
+}
+
+async fn push_unsubscribe(State(engine): State<Shared>, Extension(context): Extension<Context>, Payload(body): Payload) -> Response {
+    let device = context.device.map(|d| d.id).unwrap_or_default();
+    let _ = engine.db.lock().unwrap().execute("DELETE FROM push WHERE endpoint=?1 AND device_id=?2",
+        rusqlite::params![body["endpoint"].as_str().unwrap_or(""), device]);
+    Json(json!({ "ok": true })).into_response()
+}

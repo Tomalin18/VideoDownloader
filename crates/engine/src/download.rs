@@ -1,0 +1,241 @@
+//! Runs yt-dlp (and the optional browser-detection fallback) for one URL.
+//!
+//! Output lines are passed to the caller unchanged; the engine parses
+//! `VIDEO_PROGRESS` lines, `已下載：<path>` results and error lines.
+
+use regex::Regex;
+use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const NAME_TEMPLATE: &str = "%(title).45s [%(extractor_key).30s-%(id).32s].%(ext)s";
+
+/// External tools. yt-dlp and ffmpeg are required; the Playwright detector is optional.
+#[derive(Debug, Clone)]
+pub struct Tools {
+    /// `VIDEO_YTDLP` override; otherwise yt-dlp is looked up on `path` each run,
+    /// so a copy installed while the engine runs is picked up.
+    pub ytdlp: Option<PathBuf>,
+    pub python: PathBuf,
+    pub detector: Option<PathBuf>,
+    pub path: OsString,
+}
+
+pub(crate) fn search(path: &OsString, name: &str) -> Option<PathBuf> {
+    let names: Vec<String> = if cfg!(windows) { vec![format!("{name}.exe"), name.into()] } else { vec![name.into()] };
+    std::env::split_paths(path).flat_map(|dir| names.iter().map(move |n| dir.join(n))).find(|p| p.is_file())
+}
+
+impl Tools {
+    /// `VIDEO_YTDLP`, `VIDEO_BROWSER_PYTHON` and `VIDEO_DETECTOR` override discovery.
+    /// The managed tools folder under `state` is searched first.
+    pub fn detect(detector: Option<PathBuf>, state: Option<&Path>) -> Self {
+        let mut dirs: Vec<PathBuf> = state.map(crate::tools::dir).into_iter().collect();
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+        let venv = home.map(|home| home.join(".venvs/download-video/bin"));
+        dirs.extend(venv.clone());
+        if !cfg!(windows) {
+            dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+        }
+        dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        let path = std::env::join_paths(dirs).unwrap_or_default();
+        let ytdlp = std::env::var_os("VIDEO_YTDLP").map(PathBuf::from);
+        let python = std::env::var_os("VIDEO_BROWSER_PYTHON").map(PathBuf::from)
+            .or_else(|| venv.map(|v| v.join("python")).filter(|p| p.is_file()))
+            .or_else(|| search(&path, if cfg!(windows) { "python" } else { "python3" }))
+            .unwrap_or_else(|| PathBuf::from("python3"));
+        let detector = std::env::var_os("VIDEO_DETECTOR").map(PathBuf::from).or(detector).filter(|p| p.is_file());
+        Self { ytdlp, python, detector, path }
+    }
+
+    /// Locates a helper program (e.g. ffmpeg) on the tool search path.
+    pub fn find(&self, name: &str) -> Option<PathBuf> {
+        search(&self.path, name)
+    }
+
+    pub fn ytdlp(&self) -> Option<PathBuf> {
+        self.ytdlp.clone().filter(|p| p.is_file()).or_else(|| search(&self.path, "yt-dlp"))
+    }
+
+    fn missing(&self) -> Option<&'static str> {
+        if self.ytdlp().is_none() {
+            return Some("yt-dlp");
+        }
+        ["ffmpeg", "ffprobe"].into_iter().find(|tool| search(&self.path, tool).is_none())
+    }
+}
+
+/// Lets another thread stop the running download (and any fallback step).
+#[derive(Default)]
+pub struct Control {
+    pid: Mutex<Option<u32>>,
+    canceled: AtomicBool,
+}
+
+impl Control {
+    /// Asks the current step to stop (SIGINT keeps partial fragments for retry),
+    /// then force-stops it if still running after four seconds.
+    pub fn cancel(&self) {
+        self.canceled.store(true, Ordering::SeqCst);
+        let Some(pid) = *self.pid.lock().unwrap() else {
+            return;
+        };
+        signal(pid, false);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if *self.pid.lock().unwrap() != Some(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if *self.pid.lock().unwrap() == Some(pid) {
+            signal(pid, true);
+        }
+    }
+
+    pub fn canceled(&self) -> bool {
+        self.canceled.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(unix)]
+fn signal(pid: u32, kill: bool) {
+    // Each step runs in its own process group so ffmpeg children stop too.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), if kill { libc::SIGKILL } else { libc::SIGINT });
+    }
+}
+
+#[cfg(windows)]
+fn signal(pid: u32, _kill: bool) {
+    let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).output();
+}
+
+/// Runs one step, forwarding each output line; returns success and stdout lines.
+fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, merge: bool, on_line: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
+    if control.canceled() {
+        return (false, Vec::new());
+    }
+    let mut command = Command::new(program);
+    command.args(args).env("PATH", &tools.path).env("PYTHONUNBUFFERED", "1")
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            on_line(&format!("ERROR: {}: {error}", program.display()));
+            return (false, Vec::new());
+        }
+    };
+    *control.pid.lock().unwrap() = Some(child.id());
+    let (sender, receiver) = mpsc::channel::<(bool, String)>();
+    let readers: Vec<_> = [
+        (true, Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>),
+        (false, Box::new(child.stderr.take().unwrap()) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .map(|(is_stdout, stream)| {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).split(b'\n').map_while(Result::ok) {
+                let text = String::from_utf8_lossy(&line).trim_end_matches('\r').to_string();
+                if sender.send((is_stdout, text)).is_err() {
+                    break;
+                }
+            }
+        })
+    })
+    .collect();
+    drop(sender);
+    let mut stdout = Vec::new();
+    for (is_stdout, line) in receiver {
+        if is_stdout && !merge {
+            stdout.push(line);
+        } else {
+            on_line(&line);
+        }
+    }
+    readers.into_iter().for_each(|reader| { let _ = reader.join(); });
+    let success = child.wait().map(|status| status.success()).unwrap_or(false);
+    *control.pid.lock().unwrap() = None;
+    (success && !control.canceled(), stdout)
+}
+
+fn options(directory: &Path, template: &str) -> Vec<OsString> {
+    [
+        "--ignore-config", "--no-playlist", "--no-overwrites", "--abort-on-unavailable-fragments",
+        "--newline", "--progress-delta", "1", "--no-simulate", "--progress",
+        "--print", "after_move:已下載：%(filepath)s",
+        "--progress-template",
+        "download:VIDEO_PROGRESS %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s",
+        "--output", template, "--paths",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .chain([directory.as_os_str().to_owned()])
+    .collect()
+}
+
+fn needs_browser(lines: &[String]) -> bool {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        Regex::new(r"^ERROR: .*([Uu]nsupported URL|No video formats found|No formats found|Unable to extract)").unwrap()
+    });
+    lines.iter().any(|line| pattern.is_match(line))
+}
+
+/// Downloads `url` into `directory`. yt-dlp runs first; if it cannot find a
+/// video before starting, the browser detector looks for the player's media URL.
+pub fn download(tools: &Tools, url: &str, directory: &Path, control: &Control, on_line: &mut dyn FnMut(&str)) -> bool {
+    if let Some(tool) = tools.missing() {
+        on_line(&format!("ERROR: 缺少 {tool}"));
+        return false;
+    }
+    let Some(ytdlp) = tools.ytdlp() else { return false };
+    if std::fs::create_dir_all(directory).is_err() {
+        return false;
+    }
+    let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
+    let _ = std::fs::write(&marker, b"");
+    let mut args = options(directory, NAME_TEMPLATE);
+    args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
+    args.extend([marker.as_os_str().to_owned(), "--".into(), url.into()]);
+    let mut seen = Vec::new();
+    let (success, _) = step(tools, &ytdlp, &args, control, true, &mut |line| {
+        seen.push(line.to_string());
+        on_line(line);
+    });
+    let started = std::fs::metadata(&marker).map(|m| m.len() > 0).unwrap_or(false);
+    let _ = std::fs::remove_file(&marker);
+    if success || started || !needs_browser(&seen) {
+        return success;
+    }
+    let Some(detector) = tools.detector.clone() else {
+        return false;
+    };
+    on_line("改用 Playwright 偵測影片來源。");
+    let (found, stdout) = step(tools, &tools.python, &[detector.into_os_string(), url.into()], control, false, on_line);
+    let Some(media) = stdout.iter().rev().find(|line| !line.trim().is_empty()).filter(|_| found) else {
+        return false;
+    };
+    // Different players often share manifest names such as index.m3u8.
+    let digest = hex::encode(Sha256::digest(url.as_bytes()));
+    let template = format!("%(title).45s [browser-{}].%(ext)s", &digest[..16]);
+    let mut args = options(directory, &template);
+    args.extend(["--".into(), media.trim().into()]);
+    step(tools, &ytdlp, &args, control, true, on_line).0
+}
