@@ -141,7 +141,8 @@ fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, mer
         Ok(child) => child,
         Err(error) => {
             on_line(&format!("ERROR: {}: {error}", program.display()));
-            diag.note(format!("  無法啟動：{error}"));
+            // The OS error string is external free text; keep a fixed note, not its Display.
+            diag.note("  無法啟動下載器".to_string());
             return (false, Vec::new());
         }
     };

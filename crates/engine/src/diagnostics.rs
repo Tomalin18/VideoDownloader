@@ -238,14 +238,6 @@ pub fn mask(text: &str) -> String {
     out.join("\n")
 }
 
-/// Whether a line carries a secret the error collector must keep, so that masking
-/// can later see it in context: its key may dangle a value onto the next line, which
-/// alone looks innocent. A line the collector drops never reaches the database, so
-/// this only needs to be true for a line that *introduces* a secret.
-pub fn looks_sensitive(line: &str) -> bool {
-    find_key(&normalize(line)).is_some() || userinfo_re().is_match(line)
-}
-
 /// How a redacted value continues onto the following lines. All conditions are
 /// deliberately permissive (over-redaction is the safe failure).
 #[derive(Default, Clone, Copy)]

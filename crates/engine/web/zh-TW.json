@@ -61,6 +61,7 @@
   "view_diagnostics": "查看診斷",
   "diagnostics_title": "診斷資訊",
   "diagnostics_empty": "沒有可顯示的診斷資訊。",
+  "diagnostics_privacy": "為保護隱私，只保存已知格式的錯誤與計數；其餘輸出不會儲存。",
   "copy": "複製",
   "status": {
     "queued": "排隊中",

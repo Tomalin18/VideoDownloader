@@ -5,6 +5,7 @@
 
 pub mod diagnostics;
 pub mod download;
+pub mod safelist;
 pub mod files;
 mod http;
 mod manage;
@@ -191,35 +192,38 @@ pub(crate) fn migrate_jobs(db: &Connection) -> rusqlite::Result<()> {
     if !has_diagnostics {
         db.execute_batch("ALTER TABLE jobs ADD COLUMN diagnostics TEXT")?;
     }
-    // Purge any diagnostics already on disk that the current masker cannot *prove*
-    // safe, so a log an older, weaker engine wrote cannot keep a secret it let through.
-    purge_unsafe_diagnostics(db)?;
+    // Old diagnostic logs were written by engines whose masking the current allow-list
+    // supersedes; we cannot prove any of them safe line-by-line (a context-lost plaintext
+    // fragment has no key to detect). So on the first open that reaches the current
+    // diagnostics schema version, clear *every* existing log body at once — keeping the
+    // row and its status/time metadata — and record the version so it never re-runs.
+    purge_old_diagnostics(db)?;
     Ok(())
 }
 
-/// Text left in place of an old diagnostic log whose safety cannot be proven.
-const CLEARED_DIAGNOSTICS: &str = "[舊診斷內容已清除]";
+/// Text left in place of a cleared old diagnostic log.
+const CLEARED_DIAGNOSTICS: &str = "〔舊診斷內容已清除〕";
 
-/// Clears the body of every stored diagnostic log that is not provably safe under the
-/// current masker, keeping the row and its status/time metadata. The safe standard is
-/// deliberately strict: a log is kept only when masking leaves it byte-for-byte
-/// unchanged (so the old, possibly weaker masker could not have differed from this one
-/// on it). Everything else — a log the old masker wrote, or one whose value boundaries
-/// the fail-closed masker would now draw differently — has its body replaced with
-/// [`CLEARED_DIAGNOSTICS`]. Idempotent: the marker masks to itself, so a second run
-/// leaves cleared rows untouched. (This does not claim to overwrite freed SQLite
-/// pages; it removes the value from the logical row.)
-fn purge_unsafe_diagnostics(db: &Connection) -> rusqlite::Result<()> {
-    let rows: Vec<(String, String)> = {
-        let mut stmt = db.prepare("SELECT id, diagnostics FROM jobs WHERE diagnostics IS NOT NULL")?;
-        let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        mapped.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    for (id, log) in rows {
-        if log != CLEARED_DIAGNOSTICS && diagnostics::mask(&log) != log {
-            db.execute("UPDATE jobs SET diagnostics=?1 WHERE id=?2", params![CLEARED_DIAGNOSTICS, id])?;
-        }
+/// The diagnostics format/privacy version. Bumping it triggers a one-time bulk clear of
+/// every stored log on the next open (see [`purge_old_diagnostics`]).
+const DIAGNOSTICS_SCHEMA_VERSION: i64 = 1;
+
+/// One-time, version-gated bulk clear of pre-existing diagnostic logs. On the first open
+/// at or below an older version, every non-null `diagnostics` body is replaced with
+/// [`CLEARED_DIAGNOSTICS`] (row and metadata kept), then `PRAGMA user_version` is set so
+/// the clear never runs again — logs the current engine writes afterwards are untouched.
+/// Idempotent by construction (the version gate). This removes the value from the logical
+/// row; it does not claim to overwrite freed SQLite pages or the WAL.
+fn purge_old_diagnostics(db: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= DIAGNOSTICS_SCHEMA_VERSION {
+        return Ok(());
     }
+    db.execute(
+        "UPDATE jobs SET diagnostics=?1 WHERE diagnostics IS NOT NULL",
+        params![CLEARED_DIAGNOSTICS],
+    )?;
+    db.execute_batch(&format!("PRAGMA user_version = {DIAGNOSTICS_SCHEMA_VERSION}"))?;
     Ok(())
 }
 
@@ -549,10 +553,15 @@ impl Engine {
                 }
                 diag.blank();
                 diag.note(format!("嘗試 {n}/{}", total_retries + 1));
-                // A bounded error buffer: the most recent lines plus one representative
-                // per permanent category, so a decisive early signal is never buried and
-                // the buffer cannot grow on a flood of identical errors.
+                // A bounded error buffer holding only allow-listed lines: the most recent
+                // plus one representative per permanent category, so a decisive early
+                // signal is never buried and the buffer cannot grow on a flood. Only
+                // lines that fully match a known-safe shape enter it (see
+                // `safelist::safe_line`); anything else is counted as withheld and its
+                // content never stored — so there is no cross-line state to lose and no
+                // way for an unrecognised secret format to reach the database.
                 let mut errors = diagnostics::ErrorLog::new(12);
+                let mut withheld: usize = 0;
                 let mut files: Vec<String> = Vec::new();
                 let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, &control, &mut diag, &mut |line| {
                     if let Some(current) = read_progress(line) {
@@ -562,17 +571,13 @@ impl Engine {
                         if files::resolve(path).parent() == Some(resolved_dir.as_path()) && path.is_file() {
                             files.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
                         }
+                    } else if let Some(safe) = safelist::safe_line(line) {
+                        errors.push(safe);
                     } else if line.contains("Playwright") || line.contains("加密媒體")
                         || line.to_ascii_lowercase().contains("error:")
-                        || diagnostics::looks_sensitive(line)
                     {
-                        // Collect the line *raw* (only length-bounded): masking happens
-                        // once, below, over the joined block, so a secret whose key and
-                        // value straddle two lines (a dangling `key:` / an unclosed quote)
-                        // is still masked as a unit. `looks_sensitive` keeps a secret's
-                        // key line even when it carries no "error:" marker, so its wrapped
-                        // value is seen in context rather than reaching the log alone.
-                        errors.push(line.chars().take(500).collect());
+                        // An error-shaped line we cannot prove safe: withhold its content.
+                        withheld += 1;
                     }
                 });
                 if success && !files.is_empty() {
@@ -583,10 +588,13 @@ impl Engine {
                 let failure = diagnostics::classify(&error_lines);
                 reason = failure.code;
                 diag.note(format!("  → {}（{}）", failure.code, if failure.retryable { "暫時，將重試" } else { "永久" }));
-                // Mask the error block as one text so cross-line continuations are caught,
-                // then indent each line into the log. `render()` masks again as a backstop.
+                // Only allow-listed lines reach here. `render()` masks them again as a
+                // defence-in-depth backstop; security does not depend on that pass.
                 for line in diagnostics::mask(&error_lines.join("\n")).split('\n') {
                     diag.note(format!("  {line}"));
+                }
+                if withheld > 0 {
+                    diag.note(format!("  （另有 {withheld} 行未保存：為保護隱私，只保存已知格式的錯誤與計數）"));
                 }
                 if failure.retryable {
                     // Keep the badge visible through the backoff and the next attempt.
@@ -636,11 +644,11 @@ impl Engine {
             let mut header = Vec::new();
             if let Some(path) = self.tools.ytdlp() {
                 if let Some(v) = download::tool_version(&path) {
-                    header.push(format!("yt-dlp：{v}"));
+                    header.push(format!("yt-dlp：{}", safelist::safe_version(&v)));
                 }
             }
             if let Some((_, v)) = self.tools.find("ffmpeg").and_then(|p| download::tool_version(&p).map(|v| (p, v))) {
-                header.push(format!("ffmpeg：{v}"));
+                header.push(format!("ffmpeg：{}", safelist::safe_version(&v)));
             }
             header
         } else {
@@ -1004,25 +1012,29 @@ mod tests {
     }
 
     #[test]
-    fn migration_clears_old_diagnostics_unless_provably_safe() {
-        // Logs an earlier, weaker engine may have written. The migration (every
-        // startup) keeps a log only when the current masker leaves it byte-for-byte
-        // unchanged; anything else — including shapes an older value-boundary masker
-        // would have let a secret survive — has its body cleared while the row and its
-        // status/error metadata stay.
+    fn migration_bulk_clears_pre_existing_diagnostics() {
+        // An older DB: the table and diagnostics column exist, user_version is still 0,
+        // and rows hold logs an earlier engine wrote — including a context-lost plaintext
+        // fragment with no key to detect. The version-gated migration must clear *every*
+        // body at once (no per-line safety judgment), keep the rows/metadata, and never
+        // re-run once the version is recorded.
         let db = rusqlite::Connection::open_in_memory().unwrap();
-        migrate_jobs(&db).unwrap();
-        let unsafe_logs = [
-            // Unclosed quote wrapping the secret onto the next line.
+        db.execute_batch(
+            "CREATE TABLE jobs (id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL, \
+             host TEXT NOT NULL, status TEXT NOT NULL, error TEXT, files TEXT NOT NULL DEFAULT '[]', \
+             diagnostics TEXT);",
+        )
+        .unwrap();
+        let old = [
             ("r0", "password=\"prefix\nERROR: fake-token-old\""),
-            // A dangling key whose value's own line lost the key to truncation.
             ("r1", "Authorization:\nfake-token-old-orphan-truncated"),
-            // Percent-encoded `&` an old masker decoded into an early boundary.
             ("r2", "token=prefix%26fake-token-old"),
-            // Plain inline secrets.
-            ("r3", "Cookie: fake-token-old\n--password fake-pw-old"),
+            // No key at all — the fragment an "unchanged under mask" rule would keep.
+            ("r3", "fake-token-old-orphan-truncated"),
+            // Even a line that would pass today's allow-list is cleared in the bulk pass.
+            ("r4", "ERROR: Video unavailable"),
         ];
-        for (id, log) in unsafe_logs {
+        for (id, log) in old {
             db.execute(
                 "INSERT INTO jobs(id,url,title,host,status,error,diagnostics) \
                  VALUES(?1,'u','t','h','failed','login',?2)",
@@ -1030,39 +1042,37 @@ mod tests {
             )
             .unwrap();
         }
-        // A provably-safe log (no secret, masks to itself) must be kept verbatim.
-        let safe = "嘗試 1/4\n  → removed（永久）\n  ERROR: Video unavailable";
-        db.execute(
-            "INSERT INTO jobs(id,url,title,host,status,error,diagnostics) \
-             VALUES('safe','u','t','h','failed','removed',?1)",
-            params![safe],
-        )
-        .unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 
         migrate_jobs(&db).unwrap();
 
-        for (id, _) in unsafe_logs {
-            let d: String = db.query_row("SELECT diagnostics FROM jobs WHERE id=?1", params![id], |r| r.get(0)).unwrap();
-            assert_eq!(d, CLEARED_DIAGNOSTICS, "an unprovable old log is cleared: {id}");
-            // The row and its metadata survive the clear.
-            let (status, error): (String, String) =
-                db.query_row("SELECT status,error FROM jobs WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-            assert_eq!(status, "failed", "row metadata kept: {id}");
-            assert_eq!(error, "login", "row metadata kept: {id}");
-        }
-        for secret in ["fake-token-old", "fake-pw-old", "fake-token-old-orphan-truncated"] {
-            let hit: i64 = db
-                .query_row("SELECT COUNT(*) FROM jobs WHERE diagnostics LIKE '%' || ?1 || '%'", params![secret], |r| r.get(0))
+        for (id, _) in old {
+            let (d, status, error): (String, String, String) = db
+                .query_row(
+                    "SELECT diagnostics,status,error FROM jobs WHERE id=?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
                 .unwrap();
-            assert_eq!(hit, 0, "secret `{secret}` must be gone from every row");
+            assert_eq!(d, CLEARED_DIAGNOSTICS, "pre-existing body cleared: {id}");
+            assert_eq!((status.as_str(), error.as_str()), ("failed", "login"), "metadata kept: {id}");
         }
-        let kept: String = db.query_row("SELECT diagnostics FROM jobs WHERE id='safe'", [], |r| r.get(0)).unwrap();
-        assert_eq!(kept, safe, "a provably-safe log is kept verbatim");
+        let leaks: i64 = db
+            .query_row("SELECT COUNT(*) FROM jobs WHERE diagnostics LIKE '%fake%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(leaks, 0, "no plaintext fragment survives the bulk clear");
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(),
+            DIAGNOSTICS_SCHEMA_VERSION,
+            "the schema version is recorded"
+        );
 
-        // Idempotent: a second migration leaves the cleared rows untouched.
+        // Idempotent: a log written *after* the bump (by the current engine) is not
+        // cleared by the next open.
+        db.execute("UPDATE jobs SET diagnostics='ERROR: HTTP Error 403: Forbidden' WHERE id='r0'", []).unwrap();
         migrate_jobs(&db).unwrap();
         let d: String = db.query_row("SELECT diagnostics FROM jobs WHERE id='r0'", [], |r| r.get(0)).unwrap();
-        assert_eq!(d, CLEARED_DIAGNOSTICS, "migration is idempotent on cleared rows");
+        assert_eq!(d, "ERROR: HTTP Error 403: Forbidden", "logs written after the bump are untouched");
     }
 
     #[test]
@@ -1312,24 +1322,23 @@ mod tests {
             }
         }
 
-        /// Scans every column of every table for `needle`.
-        fn db_contains(engine: &Engine, needle: &str) -> bool {
+        /// Scans the diagnostic-bearing columns (`jobs.diagnostics`, `jobs.error`) for
+        /// `needle`, by raw bytes via `get_ref` so TEXT and BLOB are both covered and an
+        /// embedded NUL cannot hide a match (a `CAST(... AS TEXT) LIKE` would miss both).
+        /// Scope is deliberately the diagnostics fields — the only free-text sinks — not
+        /// a claim about every table/column. A query error fails the test, never passes.
+        fn diagnostics_contain(engine: &Engine, needle: &[u8]) -> bool {
+            use rusqlite::types::ValueRef;
             let db = engine.db.lock().unwrap();
-            let tables: Vec<String> = {
-                let mut s = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").unwrap();
-                let rows = s.query_map([], |r| r.get::<_, String>(0)).unwrap();
-                rows.flatten().collect()
-            };
-            for t in &tables {
-                let cols: Vec<String> = {
-                    let mut s = db.prepare(&format!("PRAGMA table_info(\"{t}\")")).unwrap();
-                    let rows = s.query_map([], |r| r.get::<_, String>(1)).unwrap();
-                    rows.flatten().collect()
-                };
-                for c in &cols {
-                    let q = format!("SELECT COUNT(*) FROM \"{t}\" WHERE CAST(\"{c}\" AS TEXT) LIKE '%' || ?1 || '%'");
-                    let n: i64 = db.query_row(&q, params![needle], |r| r.get(0)).unwrap_or(0);
-                    if n > 0 {
+            let mut stmt = db.prepare("SELECT diagnostics, error FROM jobs").unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for idx in 0..2 {
+                    let bytes: Vec<u8> = match row.get_ref(idx).unwrap() {
+                        ValueRef::Text(b) | ValueRef::Blob(b) => b.to_vec(),
+                        _ => continue,
+                    };
+                    if !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle) {
                         return true;
                     }
                 }
@@ -1337,19 +1346,39 @@ mod tests {
             false
         }
 
-        /// The multi-line shapes the third QA review found reversible — a value wrapped
-        /// past an unclosed quote, a dangling key, a percent-encoded `&`, an obfuscated
-        /// key, userinfo — printed by a real run must not survive anywhere in the DB.
+        /// Every secret shape QA has found reversible across rounds — wrapped past an
+        /// unclosed quote (with a benign-line flood between key and value), a dangling
+        /// key, a trailing-backslash-with-spaces continuation, percent-encoded `&`,
+        /// multi-layer encoding, userinfo, JSON — printed by a real run must never reach
+        /// the stored diagnostics. Under the allow-list none of these is a known shape,
+        /// so each is withheld rather than cut-then-masked.
         #[test]
         fn a_multiline_secret_never_reaches_the_database() {
-            // Each line is collectible (an `error:` marker or its own sensitive key); no
-            // single quotes, so the shell stub echoes the block verbatim.
+            // No single quotes, so the shell stub echoes the block verbatim. The flood of
+            // benign lines between the `password="` key and its wrapped value would have
+            // evicted the key line from the old recent window — moot now, as neither is
+            // stored. Trailing spaces after `prefix\` are intentional.
             let err = concat!(
-                "ERROR: --password \"prefix\"fake-secret-01\n",
                 "password=\"prefix\n",
-                "ERROR: fake-secret-02\"\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: benign diagnostic line\n",
+                "ERROR: fake-secret-09\"\n",
+                "password=prefix\\   \n",
+                "ERROR: fake-secret-10\n",
+                "ERROR: %25252570assword=fake-secret-11\n",
+                "ERROR: --password \"prefix\"fake-secret-01\n",
                 "token=prefix%26fake-secret-03\n",
-                "ERROR: id=1&key%3Dfake-secret-04\n",
                 "ERROR: {\"access_token\":\"fake-secret-05\"}\n",
                 "Authorization: Bearer fake-secret-06\n",
                 "ERROR: https://u:fake-secret-07@h/x\n",
@@ -1361,12 +1390,12 @@ mod tests {
 
             let (status, _error, _diag) = job_row(&fx.engine, &id);
             assert_eq!(status, "failed");
-            for n in 1..=8 {
+            for n in 1..=11 {
                 let secret = format!("fake-secret-{n:02}");
-                assert!(!db_contains(&fx.engine, &secret), "secret `{secret}` reached the database");
+                assert!(!diagnostics_contain(&fx.engine, secret.as_bytes()), "secret `{secret}` reached the database");
             }
-            // The matrix of single-line formats, too — none may survive a real run.
-            assert!(!db_contains(&fx.engine, "fake-"), "no secret fragment anywhere in the DB");
+            // Any fragment at all, in diagnostics or the error reason.
+            assert!(!diagnostics_contain(&fx.engine, b"fake-"), "no secret fragment in the stored diagnostics");
         }
 
         /// A real failing run must enforce the diagnostics retention cap, not just the

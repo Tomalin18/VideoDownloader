@@ -283,6 +283,7 @@ dialog label + select, dialog label + input { margin-bottom: 14px; }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: .82rem; line-height: 1.45; tab-size: 2;
 }
+.diagnostics-privacy { margin: 0; color: var(--text-2); font-size: .78rem; }
 #diagnostics-feedback { margin: 0; }
 #diagnostics-dialog .dialog-actions { margin-top: 0; flex: 0 0 auto; }
 @keyframes rise { from { opacity: 0; transform: translateY(8px) scale(.98); } }
