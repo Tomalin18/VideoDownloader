@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head><meta charset="utf-8"><title></title><link rel="stylesheet" href="host.css"></head>
+<body>
+  <h1 data-t="setup.title"></h1>
+  <section>
+    <h2 data-t="setup.library"></h2>
+    <p class="hint" data-t="setup.library_hint"></p>
+    <div class="row"><span id="library" class="grow"></span><button id="choose" class="primary"></button></div>
+    <p id="tools" class="hint"></p>
+  </section>
+  <section>
+    <h2 data-t="setup.remote"></h2>
+    <div id="relay-box" hidden>
+      <p class="hint" data-t="setup.relay_hint"></p>
+      <p id="relay-status"></p>
+      <div class="row"><button id="relay" class="primary" data-t="setup.enable_relay"></button></div>
+      <div id="plan-box" hidden>
+        <p id="plan"></p>
+        <div class="row">
+          <input id="license" class="grow" type="text" spellcheck="false" autocomplete="off">
+          <button id="save-license" data-t="setup.save_license"></button>
+        </div>
+        <div class="row">
+          <button id="upgrade" class="primary" data-t="setup.upgrade"></button>
+          <button id="manage" data-t="setup.manage"></button>
+        </div>
+      </div>
+      <p class="hint" data-t="setup.tailscale_alt"></p>
+    </div>
+    <p class="hint" data-t="setup.remote_hint"></p>
+    <p id="tailscale"></p>
+    <div class="row">
+      <button id="install" data-t="setup.install_tailscale" hidden></button>
+      <button id="approve" data-t="setup.approve_link" hidden></button>
+      <button id="enable" class="primary" data-t="setup.enable_remote" hidden></button>
+      <button id="recheck" data-t="setup.recheck"></button>
+    </div>
+    <p id="url" class="grow"></p>
+  </section>
+  <section>
+    <h2 data-t="setup.pair"></h2>
+    <p class="hint" data-t="setup.pair_hint"></p>
+    <p id="service" class="muted"></p>
+    <div class="row"><button id="pair" class="primary" data-t="setup.open_pair"></button></div>
+  </section>
+  <p id="feedback" class="feedback" role="status"></p>
+  <script src="host.js"></script>
+  <script src="setup.js"></script>
+</body>
+</html>

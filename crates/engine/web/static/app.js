@@ -1,0 +1,586 @@
+"use strict";
+
+const form = document.querySelector("#submit");
+const submit = form.querySelector('button[type="submit"]');
+const input = document.querySelector("#urls");
+const feedback = document.querySelector("#feedback");
+const list = document.querySelector("#jobs");
+const transfers = document.querySelector("#transfers");
+const jobsCount = document.querySelector("#jobs-count");
+const recent = document.querySelector("#recent");
+const recentSection = document.querySelector("#recent-section");
+const continueList = document.querySelector("#continue");
+const continueSection = document.querySelector("#continue-section");
+const search = document.querySelector("#search");
+const searchResults = document.querySelector("#search-results");
+const searchEmpty = document.querySelector("#search-empty");
+const libraryBrowse = [document.querySelector("#folder-nav"), document.querySelector("#folders")];
+const library = document.querySelector("#library");
+const libraryEmpty = document.querySelector("#library-empty");
+const categoryEmpty = document.querySelector("#category-empty");
+const folders = document.querySelector("#folders");
+const folderNav = document.querySelector("#folder-nav");
+const folderTitle = document.querySelector("#folder-title");
+const backCategory = document.querySelector("#back-category");
+const saveFolder = document.querySelector("#save-folder");
+const newFolder = document.querySelector("#new-folder");
+const folderDialog = document.querySelector("#folder-dialog");
+const createFolder = document.querySelector("#create-folder");
+const folderName = document.querySelector("#folder-name");
+const folderCategory = document.querySelector("#folder-category");
+const folderFeedback = document.querySelector("#folder-feedback");
+const template = document.querySelector("#job-template");
+const rows = new Map();
+// Inside the phone app: offer going back to its start page to pair another host.
+if (/\bVideoDownloaderApp\//.test(navigator.userAgent)) {
+  const switchHost = document.querySelector("#switch-host");
+  switchHost.href = /Android/.test(navigator.userAgent)
+    ? "http://tauri.localhost/index.html?switch=1"
+    : "tauri://localhost/index.html?switch=1";
+  switchHost.hidden = false;
+}
+
+// Direct first: inside the app, move to a clearly faster address of this host
+// (e.g. Tailscale or a home network) instead of going through the relay.
+async function probe(origin) {
+  const started = performance.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    await fetch(`${origin}/api/labels`, { mode: "no-cors", cache: "no-store", signal: controller.signal });
+    return performance.now() - started;
+  } catch (_) {
+    return Infinity;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function preferDirect() {
+  if (!/\bVideoDownloaderApp\//.test(navigator.userAgent) || sessionStorage.getItem("route-checked")) return;
+  sessionStorage.setItem("route-checked", "1");
+  const response = await fetch("/api/origins", { cache: "no-store" }).catch(() => null);
+  if (!response || !response.ok) return;
+  const { origins } = await response.json();
+  const others = origins.filter((origin) => origin !== location.origin);
+  if (!others.length) return;
+  const here = Math.min(await probe(location.origin), await probe(location.origin));
+  const timed = await Promise.all(others.map(async (origin) => [origin, Math.min(await probe(origin), await probe(origin))]));
+  const [best, time] = timed.sort((a, b) => a[1] - b[1])[0];
+  if (time < here * 0.6 && here - time > 40) {
+    location.replace(`/handoff/start?to=${encodeURIComponent(best)}`);
+  }
+}
+preferDirect();
+let labels;
+let requestVersion = 0;
+let submitting = false;
+let latest = {jobs: [], folders: []};
+let folderSignature = "";
+let selectionSignature = "";
+let recentSignature = "";
+let continueSignature = "";
+const lastStatus = new Map();
+const finishedHere = new Set();
+const orderTitles = new Intl.Collator(document.documentElement.lang, {numeric: true});
+const megabytes = new Intl.NumberFormat(document.documentElement.lang, {
+  style: "unit", unit: "megabyte", maximumFractionDigits: 1
+});
+
+async function api(path, body) {
+  const options = body === undefined ? {} : {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)
+  };
+  const response = await fetch(path, options);
+  const result = await response.json();
+  if (response.status === 401) location.replace("/pair");
+  if (!response.ok) throw new Error(result.error ?? "connection");
+  return result;
+}
+
+// Hue derived from a name gives each work a stable, distinct poster color.
+const HUES = [28, 352, 268, 212, 172, 12, 236, 300, 196, 44];
+function hueOf(text) {
+  let hash = 0;
+  for (const char of text ?? "") hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+  return HUES[hash % HUES.length];
+}
+
+function initialOf(text) {
+  return [...(text ?? "").trim()][0]?.toUpperCase() ?? "";
+}
+
+const ICONS = {
+  play: '<path d="M7 4.5v15l12-7.5z"/>',
+  save: '<path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/>'
+};
+
+function icon(name, filled = false) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", filled ? "icon fill" : "icon");
+  svg.innerHTML = ICONS[name];
+  return svg;
+}
+
+// Poster frame from the host; falls back to the color gradient if unavailable.
+function thumb(jobId, position) {
+  const img = document.createElement("img");
+  img.alt = "";
+  img.loading = "lazy";
+  img.decoding = "async";
+  img.src = `/thumb/${jobId}/${position}`;
+  img.addEventListener("error", () => img.remove());
+  return img;
+}
+
+function posterItem(job, position, extra) {
+  const item = document.createElement("li");
+  const link = document.createElement("a");
+  link.className = "poster";
+  const playable = job.playable?.[position];
+  link.href = playable ? `/watch/${job.id}/${position}` : `/files/${job.id}/${position}`;
+  const art = document.createElement("span");
+  art.className = "poster-art";
+  art.style.setProperty("--hue", hueOf(job.folder ?? job.title));
+  const initial = document.createElement("span");
+  initial.className = "initial";
+  initial.textContent = initialOf(folderLabel(job.folder ?? job.title));
+  const play = document.createElement("span");
+  play.className = "poster-play";
+  play.append(icon(playable ? "play" : "save", playable));
+  art.append(thumb(job.id, position), initial, play);
+  extra?.(art);
+  const title = document.createElement("span");
+  title.className = "poster-title";
+  title.textContent = job.title;
+  const meta = document.createElement("span");
+  meta.className = "poster-meta";
+  meta.textContent = folderLabel(job.folder ?? "");
+  link.append(art, title, meta);
+  item.append(link);
+  return item;
+}
+
+function jobButton(job, action, label) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = labels[label];
+  if (action === "remove") button.className = "danger";
+  button.addEventListener("click", async () => {
+    const buttons = button.parentElement.querySelectorAll("button");
+    buttons.forEach(item => { item.disabled = true; });
+    try {
+      await api(`/api/jobs/${job.id}/${action}`, {});
+      if (action === "remove") rows.get(job.id)?.remove();
+      feedback.textContent = "";
+      await refresh();
+    } catch (error) {
+      feedback.textContent = labels[error.message] ?? labels.connection;
+    } finally {
+      buttons.forEach(item => { item.disabled = false; });
+    }
+  });
+  return button;
+}
+
+function updateJob(job) {
+  let row = rows.get(job.id);
+  if (!row) {
+    row = template.content.firstElementChild.cloneNode(true);
+    rows.set(job.id, row);
+  }
+  row.querySelector(".host").textContent = job.host;
+  row.querySelector(".host").hidden = !job.host;
+  row.querySelector("h3").textContent = job.title;
+  const thumbBox = row.querySelector(".job-thumb");
+  thumbBox.style.setProperty("--hue", hueOf(job.folder ?? job.title));
+  if (job.status === "done" && !thumbBox.firstChild && job.playable?.[0]) thumbBox.append(thumb(job.id, 0));
+  const error = row.querySelector(".error");
+  error.hidden = !job.error;
+  error.textContent = labels[job.error] ?? "";
+  const progress = row.querySelector("progress");
+  progress.hidden = job.status !== "running";
+  const current = job.progress;
+  if (current?.percent == null) progress.removeAttribute("value");
+  else progress.value = current.percent;
+  let status = labels.status[job.status];
+  if (job.status === "running" && current) {
+    if (current.percent === null) status = labels.progress_size.replace("{size}", megabytes.format(current.bytes / 1e6));
+    else status = labels[current.estimated ? "progress_estimate" : "progress_exact"].replace("{percent}", current.percent);
+  }
+  row.querySelector(".status").textContent = status;
+  if (row.dataset.status === job.status) return row;
+
+  row.dataset.status = job.status;
+  const actions = row.querySelector(".actions");
+  actions.replaceChildren();
+  if (job.status === "done") {
+    job.files.forEach((filename, index) => {
+      if (job.playable?.[index]) {
+        const play = document.createElement("a");
+        play.href = `/watch/${job.id}/${index}`;
+        play.append(icon("play", true), job.files.length === 1 ? labels.watch : `${labels.watch} ${index + 1}`);
+        play.className = "btn primary small";
+        actions.append(play);
+      }
+      const link = document.createElement("a");
+      link.href = `/files/${job.id}/${index}`;
+      link.append(icon("save"), job.files.length === 1 ? labels.save : `${labels.save} ${index + 1}`);
+      link.className = "btn small";
+      link.download = filename;
+      actions.append(link);
+    });
+  } else {
+    if (["queued", "running"].includes(job.status)) actions.append(jobButton(job, "cancel", "stop"));
+    if (["canceled", "failed"].includes(job.status)) actions.append(jobButton(job, "retry", "retry"));
+    if (job.status !== "saving") actions.append(jobButton(job, "remove", "remove"));
+  }
+  return row;
+}
+
+function renderRows(target, jobs) {
+  const ids = new Set(jobs.map(job => job.id));
+  for (const child of [...target.children]) {
+    if (!ids.has(child.dataset.jobId)) child.remove();
+  }
+  jobs.forEach((job, index) => {
+    const row = updateJob(job);
+    row.dataset.jobId = job.id;
+    if (target.children[index] !== row) target.insertBefore(row, target.children[index] ?? null);
+  });
+}
+
+function openFolder(name) {
+  const url = new URL(location.href);
+  if (name) url.searchParams.set("folder", name);
+  else url.searchParams.delete("folder");
+  history.pushState({}, "", url);
+  renderFolders();
+  if (name) folderTitle.focus();
+  else folders.querySelector("button")?.focus();
+}
+
+function categoryFor(path) {
+  const [category] = (path ?? "").split("/");
+  return Object.values(labels.categories).includes(category) ? category : labels.categories.video;
+}
+
+function folderLabel(path) {
+  return path.split("/").at(-1);
+}
+
+function renderFolders() {
+  const byFolder = new Map(latest.folders.map(name => [name, []]));
+  const assets = new Set();
+  for (const job of latest.jobs) {
+    if (job.status !== "done" || (job.asset && assets.has(job.asset))) continue;
+    if (job.asset) assets.add(job.asset);
+    byFolder.get(job.folder)?.push(job);
+  }
+  const current = new URL(location.href).searchParams.get("folder");
+  const categories = Object.values(labels.categories);
+  const selected = byFolder.get(current) ?? byFolder.get(`${labels.categories.video}/${current}`);
+  const category = categories.includes(current) || selected ? categoryFor(current) : null;
+  folderNav.hidden = !category;
+  folders.hidden = Boolean(selected);
+  library.hidden = !selected;
+  libraryEmpty.hidden = !selected || selected.length > 0;
+  backCategory.hidden = !selected;
+  backCategory.textContent = category ?? "";
+  folderTitle.textContent = selected ? folderLabel(current) : category ?? "";
+  categoryEmpty.hidden = true;
+  if (selected) {
+    renderRows(library, selected.sort((a, b) => orderTitles.compare(a.title, b.title)));
+    return;
+  }
+  const cards = category
+    ? [...byFolder].filter(([path]) => categoryFor(path) === category).map(([path, jobs]) => [path, jobs.length])
+    : categories.map(name => [name, [...byFolder.keys()].filter(path => categoryFor(path) === name).length]);
+  categoryEmpty.hidden = !category || cards.length > 0;
+  const signature = JSON.stringify([category, cards]);
+  if (signature === folderSignature) return;
+  folderSignature = signature;
+  folders.replaceChildren();
+  for (const [name, total] of cards) {
+    const card = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "folder-card";
+    button.addEventListener("click", () => openFolder(name));
+    const art = document.createElement("span");
+    art.className = "poster-art";
+    art.setAttribute("aria-hidden", "true");
+    art.style.setProperty("--hue", hueOf(name));
+    const initial = document.createElement("span");
+    initial.className = "initial";
+    initial.textContent = initialOf(folderLabel(name));
+    art.append(initial);
+    const text = document.createElement("span");
+    text.className = "folder-label";
+    text.textContent = folderLabel(name);
+    const count = document.createElement("small");
+    count.textContent = labels[category ? "count" : "folder_count"].replace("{count}", total);
+    text.append(count);
+    button.append(art, text);
+    card.append(button);
+    folders.append(card);
+  }
+}
+
+// Newest finished downloads, so a quick download never seems to vanish.
+function renderRecent(jobs) {
+  const items = jobs.filter(job => job.status === "done" && job.host).slice(0, 10);
+  recentSection.hidden = items.length === 0;
+  const signature = JSON.stringify(items.map(job => [job.id, job.title, job.playable, finishedHere.has(job.id)]));
+  if (signature === recentSignature) return;
+  recentSignature = signature;
+  recent.replaceChildren(...items.map(job => posterItem(job, 0, art => {
+    if (!finishedHere.has(job.id)) return;
+    const badge = document.createElement("span");
+    badge.className = "badge-new";
+    badge.textContent = labels.new_badge;
+    art.append(badge);
+  })));
+}
+
+// Partly watched files on any device, most recent first.
+function renderContinue(jobs) {
+  const items = [];
+  for (const job of jobs) {
+    if (job.status !== "done" || !job.watched) continue;
+    for (const [position, state] of Object.entries(job.watched)) {
+      const ratio = state.duration ? state.seconds / state.duration : 0;
+      if (ratio > 0.02 && ratio < 0.95 && job.playable?.[position]) items.push({job, position: Number(position), state, ratio});
+    }
+  }
+  items.sort((a, b) => b.state.updated_at - a.state.updated_at);
+  const shown = items.slice(0, 10);
+  continueSection.hidden = shown.length === 0;
+  const signature = JSON.stringify(shown.map(item => [item.job.id, item.position, Math.round(item.ratio * 100)]));
+  if (signature === continueSignature) return;
+  continueSignature = signature;
+  continueList.replaceChildren(...shown.map(item => {
+    const node = posterItem(item.job, item.position, art => {
+      const bar = document.createElement("span");
+      bar.className = "poster-progress";
+      const fill = document.createElement("span");
+      fill.style.width = `${Math.round(item.ratio * 100)}%`;
+      bar.append(fill);
+      art.append(bar);
+    });
+    const minutes = Math.max(1, Math.round((item.state.duration - item.state.seconds) / 60));
+    node.querySelector(".poster-meta").textContent = labels.watched_left.replace("{minutes}", minutes);
+    return node;
+  }));
+}
+
+function renderSearch() {
+  const query = search.value.trim().toLocaleLowerCase();
+  libraryBrowse.forEach(node => node.classList.toggle("searching", Boolean(query)));
+  document.querySelector(".library").classList.toggle("searching", Boolean(query));
+  if (!query) {
+    searchResults.replaceChildren();
+    searchEmpty.hidden = true;
+    return;
+  }
+  const seen = new Set();
+  const matches = latest.jobs.filter(job => {
+    if (job.status !== "done" || (job.asset && seen.has(job.asset))) return false;
+    if (job.asset) seen.add(job.asset);
+    return `${job.title} ${job.folder}`.toLocaleLowerCase().includes(query);
+  }).sort((a, b) => orderTitles.compare(a.title, b.title)).slice(0, 60);
+  searchEmpty.hidden = matches.length > 0;
+  renderRows(searchResults, matches);
+}
+
+async function refresh() {
+  const version = ++requestVersion;
+  try {
+    const data = await api("/api/jobs");
+    if (version !== requestVersion) return;
+    const {jobs, folders: names, disk} = data;
+    renderSpace(data.space);
+    latest = data;
+    if (!disk) feedback.textContent = labels.disk;
+    else if ([labels.disk, labels.connection].includes(feedback.textContent)) feedback.textContent = "";
+    submit.disabled = !disk || submitting;
+    saveFolder.disabled = !disk;
+    newFolder.disabled = !disk;
+    const signature = JSON.stringify(names);
+    if (signature !== selectionSignature) {
+      selectionSignature = signature;
+      const previous = saveFolder.value;
+      const groups = Object.values(labels.categories).map(category => {
+        const group = document.createElement("optgroup");
+        group.label = category;
+        group.append(...names.filter(name => categoryFor(name) === category).map(name => new Option(folderLabel(name), name)));
+        return group;
+      }).filter(group => group.children.length > 0);
+      saveFolder.replaceChildren(...groups);
+      saveFolder.value = names.includes(previous) ? previous : `${labels.categories.video}/${labels.unfiled}`;
+    }
+    const active = jobs.filter(job => job.status !== "done");
+    transfers.hidden = active.length === 0;
+    jobsCount.textContent = active.length ? String(active.length) : "";
+    for (const job of jobs) {
+      const before = lastStatus.get(job.id);
+      if (before && before !== "done" && job.status === "done") finishedHere.add(job.id);
+      lastStatus.set(job.id, job.status);
+    }
+    renderRecent(jobs);
+    renderContinue(jobs);
+    const visible = new Set(jobs.map(job => job.id));
+    for (const [id, row] of rows) {
+      if (!visible.has(id)) {
+        row.remove();
+        rows.delete(id);
+      }
+    }
+    renderRows(list, active);
+    renderFolders();
+    renderSearch();
+  } catch {
+    if (version !== requestVersion) return;
+    feedback.textContent = labels.connection;
+    submit.disabled = true;
+    saveFolder.disabled = true;
+    newFolder.disabled = true;
+  }
+}
+
+form.addEventListener("submit", async event => {
+  event.preventDefault();
+  if (!labels || submitting || !input.value.trim()) return;
+  submitting = true;
+  submit.disabled = true;
+  try {
+    await api("/api/jobs", {urls: input.value, folder: saveFolder.value});
+    input.value = "";
+    feedback.textContent = "";
+  } catch (error) {
+    feedback.textContent = labels[error.message] ?? labels.connection;
+  } finally {
+    submitting = false;
+    await refresh();
+  }
+});
+
+document.querySelector("#back-folders").addEventListener("click", () => openFolder(null));
+backCategory.addEventListener("click", () => openFolder(categoryFor(new URL(location.href).searchParams.get("folder"))));
+window.addEventListener("popstate", () => { if (labels) renderFolders(); });
+newFolder.addEventListener("click", () => {
+  folderName.value = "";
+  folderFeedback.textContent = "";
+  folderCategory.value = categoryFor(new URL(location.href).searchParams.get("folder") ?? saveFolder.value);
+  folderDialog.showModal();
+});
+document.querySelector("#close-folder").addEventListener("click", () => folderDialog.close());
+createFolder.addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = createFolder.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const result = await api("/api/folders", {name: folderName.value, category: folderCategory.value});
+    await refresh();
+    saveFolder.value = result.folder;
+    folderDialog.close();
+  } catch (error) {
+    folderFeedback.textContent = labels[error.message] ?? labels.connection;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+// Links shared from the phone's share sheet (or an iOS Shortcut) open "/?add=…".
+function prefillShared() {
+  const url = new URL(location.href);
+  const shared = ["add", "add_text", "add_title"].map(key => url.searchParams.get(key) ?? "").join(" ");
+  const links = shared.match(/https?:\/\/[^\s<>"]+/g);
+  ["add", "add_text", "add_title"].forEach(key => url.searchParams.delete(key));
+  history.replaceState({}, "", url);
+  if (!links) return;
+  input.value = [...new Set(links)].join("\n");
+  feedback.textContent = "";
+  const hint = document.createElement("p");
+  hint.className = "hint";
+  hint.textContent = labels.shared_hint;
+  form.append(hint);
+  input.focus();
+  form.addEventListener("submit", () => hint.remove(), {once: true});
+}
+
+search.addEventListener("input", () => { if (labels) renderSearch(); });
+
+function gigabytes(bytes) {
+  return (bytes / 1e9).toFixed(bytes < 1e10 ? 1 : 0);
+}
+
+/** Free space on the library disk; queued downloads wait while it is full. */
+function renderSpace(space) {
+  const node = document.querySelector("#space");
+  if (!space) {
+    node.textContent = "";
+    return;
+  }
+  node.textContent = labels.space_free.replace("{free}", gigabytes(space.free));
+  node.classList.toggle("warn", space.low);
+  const notice = space.full ? labels.space_full : space.low ? labels.space_low : "";
+  if (notice) feedback.textContent = notice;
+  else if ([labels.space_full, labels.space_low].includes(feedback.textContent)) feedback.textContent = "";
+}
+
+// "Download finished" notifications (browsers and home-screen web apps).
+function keyBytes(text) {
+  const raw = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(raw, (char) => char.charCodeAt(0));
+}
+
+async function setupNotifications() {
+  const button = document.querySelector("#notify");
+  if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) return;
+  const registration = await navigator.serviceWorker.register("/sw.js").catch(() => null);
+  const info = registration && await api("/api/push").catch(() => null);
+  if (!info || Notification.permission === "denied") return;
+  const current = await registration.pushManager.getSubscription();
+  if (current && info.endpoints.includes(current.endpoint)) return;
+  if (current && Notification.permission === "granted") {
+    await api("/api/push", current.toJSON()).catch(() => {});
+    return;
+  }
+  button.hidden = false;
+  button.addEventListener("click", async () => {
+    if (await Notification.requestPermission() !== "granted") {
+      feedback.textContent = labels.notify_denied;
+      return;
+    }
+    try {
+      const subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true, applicationServerKey: keyBytes(info.key),
+      });
+      await api("/api/push", subscription.toJSON());
+      button.hidden = true;
+      feedback.textContent = labels.notify_on;
+    } catch (error) {
+      feedback.textContent = labels[error.message] ?? labels.connection;
+    }
+  });
+}
+
+async function start() {
+  try {
+    labels = await api("/api/labels");
+    prefillShared();
+    setupNotifications();
+  } catch {
+    setTimeout(start, 2500);
+    return;
+  }
+  await refresh();
+  setInterval(refresh, 2200);
+}
+start();

@@ -1,0 +1,20 @@
+# TLS for the relay domain and every host subdomain. A wildcard certificate
+# needs a DNS challenge: build Caddy with your DNS provider's module, e.g.
+#   xcaddy build --with github.com/caddy-dns/cloudflare
+{
+	email {$ACME_EMAIL}
+}
+
+{$RELAY_DOMAIN}, *.{$RELAY_DOMAIN} {
+	tls {
+		dns cloudflare {$CLOUDFLARE_API_TOKEN}
+	}
+	reverse_proxy 127.0.0.1:7000 {
+		# Video streams and the host tunnels are long-lived.
+		flush_interval -1
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+}

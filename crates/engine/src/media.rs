@@ -1,0 +1,286 @@
+//! Media helpers built on ffmpeg/ffprobe: thumbnails and playback variants.
+//!
+//! - `compat`: H.264/AAC MP4 for files phones cannot play (WebM, MKV, VP9, AV1…)
+//! - `compact`: 720p ~2.5 Mbps MP4 for high-bitrate sources, for mobile data
+//!
+//! Everything is cached under `<state>/media`, keyed by path, size and mtime,
+//! so moving or replacing a file never serves a stale result.
+
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+/// Above this, a smaller version is prepared for mobile data.
+const COMPACT_BITRATE: u64 = 6_000_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Variant {
+    Compat,
+    Compact,
+}
+
+impl Variant {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "compat" => Some(Self::Compat),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Compat => "compat",
+            Self::Compact => "compact",
+        }
+    }
+
+    fn arguments(self) -> Vec<&'static str> {
+        let common = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-c:a", "aac"];
+        let mut args: Vec<&'static str> = match self {
+            Self::Compat => vec!["-vf", "scale='min(1920,iw)':-2", "-crf", "21", "-b:a", "160k"],
+            Self::Compact => vec!["-vf", "scale=-2:'min(720,ih)'", "-crf", "26", "-maxrate", "2500k", "-bufsize", "5000k", "-b:a", "128k"],
+        };
+        args.extend(common);
+        args
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Probe {
+    pub web_friendly: bool,
+    pub bitrate: Option<u64>,
+    pub height: Option<u64>,
+    pub duration: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Media {
+    ffmpeg: Option<PathBuf>,
+    ffprobe: Option<PathBuf>,
+    /// Tool search path, used when ffmpeg is installed after start.
+    path: Option<std::ffi::OsString>,
+    dir: PathBuf,
+}
+
+fn number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}
+
+impl Media {
+    pub fn new(ffmpeg: Option<PathBuf>, ffprobe: Option<PathBuf>, state: &Path) -> Self {
+        let dir = state.join("media");
+        let _ = fs::create_dir_all(&dir);
+        Self { ffmpeg, ffprobe, path: None, dir }
+    }
+
+    /// Finds ffmpeg/ffprobe on `path` at each use.
+    pub fn searching(path: std::ffi::OsString, state: &Path) -> Self {
+        let mut media = Self::new(None, None, state);
+        media.path = Some(path);
+        media
+    }
+
+    fn tool(&self, fixed: &Option<PathBuf>, name: &str) -> Option<PathBuf> {
+        fixed.clone().or_else(|| crate::download::search(self.path.as_ref()?, name))
+    }
+
+    fn ffmpeg(&self) -> Option<PathBuf> {
+        self.tool(&self.ffmpeg, "ffmpeg")
+    }
+
+    fn ffprobe(&self) -> Option<PathBuf> {
+        self.tool(&self.ffprobe, "ffprobe")
+    }
+
+    pub fn available(&self) -> bool {
+        self.ffmpeg().is_some() && self.ffprobe().is_some()
+    }
+
+    /// Stable cache key for the current version of a file.
+    pub fn key(path: &Path) -> Option<String> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        let mut hasher = Sha256::new();
+        hasher.update(path.to_string_lossy().as_bytes());
+        hasher.update(meta.len().to_le_bytes());
+        hasher.update(modified.to_le_bytes());
+        Some(hex::encode(&hasher.finalize()[..12]))
+    }
+
+    pub fn variant_path(&self, path: &Path, variant: Variant) -> Option<PathBuf> {
+        Some(self.dir.join(format!("{}.{}.mp4", Self::key(path)?, variant.name())))
+    }
+
+    /// Variants already prepared for this file.
+    pub fn ready(&self, path: &Path) -> Vec<Variant> {
+        [Variant::Compat, Variant::Compact]
+            .into_iter()
+            .filter(|v| self.variant_path(path, *v).is_some_and(|p| p.is_file()))
+            .collect()
+    }
+
+    pub fn probe(&self, path: &Path) -> Option<Probe> {
+        let ffprobe = self.ffprobe()?;
+        let mut command = Command::new(ffprobe);
+        command
+            .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+            .arg(path);
+        let stdout = run_for(&mut command, PROBE_LIMIT)?;
+        let info: Value = serde_json::from_slice(&stdout).ok()?;
+        let streams = info["streams"].as_array().cloned().unwrap_or_default();
+        let video = streams.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
+        let audio = streams.iter().find(|s| s["codec_type"] == "audio");
+        let format = info["format"]["format_name"].as_str().unwrap_or("");
+        let video_ok = video.is_some_and(|v| matches!(v["codec_name"].as_str(), Some("h264" | "hevc")));
+        let audio_ok = audio.is_none_or(|a| matches!(a["codec_name"].as_str(), Some("aac" | "mp3" | "alac")));
+        let container_ok = format.contains("mp4") || format.contains("mov");
+        Some(Probe {
+            web_friendly: container_ok && video_ok && audio_ok,
+            bitrate: number(&info["format"]["bit_rate"]).map(|b| b as u64),
+            height: video.and_then(|v| v["height"].as_u64()),
+            duration: number(&info["format"]["duration"]),
+        })
+    }
+
+    /// Which variants this file should get.
+    pub fn wanted(&self, probe: &Probe) -> Vec<Variant> {
+        let mut wanted = Vec::new();
+        if !probe.web_friendly {
+            wanted.push(Variant::Compat);
+        }
+        if probe.bitrate.is_some_and(|b| b > COMPACT_BITRATE) || probe.height.is_some_and(|h| h > 1080) {
+            wanted.push(Variant::Compact);
+        }
+        wanted
+    }
+
+    /// Transcodes into a temporary file and renames it into place when complete.
+    pub fn transcode(&self, path: &Path, variant: Variant) -> bool {
+        let (Some(ffmpeg), Some(target)) = (self.ffmpeg(), self.variant_path(path, variant)) else {
+            return false;
+        };
+        let temporary = target.with_extension("part.mp4");
+        let mut command = Command::new(ffmpeg);
+        command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(path)
+            .args(["-map", "0:v:0", "-map", "0:a:0?", "-sn"]).args(variant.arguments()).arg(&temporary)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        lower_priority(&mut command);
+        let ok = command.status().is_ok_and(|s| s.success()) && fs::rename(&temporary, &target).is_ok();
+        if !ok {
+            let _ = fs::remove_file(&temporary);
+        }
+        ok
+    }
+
+    /// Cached JPEG poster frame, generated on first request.
+    pub fn thumbnail(&self, path: &Path) -> Option<PathBuf> {
+        let target = self.dir.join(format!("{}.jpg", Self::key(path)?));
+        if target.is_file() {
+            return Some(target);
+        }
+        let ffmpeg = self.ffmpeg()?;
+        let duration = self.probe(path).and_then(|p| p.duration).unwrap_or(0.0);
+        let at = (duration * 0.12).clamp(0.0, 60.0);
+        let temporary = target.with_extension("part.jpg");
+        for seek in [at, 0.0] {
+            let mut command = Command::new(&ffmpeg);
+            command
+                .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{seek:.2}"), "-i"])
+                .arg(path)
+                .args(["-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "4"])
+                .arg(&temporary);
+            if run_for(&mut command, THUMBNAIL_LIMIT).is_some() && temporary.is_file() && fs::rename(&temporary, &target).is_ok() {
+                return Some(target);
+            }
+        }
+        let _ = fs::remove_file(&temporary);
+        None
+    }
+}
+
+/// ffprobe/ffmpeg can block forever opening a file, e.g. while macOS waits for
+/// the user to allow access to an external drive; never let that wedge a worker.
+const PROBE_LIMIT: Duration = Duration::from_secs(30);
+const THUMBNAIL_LIMIT: Duration = Duration::from_secs(60);
+
+/// Runs to completion within `limit`, returning stdout on success; killed otherwise.
+fn run_for(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stdout.read_to_end(&mut buffer);
+        buffer
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let output = reader.join().ok()?;
+    status.filter(|s| s.success()).map(|_| output)
+}
+
+#[cfg(unix)]
+fn lower_priority(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // Keep streaming smooth while a variant is being prepared.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn lower_priority(_: &mut Command) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs ffmpeg/ffprobe on PATH (Homebrew); skipped otherwise.
+    #[test]
+    fn webm_gets_a_phone_friendly_copy_and_a_thumbnail() {
+        let tools = crate::download::Tools::detect(None, None);
+        let (Some(ffmpeg), Some(ffprobe)) = (tools.find("ffmpeg"), tools.find("ffprobe")) else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("video-media-{}", video_core::devices::token(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("clip.webm");
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24:duration=2", "-c:v", "libvpx-vp9", "-b:v", "200k"])
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let media = Media::new(Some(ffmpeg), Some(ffprobe), &dir);
+        let probe = media.probe(&source).unwrap();
+        assert!(!probe.web_friendly);
+        assert_eq!(media.wanted(&probe), vec![Variant::Compat]);
+        assert!(media.transcode(&source, Variant::Compat));
+        assert_eq!(media.ready(&source), vec![Variant::Compat]);
+        let copy = media.variant_path(&source, Variant::Compat).unwrap();
+        assert!(media.probe(&copy).unwrap().web_friendly);
+        let thumb = media.thumbnail(&source).unwrap();
+        assert!(fs::metadata(thumb).unwrap().len() > 500);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
