@@ -191,26 +191,33 @@ pub(crate) fn migrate_jobs(db: &Connection) -> rusqlite::Result<()> {
     if !has_diagnostics {
         db.execute_batch("ALTER TABLE jobs ADD COLUMN diagnostics TEXT")?;
     }
-    // Re-mask any diagnostics already on disk with the current, stronger rules, so a
-    // log written by an earlier engine (whose masking may have let a secret through)
-    // cannot keep it. Masking is idempotent, so re-running this on already-clean rows
-    // is harmless; the retention cap keeps the row count small.
-    remask_existing_diagnostics(db)?;
+    // Purge any diagnostics already on disk that the current masker cannot *prove*
+    // safe, so a log an older, weaker engine wrote cannot keep a secret it let through.
+    purge_unsafe_diagnostics(db)?;
     Ok(())
 }
 
-/// Re-applies [`diagnostics::mask`] to every stored diagnostic log. A secret that an
-/// older, weaker mask left in the database is scrubbed on the next startup.
-fn remask_existing_diagnostics(db: &Connection) -> rusqlite::Result<()> {
+/// Text left in place of an old diagnostic log whose safety cannot be proven.
+const CLEARED_DIAGNOSTICS: &str = "[舊診斷內容已清除]";
+
+/// Clears the body of every stored diagnostic log that is not provably safe under the
+/// current masker, keeping the row and its status/time metadata. The safe standard is
+/// deliberately strict: a log is kept only when masking leaves it byte-for-byte
+/// unchanged (so the old, possibly weaker masker could not have differed from this one
+/// on it). Everything else — a log the old masker wrote, or one whose value boundaries
+/// the fail-closed masker would now draw differently — has its body replaced with
+/// [`CLEARED_DIAGNOSTICS`]. Idempotent: the marker masks to itself, so a second run
+/// leaves cleared rows untouched. (This does not claim to overwrite freed SQLite
+/// pages; it removes the value from the logical row.)
+fn purge_unsafe_diagnostics(db: &Connection) -> rusqlite::Result<()> {
     let rows: Vec<(String, String)> = {
         let mut stmt = db.prepare("SELECT id, diagnostics FROM jobs WHERE diagnostics IS NOT NULL")?;
         let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (id, log) in rows {
-        let masked = diagnostics::mask(&log);
-        if masked != log {
-            db.execute("UPDATE jobs SET diagnostics=?1 WHERE id=?2", params![masked, id])?;
+        if log != CLEARED_DIAGNOSTICS && diagnostics::mask(&log) != log {
+            db.execute("UPDATE jobs SET diagnostics=?1 WHERE id=?2", params![CLEARED_DIAGNOSTICS, id])?;
         }
     }
     Ok(())
@@ -555,11 +562,17 @@ impl Engine {
                         if files::resolve(path).parent() == Some(resolved_dir.as_path()) && path.is_file() {
                             files.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
                         }
-                    } else if line.contains("Playwright") || line.contains("加密媒體") || line.to_ascii_lowercase().contains("error:") {
-                        // Mask before truncating: the stored line is redacted while whole,
-                        // so the per-line 500-char cap can never split a secret and leave
-                        // its tail behind.
-                        errors.push(diagnostics::mask(line).chars().take(500).collect());
+                    } else if line.contains("Playwright") || line.contains("加密媒體")
+                        || line.to_ascii_lowercase().contains("error:")
+                        || diagnostics::looks_sensitive(line)
+                    {
+                        // Collect the line *raw* (only length-bounded): masking happens
+                        // once, below, over the joined block, so a secret whose key and
+                        // value straddle two lines (a dangling `key:` / an unclosed quote)
+                        // is still masked as a unit. `looks_sensitive` keeps a secret's
+                        // key line even when it carries no "error:" marker, so its wrapped
+                        // value is seen in context rather than reaching the log alone.
+                        errors.push(line.chars().take(500).collect());
                     }
                 });
                 if success && !files.is_empty() {
@@ -570,7 +583,9 @@ impl Engine {
                 let failure = diagnostics::classify(&error_lines);
                 reason = failure.code;
                 diag.note(format!("  → {}（{}）", failure.code, if failure.retryable { "暫時，將重試" } else { "永久" }));
-                for line in &error_lines {
+                // Mask the error block as one text so cross-line continuations are caught,
+                // then indent each line into the log. `render()` masks again as a backstop.
+                for line in diagnostics::mask(&error_lines.join("\n")).split('\n') {
                     diag.note(format!("  {line}"));
                 }
                 if failure.retryable {
@@ -989,21 +1004,65 @@ mod tests {
     }
 
     #[test]
-    fn migration_remasks_existing_diagnostics() {
-        // A log stored by an earlier engine still holds a raw secret. Re-running the
-        // migration (every startup) must scrub it with the current, stronger rules.
+    fn migration_clears_old_diagnostics_unless_provably_safe() {
+        // Logs an earlier, weaker engine may have written. The migration (every
+        // startup) keeps a log only when the current masker leaves it byte-for-byte
+        // unchanged; anything else — including shapes an older value-boundary masker
+        // would have let a secret survive — has its body cleared while the row and its
+        // status/error metadata stay.
         let db = rusqlite::Connection::open_in_memory().unwrap();
         migrate_jobs(&db).unwrap();
+        let unsafe_logs = [
+            // Unclosed quote wrapping the secret onto the next line.
+            ("r0", "password=\"prefix\nERROR: fake-token-old\""),
+            // A dangling key whose value's own line lost the key to truncation.
+            ("r1", "Authorization:\nfake-token-old-orphan-truncated"),
+            // Percent-encoded `&` an old masker decoded into an early boundary.
+            ("r2", "token=prefix%26fake-token-old"),
+            // Plain inline secrets.
+            ("r3", "Cookie: fake-token-old\n--password fake-pw-old"),
+        ];
+        for (id, log) in unsafe_logs {
+            db.execute(
+                "INSERT INTO jobs(id,url,title,host,status,error,diagnostics) \
+                 VALUES(?1,'u','t','h','failed','login',?2)",
+                params![id, log],
+            )
+            .unwrap();
+        }
+        // A provably-safe log (no secret, masks to itself) must be kept verbatim.
+        let safe = "嘗試 1/4\n  → removed（永久）\n  ERROR: Video unavailable";
         db.execute(
             "INSERT INTO jobs(id,url,title,host,status,error,diagnostics) \
-             VALUES('old','u','t','h','failed','login','Cookie: fake-token-old\n--password fake-pw-old')",
-            [],
+             VALUES('safe','u','t','h','failed','removed',?1)",
+            params![safe],
         )
         .unwrap();
+
         migrate_jobs(&db).unwrap();
-        let d: String = db.query_row("SELECT diagnostics FROM jobs WHERE id='old'", [], |r| r.get(0)).unwrap();
-        assert!(!d.contains("fake-token-old"), "old cookie secret must be scrubbed: {d}");
-        assert!(!d.contains("fake-pw-old"), "old password secret must be scrubbed: {d}");
+
+        for (id, _) in unsafe_logs {
+            let d: String = db.query_row("SELECT diagnostics FROM jobs WHERE id=?1", params![id], |r| r.get(0)).unwrap();
+            assert_eq!(d, CLEARED_DIAGNOSTICS, "an unprovable old log is cleared: {id}");
+            // The row and its metadata survive the clear.
+            let (status, error): (String, String) =
+                db.query_row("SELECT status,error FROM jobs WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(status, "failed", "row metadata kept: {id}");
+            assert_eq!(error, "login", "row metadata kept: {id}");
+        }
+        for secret in ["fake-token-old", "fake-pw-old", "fake-token-old-orphan-truncated"] {
+            let hit: i64 = db
+                .query_row("SELECT COUNT(*) FROM jobs WHERE diagnostics LIKE '%' || ?1 || '%'", params![secret], |r| r.get(0))
+                .unwrap();
+            assert_eq!(hit, 0, "secret `{secret}` must be gone from every row");
+        }
+        let kept: String = db.query_row("SELECT diagnostics FROM jobs WHERE id='safe'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, safe, "a provably-safe log is kept verbatim");
+
+        // Idempotent: a second migration leaves the cleared rows untouched.
+        migrate_jobs(&db).unwrap();
+        let d: String = db.query_row("SELECT diagnostics FROM jobs WHERE id='r0'", [], |r| r.get(0)).unwrap();
+        assert_eq!(d, CLEARED_DIAGNOSTICS, "migration is idempotent on cleared rows");
     }
 
     #[test]
@@ -1251,6 +1310,63 @@ mod tests {
             for secret in ["fake-token-aaa", "fake-sid-bbb", "fake-bearer-ccc", "fake-pw-ddd"] {
                 assert!(!log.contains(secret), "secret `{secret}` leaked into the database: {log}");
             }
+        }
+
+        /// Scans every column of every table for `needle`.
+        fn db_contains(engine: &Engine, needle: &str) -> bool {
+            let db = engine.db.lock().unwrap();
+            let tables: Vec<String> = {
+                let mut s = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").unwrap();
+                let rows = s.query_map([], |r| r.get::<_, String>(0)).unwrap();
+                rows.flatten().collect()
+            };
+            for t in &tables {
+                let cols: Vec<String> = {
+                    let mut s = db.prepare(&format!("PRAGMA table_info(\"{t}\")")).unwrap();
+                    let rows = s.query_map([], |r| r.get::<_, String>(1)).unwrap();
+                    rows.flatten().collect()
+                };
+                for c in &cols {
+                    let q = format!("SELECT COUNT(*) FROM \"{t}\" WHERE CAST(\"{c}\" AS TEXT) LIKE '%' || ?1 || '%'");
+                    let n: i64 = db.query_row(&q, params![needle], |r| r.get(0)).unwrap_or(0);
+                    if n > 0 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        /// The multi-line shapes the third QA review found reversible — a value wrapped
+        /// past an unclosed quote, a dangling key, a percent-encoded `&`, an obfuscated
+        /// key, userinfo — printed by a real run must not survive anywhere in the DB.
+        #[test]
+        fn a_multiline_secret_never_reaches_the_database() {
+            // Each line is collectible (an `error:` marker or its own sensitive key); no
+            // single quotes, so the shell stub echoes the block verbatim.
+            let err = concat!(
+                "ERROR: --password \"prefix\"fake-secret-01\n",
+                "password=\"prefix\n",
+                "ERROR: fake-secret-02\"\n",
+                "token=prefix%26fake-secret-03\n",
+                "ERROR: id=1&key%3Dfake-secret-04\n",
+                "ERROR: {\"access_token\":\"fake-secret-05\"}\n",
+                "Authorization: Bearer fake-secret-06\n",
+                "ERROR: https://u:fake-secret-07@h/x\n",
+                "cookie; sid=fake-secret-08; path=/",
+            );
+            let fx = fixture(99, false, err, "0");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, _error, _diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "failed");
+            for n in 1..=8 {
+                let secret = format!("fake-secret-{n:02}");
+                assert!(!db_contains(&fx.engine, &secret), "secret `{secret}` reached the database");
+            }
+            // The matrix of single-line formats, too — none may survive a real run.
+            assert!(!db_contains(&fx.engine, "fake-"), "no secret fragment anywhere in the DB");
         }
 
         /// A real failing run must enforce the diagnostics retention cap, not just the
