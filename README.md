@@ -125,7 +125,7 @@
 | `crates/engine` | 核心服務：下載佇列（yt-dlp）、片庫、HTTP 串流、轉檔、Web Push、內建網頁 |
 | `crates/relay` | 中繼服務：通道、授權、用量計算、Stripe 訂閱 |
 | `apps/host` | Mac / Windows 主機 App（Tauri 2） |
-| `apps/ios` | iPhone App（SwiftUI、AVKit）：片庫、原生播放器、配對、分享選單 |
+| `apps/ios` | iPhone App（SwiftUI、AVKit）：片庫、原生播放器、配對、分享選單；`Mac/` 為 Mac 原生片庫視窗（與 iPhone 共用模型），內嵌在主機 App 的 `Contents/Helpers` |
 | `apps/mobile` | Android 過渡版（Tauri 2，開啟網頁版） |
 | `deploy/relay` | Relay 部署範本（systemd、Caddy） |
 | `docs` | [產品規劃](docs/PRD.md)、[Relay 部署](docs/RELAY.md)、[發版流程](docs/RELEASE.md) |
@@ -144,8 +144,11 @@ VIDEO_STATE=/tmp/video-dev cargo run -p video-engine
 # 主機 App
 cd apps/host && cargo tauri dev
 
-# iPhone App：產生 Xcode 專案後用 Xcode 開啟 apps/ios/Reelden.xcodeproj
+# iPhone App 與 Mac 片庫視窗：產生 Xcode 專案後用 Xcode 開啟 apps/ios/Reelden.xcodeproj
 apps/ios/generate.sh
+
+# 主機 App 連同 Mac 原生片庫視窗打包（先建置片庫視窗）
+apps/ios/mac-build.sh && cd apps/host && cargo tauri build --bundles app --config tauri.mac-helper.conf.json
 ```
 
 版本號只寫在工作區 `Cargo.toml`（`[workspace.package] version`）：Mac／Windows 主機 App 與 iPhone App 都用這個版本。

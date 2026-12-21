@@ -51,6 +51,22 @@
 "folder.delete" = "刪除資料夾";
 "folder.delete_title %@" = "刪除資料夾「%@」？";
 "folder.delete_message" = "只能刪除空的資料夾，裡面的影片請先搬走或刪除。";
+/* Mac */
+"mac.add_download" = "加入下載…";
+"mac.refresh" = "重新整理";
+"mac.sign_in.title" = "從選單列開啟片庫";
+"mac.sign_in.body" = "按選單列的 Reelden 圖示，選「開啟片庫」，這個視窗會自動以這台電腦登入。也可以貼上另一台電腦的配對連結。";
+"mac.signing_in" = "登入中…";
+"mac.offline.body" = "確認 Reelden 正在選單列執行，以及網路連線正常。";
+"mac.signed_out.body" = "這個視窗的登入已失效。從選單列的 Reelden 選「開啟片庫」即可重新登入。";
+"mac.drop_hint" = "放開以加入下載";
+"mac.column.name" = "名稱";
+"mac.column.watched" = "觀看";
+"mac.column.format" = "格式";
+"mac.reveal" = "在 Finder 中顯示";
+"mac.watched" = "已看完";
+"mac.left %lld" = "剩 %lld 分鐘";
+"mac.empty.body" = "按 ⌘N 貼上網址，或把瀏覽器的網址拖進這個視窗。";
 /* Player */
 "player.next" = "下一集";
 "player.next_in %lld" = "%lld 秒後播放下一集";

@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "macOS": {
+      "files": {
+        "Helpers/Reelden Library.app": "../ios/build/Reelden Library.app"
+      }
+    }
+  }
+}
