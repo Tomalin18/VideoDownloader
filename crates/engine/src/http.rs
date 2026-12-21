@@ -395,13 +395,29 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     let Some(folder) = registered else {
         return error(StatusCode::BAD_REQUEST, "invalid_folder");
     };
+    // Optional file name; only for a single link, since several videos can't share one name.
+    let name = match payload.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => crate::download::chosen_name(text),
+        Some(_) => return error(StatusCode::BAD_REQUEST, "invalid_name"),
+    };
+    if name.is_some() && parsed.len() > 1 {
+        return error(StatusCode::BAD_REQUEST, "invalid_name");
+    }
     let Ok(tx) = db.transaction() else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid");
     };
     for (url, address) in parsed {
         let _ = tx.execute(
-            "INSERT INTO jobs(id,url,title,host,status,folder) VALUES(?1,?2,?3,?4,'queued',?5)",
-            params![devices::token(16), url, net::provisional_title(&address), address.host_str().unwrap_or(""), folder],
+            "INSERT INTO jobs(id,url,title,host,status,folder,name) VALUES(?1,?2,?3,?4,'queued',?5,?6)",
+            params![
+                devices::token(16),
+                url,
+                name.clone().unwrap_or_else(|| net::provisional_title(&address)),
+                address.host_str().unwrap_or(""),
+                folder,
+                name
+            ],
         );
     }
     if tx.commit().is_err() {

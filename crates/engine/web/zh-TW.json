@@ -29,6 +29,7 @@
   "folder_count": "{count} 個資料夾",
   "category_empty": "目前沒有資料夾",
   "invalid_folder": "請輸入有效的資料夾名稱。",
+  "invalid_name": "自訂檔名只能用在單一網址。",
   "folder_exists": "這個資料夾名稱已存在。",
   "folder_failed": "無法建立資料夾，請確認 TomaSSD 可寫入。",
   "progress": "下載進度",
