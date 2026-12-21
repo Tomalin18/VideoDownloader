@@ -3,6 +3,10 @@ on:
   push:
   pull_request:
 
+# CI only reads the repository; no job pushes or publishes.
+permissions:
+  contents: read
+
 jobs:
   test:
     strategy:
@@ -24,6 +28,37 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
 
+  # Native Mac library app tests, incl. the MenuEnvironmentTests regression guard
+  # for the context-menu `@Environment(AppModel.self)` crash (PR #31). These are
+  # Xcode tests that `cargo test` does not run, so the guard needs its own macOS job.
+  mac-library-tests:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: xcodegen
+        run: brew install xcodegen
+      - name: Generate the Xcode project
+        run: apps/ios/generate.sh
+      - name: Test the Mac library app (ad hoc signed)
+        run: |
+          xcodebuild test \
+            -project apps/ios/Reelden.xcodeproj \
+            -scheme ReeldenMac \
+            -destination 'platform=macOS' \
+            CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES
+
+  # Guards the Mac packaging path against bundling a stale library helper
+  # (apps/ios/verify-helper.sh, wired as beforeBundleCommand in
+  # tauri.mac-helper.conf.json). macOS-only: the test builds a .app with PlistBuddy.
+  packaging-guard:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: verify-helper staleness guard
+        run: sh apps/ios/verify-helper.test.sh
+
   # Web front-end regression tests (plain Node, no bundler). Runs on Linux only
   # to save CI time; the suite is OS-independent. See crates/engine/web/tests.
   web-tests:
@@ -35,3 +70,7 @@ jobs:
           node-version: 20
       - name: Glow preparing-ring reattach regression test
         run: node crates/engine/web/tests/glow-reattach.test.mjs
+      - name: Download failure reason/retry presentation test
+        run: node crates/engine/web/tests/failure-reason.test.mjs
+      - name: Diagnostics dialog layout regression test
+        run: node crates/engine/web/tests/diagnostics-dialog.test.mjs
