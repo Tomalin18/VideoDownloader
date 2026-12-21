@@ -23,3 +23,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
+
+  # Web front-end regression tests (plain Node, no bundler). Runs on Linux only
+  # to save CI time; the suite is OS-independent. See crates/engine/web/tests.
+  web-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Glow preparing-ring reattach regression test
+        run: node crates/engine/web/tests/glow-reattach.test.mjs
