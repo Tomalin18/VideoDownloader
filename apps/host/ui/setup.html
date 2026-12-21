@@ -37,12 +37,22 @@
       <button id="recheck" data-t="setup.recheck"></button>
     </div>
     <p id="url" class="grow"></p>
+    <p id="remote-feedback" class="feedback" role="status"></p>
   </section>
   <section>
     <h2 data-t="setup.pair"></h2>
     <p class="hint" data-t="setup.pair_hint"></p>
     <p id="service" class="muted"></p>
     <div class="row"><button id="pair" class="primary" data-t="setup.open_pair"></button></div>
+  </section>
+  <section>
+    <h2 data-t="setup.version"></h2>
+    <p id="version" class="hint"></p>
+    <div class="row">
+      <button id="check-update" data-t="setup.check_update"></button>
+      <button id="install-update" class="primary" data-t="setup.install_update" hidden></button>
+    </div>
+    <p id="update-feedback" class="feedback" role="status"></p>
   </section>
   <p id="feedback" class="feedback" role="status"></p>
   <script src="host.js"></script>

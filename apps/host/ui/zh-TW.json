@@ -37,6 +37,15 @@
     "tailscale_ready": "Tailscale 已連線：{dns}",
     "install_tailscale": "下載 Tailscale",
     "recheck": "重新檢查",
+    "rechecked": "已重新檢查（{time}）",
+    "version": "版本",
+    "version_current": "目前版本：{version}",
+    "check_update": "檢查更新",
+    "install_update": "更新並重新啟動",
+    "update_none": "已是最新版本。",
+    "update_found": "有新版本 {version} 可以安裝。",
+    "update_installing": "正在下載並安裝，完成後會自動重新啟動…",
+    "update_dev": "開發版不會自動更新。",
     "enable_remote": "啟用外部存取",
     "remote_ready": "外部網址：{url}",
     "service": "服務狀態：{status}",
@@ -85,6 +94,7 @@
     "revoked": "已撤銷，該裝置的播放會立即中斷。"
   },
   "errors": {
+    "update_failed": "無法檢查更新，請確認網路後再試。",
     "library_unwritable": "無法寫入這個資料夾，請選擇其他位置。",
     "library_missing": "找不到儲存位置，請確認磁碟已連接。",
     "state_unwritable": "無法寫入設定資料夾。",

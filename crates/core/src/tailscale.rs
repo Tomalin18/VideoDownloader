@@ -34,9 +34,18 @@ pub fn binary() -> Option<PathBuf> {
     candidates.iter().map(PathBuf::from).find(|path| path.is_file())
 }
 
+/// The command-line tool. On macOS the app's own binary doubles as the CLI, but started
+/// from another app it may open (and restart) the Tailscale app instead; the variable
+/// keeps it a command.
+fn command(binary: PathBuf) -> Command {
+    let mut command = Command::new(binary);
+    command.env("TAILSCALE_BE_CLI", "1");
+    command
+}
+
 fn json(args: &[&str]) -> Result<Value> {
     let binary = binary().ok_or_else(|| Error::new("tailscale_missing"))?;
-    let output = run_with_timeout(Command::new(binary).args(args), Duration::from_secs(10))
+    let output = run_with_timeout(command(binary).args(args), Duration::from_secs(10))
         .map_err(|e| Error::with("tailscale_failed", e))?;
     serde_json::from_slice(&output.stdout).map_err(|_| Error::with("tailscale_failed", String::from_utf8_lossy(&output.stderr)))
 }
@@ -95,7 +104,7 @@ pub fn enable(local_port: u16) -> Result<String> {
     let port = HTTPS_PORTS.into_iter().find(|port| !used.contains(port)).ok_or_else(|| Error::new("https_ports_busy"))?;
     let binary = binary().ok_or_else(|| Error::new("tailscale_missing"))?;
     let output = run_with_timeout(
-        Command::new(binary).args(["serve", "--bg", &format!("--https={port}"), &target]),
+        command(binary).args(["serve", "--bg", &format!("--https={port}"), &target]),
         Duration::from_secs(30),
     )
     .map_err(|e| Error::with("tailscale_failed", e))?;

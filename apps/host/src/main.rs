@@ -39,15 +39,20 @@ const UPDATER: Option<(&str, &str)> = match (option_env!("VIDEO_UPDATER_PUBKEY")
     _ => None,
 };
 
+fn updater(app: &AppHandle) -> CommandResult<Option<tauri_plugin_updater::Updater>> {
+    use tauri_plugin_updater::UpdaterExt;
+    let Some((key, endpoint)) = UPDATER else { return Ok(None) };
+    let endpoint = endpoint.parse().map_err(|e| Error::with("update_failed", e))?;
+    app.updater_builder().pubkey(key).endpoints(vec![endpoint])
+        .and_then(|builder| builder.build())
+        .map(Some)
+        .map_err(|e| Error::with("update_failed", e))
+}
+
 /// Checks for a signed update; installs it and restarts when found.
 /// Downloads in progress are requeued by the normal shutdown path.
 async fn update(app: AppHandle) -> CommandResult<bool> {
-    use tauri_plugin_updater::UpdaterExt;
-    let Some((key, endpoint)) = UPDATER else { return Ok(false) };
-    let endpoint = endpoint.parse().map_err(|e| Error::with("update_failed", e))?;
-    let updater = app.updater_builder().pubkey(key).endpoints(vec![endpoint])
-        .and_then(|builder| builder.build())
-        .map_err(|e| Error::with("update_failed", e))?;
+    let Some(updater) = updater(&app)? else { return Ok(false) };
     let Some(found) = updater.check().await.map_err(|e| Error::with("update_failed", e))? else {
         return Ok(false);
     };
@@ -149,6 +154,32 @@ struct HostState {
     license: Option<video_relay::license::License>,
     /// yt-dlp / ffmpeg found (installed automatically by the engine when missing).
     tools: video_engine::tools::Status,
+}
+
+#[derive(Serialize)]
+struct UpdateCheck {
+    current: String,
+    /// Newer version on the update channel, if any.
+    latest: Option<String>,
+    /// False for development builds, which never update themselves.
+    enabled: bool,
+}
+
+/// "Check for updates" in setup: looks only; `install_update` applies it.
+#[tauri::command]
+async fn check_update(app: AppHandle) -> CommandResult<UpdateCheck> {
+    let current = app.package_info().version.to_string();
+    let Some(updater) = updater(&app)? else {
+        return Ok(UpdateCheck { current, latest: None, enabled: false });
+    };
+    let found = updater.check().await.map_err(|e| Error::with("update_failed", e))?;
+    Ok(UpdateCheck { current, latest: found.map(|update| update.version), enabled: true })
+}
+
+/// Installs the update and restarts the app (the window closes and reopens).
+#[tauri::command]
+async fn install_update(app: AppHandle) -> CommandResult<bool> {
+    update(app).await
 }
 
 #[tauri::command]
@@ -444,7 +475,8 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             host_state, choose_library, enable_remote, enable_relay, set_license, open_billing, create_invitation, device_listing,
-            invitation_approved, decide_request, revoke_device, open_window, open_external, copy_text
+            invitation_approved, decide_request, revoke_device, open_window, open_external, copy_text,
+            check_update, install_update
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
