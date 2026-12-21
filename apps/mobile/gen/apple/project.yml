@@ -1,6 +1,6 @@
 name: video-mobile
 options:
-  bundleIdPrefix: app.videodownloader.mobile
+  bundleIdPrefix: app.reelden.mobile
   deploymentTarget:
     iOS: 16.0
 fileGroups: [../../src]
@@ -11,7 +11,7 @@ settingGroups:
   app:
     base:
       PRODUCT_NAME: Reelden
-      PRODUCT_BUNDLE_IDENTIFIER: app.videodownloader.mobile
+      PRODUCT_BUNDLE_IDENTIFIER: app.reelden.mobile
       DEVELOPMENT_TEAM: TMQU43F66F
       CODE_SIGN_STYLE: Automatic
 targetTemplates:
@@ -117,7 +117,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: ShareExtension
-        PRODUCT_BUNDLE_IDENTIFIER: app.videodownloader.mobile.share
+        PRODUCT_BUNDLE_IDENTIFIER: app.reelden.mobile.share
         DEVELOPMENT_TEAM: TMQU43F66F
         CODE_SIGN_STYLE: Automatic
         SWIFT_VERSION: "5.0"

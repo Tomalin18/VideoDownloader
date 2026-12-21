@@ -190,14 +190,14 @@
 			path = ../../src;
 			sourceTree = "<group>";
 		};
-		"TEMP_68FFDEA6-621B-493E-98D1-A633031EBBC7" /* arm64 */ = {
+		"TEMP_18D66E26-889E-4B3C-90FD-029790107B64" /* arm64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = arm64;
 			sourceTree = "<group>";
 		};
-		"TEMP_9960206D-6C9B-49D8-919D-A10A5C79E0EE" /* x86_64 */ = {
+		"TEMP_930F1DBC-FAAF-4DD4-9AFC-D8B7C9F4BB46" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
@@ -364,7 +364,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = app.videodownloader.mobile.share;
+				PRODUCT_BUNDLE_IDENTIFIER = app.reelden.mobile.share;
 				PRODUCT_NAME = ShareExtension;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
@@ -442,7 +442,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = app.videodownloader.mobile.share;
+				PRODUCT_BUNDLE_IDENTIFIER = app.reelden.mobile.share;
 				PRODUCT_NAME = ShareExtension;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
@@ -461,7 +461,7 @@
 				CODE_SIGN_ENTITLEMENTS = "video-mobile_iOS/video-mobile_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = TMQU43F66F;
+				DEVELOPMENT_TEAM = "TMQU43F66F";
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -475,8 +475,8 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = app.videodownloader.mobile;
-				PRODUCT_NAME = Reelden;
+				PRODUCT_BUNDLE_IDENTIFIER = app.reelden.mobile;
+				PRODUCT_NAME = "Reelden";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALID_ARCHS = arm64;
@@ -494,7 +494,7 @@
 				CODE_SIGN_ENTITLEMENTS = "video-mobile_iOS/video-mobile_iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = TMQU43F66F;
+				DEVELOPMENT_TEAM = "TMQU43F66F";
 				ENABLE_BITCODE = NO;
 				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
 				FRAMEWORK_SEARCH_PATHS = (
@@ -508,8 +508,8 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
-				PRODUCT_BUNDLE_IDENTIFIER = app.videodownloader.mobile;
-				PRODUCT_NAME = Reelden;
+				PRODUCT_BUNDLE_IDENTIFIER = app.reelden.mobile;
+				PRODUCT_NAME = "Reelden";
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				VALID_ARCHS = arm64;
