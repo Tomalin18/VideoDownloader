@@ -85,11 +85,12 @@ enum Demo {
     /// Writes one share into the inbox as its own file (used by the share extension).
     /// Throws if the shared container is unavailable or the write fails, so the caller
     /// shows an error instead of a false "added".
-    static func enqueueShare(url: String, folder: String, name: String?) throws {
+    static func enqueueShare(url: String, folder: String, name: String?, audio: Bool = false) throws {
         guard let dir = inboxDirectory() else { throw ShareError.containerUnavailable }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var entry = ["url": url, "folder": folder]
         if let name, !name.isEmpty { entry["name"] = name }
+        if audio { entry["audio"] = "true" }
         let file = dir.appendingPathComponent(UUID().uuidString + ".json")
         let data = try JSONSerialization.data(withJSONObject: entry)
         try data.write(to: file, options: .atomic)
@@ -154,13 +155,15 @@ actor DemoBackend {
 
     // MARK: Writes
 
-    func add(url: String, folder: String, name: String?) {
+    func add(url: String, folder: String, name: String?, audio: Bool = false) {
         counter += 1
         let title = (name?.isEmpty == false) ? name! : Demo.text("demo.video.default", "示範影片")
+        let file = audio ? "\(title).m4a" : "\(title).mp4"
         jobs.insert(
             Job(id: "demo-\(counter)", title: title, host: "demo", status: "queued",
-                error: nil, files: ["\(title).mp4"], folder: folders.contains(folder) ? folder : unfiled,
-                progress: Job.Download(bytes: 0, percent: 0), variants: nil, watched: nil),
+                error: nil, files: [file], folder: folders.contains(folder) ? folder : unfiled,
+                progress: Job.Download(bytes: 0, percent: 0), variants: nil, watched: nil,
+                kind: audio ? "audio" : "video"),
             at: 0)
     }
 
@@ -289,7 +292,8 @@ actor DemoBackend {
         for entry in entries {
             guard let url = entry["url"] else { continue }
             let name = entry["name"]
-            add(url: url, folder: entry["folder"] ?? unfiled, name: name?.isEmpty == true ? nil : name)
+            add(url: url, folder: entry["folder"] ?? unfiled, name: name?.isEmpty == true ? nil : name,
+                audio: entry["audio"] == "true")
         }
     }
 

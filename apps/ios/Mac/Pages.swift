@@ -201,6 +201,7 @@ struct AddDownloadView: View {
     @State var url: String
     @State private var name = ""
     @State private var folder = ""
+    @State private var audio = false
     @State private var sending = false
     @State private var message: String?
 
@@ -208,6 +209,7 @@ struct AddDownloadView: View {
         Form {
             TextField("add.url", text: $url, prompt: Text("add.url_hint"))
             TextField("add.name", text: $name, prompt: Text("add.name_hint"))
+            Toggle("add.audio", isOn: $audio)
             Picker("add.folder", selection: $folder) {
                 ForEach(model.categories, id: \.self) { category in
                     Section(category) {
@@ -248,7 +250,7 @@ struct AddDownloadView: View {
         Task {
             do {
                 try await model.api?.add(url: url.trimmingCharacters(in: .whitespaces), folder: folder,
-                                          name: name.trimmingCharacters(in: .whitespaces))
+                                          name: name.trimmingCharacters(in: .whitespaces), audio: audio)
                 SharedStore.defaults.set(folder, forKey: "lastFolder")
                 await model.refresh()
                 dismiss()

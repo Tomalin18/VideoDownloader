@@ -34,6 +34,9 @@ struct Job: Decodable, Identifiable, Hashable {
     let progress: Download?
     let variants: [[String]]?
     let watched: [String: Watched]?
+    /// "video" or "audio"; missing from hosts before audio downloads, where a
+    /// nil kind is treated as video.
+    var kind: String? = nil
 
     var isDone: Bool { status == "done" }
     var isActive: Bool { ["queued", "running", "canceling"].contains(status) }
@@ -70,10 +73,19 @@ struct Video: Identifiable, Hashable {
         return min(1, watched.seconds / watched.duration)
     }
 
-    /// AVPlayer plays MP4/MOV (H.264/HEVC/AAC). Other files play from the host's
-    /// compatible copy once it has been prepared.
+    /// An audio-only download: no video track. The host serves it as-is and
+    /// AVPlayer plays it directly, so it never needs a compatible copy or variants.
+    /// New hosts mark it with kind == "audio"; for older hosts (nil kind) an audio
+    /// file extension is the only signal.
+    var isAudio: Bool {
+        job.kind == "audio" || ["m4a", "mp3", "aac"].contains((file as NSString).pathExtension.lowercased())
+    }
+
+    /// AVPlayer plays MP4/MOV (H.264/HEVC/AAC) and audio-only files directly. Other
+    /// files play from the host's compatible copy once it has been prepared.
     var needsCompat: Bool {
-        !["mp4", "m4v", "mov"].contains((file as NSString).pathExtension.lowercased())
+        if isAudio { return false }
+        return !["mp4", "m4v", "mov"].contains((file as NSString).pathExtension.lowercased())
     }
 
     var isPlayable: Bool { !needsCompat || variants.contains("compat") }
@@ -133,10 +145,11 @@ struct API {
         return try JSONDecoder().decode(FolderList.self, from: try await send(request("/api/folders")))
     }
 
-    func add(url: String, folder: String, name: String?) async throws {
-        if host.isDemo { return await DemoBackend.shared.add(url: url, folder: folder, name: name) }
+    func add(url: String, folder: String, name: String?, audio: Bool = false) async throws {
+        if host.isDemo { return await DemoBackend.shared.add(url: url, folder: folder, name: name, audio: audio) }
         var body: [String: Any] = ["urls": url, "folder": folder]
         if let name, !name.isEmpty { body["name"] = name }
+        if audio { body["audio"] = true }
         try await send(request("/api/jobs", method: "POST", body: body))
     }
 

@@ -85,6 +85,7 @@ struct AddView: View {
     @State private var url = ""
     @State private var name = ""
     @State private var folder = ""
+    @State private var audio = false
     @State private var list: FolderList?
     @State private var sending = false
     @State private var message: String?
@@ -104,6 +105,11 @@ struct AddView: View {
                 }
                 Section("add.name") {
                     TextField("add.name_hint", text: $name)
+                }
+                Section {
+                    Toggle("add.audio", isOn: $audio)
+                } footer: {
+                    Text("add.audio_hint")
                 }
                 Section("add.folder") {
                     if let list {
@@ -149,7 +155,7 @@ struct AddView: View {
         Task {
             do {
                 try await model.api?.add(url: url.trimmingCharacters(in: .whitespaces), folder: folder,
-                                          name: name.trimmingCharacters(in: .whitespaces))
+                                          name: name.trimmingCharacters(in: .whitespaces), audio: audio)
                 SharedStore.defaults.set(folder, forKey: "lastFolder")
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 await model.refresh()

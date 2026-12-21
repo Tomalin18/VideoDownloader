@@ -59,7 +59,7 @@ private enum DemoShare {
     // Throws if the shared container is unavailable or the write fails: we never fall
     // back to a per-process temp dir (the app could not read it), so the caller can
     // show an error instead of a false "added".
-    static func enqueue(url: String, folder: String, name: String?) throws {
+    static func enqueue(url: String, folder: String, name: String?, audio: Bool = false) throws {
         guard let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
             throw ShareError.containerUnavailable
         }
@@ -67,6 +67,7 @@ private enum DemoShare {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var entry = ["url": url, "folder": folder]
         if let name, !name.isEmpty { entry["name"] = name }
+        if audio { entry["audio"] = "true" }
         let file = dir.appendingPathComponent(UUID().uuidString + ".json")
         let data = try JSONSerialization.data(withJSONObject: entry)
         try data.write(to: file, options: .atomic)
@@ -96,6 +97,8 @@ final class ShareViewController: UIViewController {
     private let pageLabel = UILabel()
     private let nameField = UITextField()
     private var nameBox: UIView?
+    private let audioSwitch = UISwitch()
+    private var audioBox: UIView?
     private let linkLabel = UILabel()
     private let folderButton = UIButton(type: .system)
     private let hostButton = UIButton(type: .system)
@@ -219,6 +222,21 @@ final class ShareViewController: UIViewController {
         let nameBox = boxed(nameRow)
         self.nameBox = nameBox
 
+        let audioIcon = UIImageView(image: UIImage(systemName: "music.note"))
+        audioIcon.tintColor = .white
+        audioIcon.setContentHuggingPriority(.required, for: .horizontal)
+        let audioLabel = UILabel()
+        audioLabel.text = text("audio_only", "只下載音訊")
+        audioLabel.font = .systemFont(ofSize: 16)
+        audioLabel.textColor = .white
+        audioSwitch.onTintColor = Palette.accent
+        audioSwitch.setContentHuggingPriority(.required, for: .horizontal)
+        let audioRow = UIStackView(arrangedSubviews: [audioIcon, audioLabel, audioSwitch])
+        audioRow.spacing = 10
+        audioRow.alignment = .center
+        let audioBox = boxed(audioRow)
+        self.audioBox = audioBox
+
         style(menuButton: folderButton, symbol: "folder")
         style(menuButton: hostButton, symbol: "desktopcomputer")
         folderButton.configuration?.title = text("loading", "讀取資料夾…")
@@ -248,7 +266,7 @@ final class ShareViewController: UIViewController {
         spinner.color = Palette.secondary
         spinner.hidesWhenStopped = true
 
-        let stack = UIStackView(arrangedSubviews: [header, pageBox, nameBox, folderButton, hostButton, sendButton, statusLabel])
+        let stack = UIStackView(arrangedSubviews: [header, pageBox, nameBox, audioBox, folderButton, hostButton, sendButton, statusLabel])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(18, after: header)
@@ -322,6 +340,7 @@ final class ShareViewController: UIViewController {
         guard host != nil else {
             folderButton.isHidden = true
             nameBox?.isHidden = true
+            audioBox?.isHidden = true
             return fail(text("not_paired", "請先打開 Reelden App 連上你的電腦，之後就能在這裡直接加入下載。"))
         }
         updateHostMenu()
@@ -426,7 +445,8 @@ final class ShareViewController: UIViewController {
             // if the write into the shared container actually succeeded.
             do {
                 try DemoShare.enqueue(url: shared.absoluteString, folder: folder,
-                                      name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines))
+                                      name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                      audio: audioSwitch.isOn)
             } catch {
                 spinner.stopAnimating()
                 fail(text("share_failed", "無法加入，請再試一次。"))
@@ -442,10 +462,11 @@ final class ShareViewController: UIViewController {
         var request = request(host, path: "/api/jobs")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body = ["urls": shared.absoluteString, "folder": folder]
+        var body: [String: Any] = ["urls": shared.absoluteString, "folder": folder]
         if let name = nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             body["name"] = name
         }
+        if audioSwitch.isOn { body["audio"] = true }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         defer { spinner.stopAnimating() }
         do {

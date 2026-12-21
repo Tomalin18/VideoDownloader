@@ -24,6 +24,10 @@ WHAT THE iPHONE APP DOES:
   create/rename/delete folders and categories. (Folders are organised, not moved —
   only videos can be moved between folders.) These are management actions sent to
   the user's computer.
+- When sending a link, the user can optionally choose "audio only". This sends a
+  flag alongside the URL; the user's own computer keeps just the audio and saves an
+  audio file. No extraction or conversion happens on the phone. Such items play with
+  the same system player (audio plays with lock-screen and background-audio controls).
 - The app contains NO media-extraction, download-to-device, or transcoding code.
   It does not extract source media or download it for offline use, and keeps no
   offline copy of the user's videos on the phone (playback is streamed and decoded
@@ -72,6 +76,7 @@ request.
 ## 繁體中文（供老闆核對，不一定要貼）
 
 - Reelden 是連到使用者「自己電腦」的私人媒體客戶端。iPhone App 會**瀏覽、播放，也會管理**片庫（送連結下載、取消／重試／移除；影片可改名／搬移／刪除；資料夾與分類可新增／改名／刪除——資料夾本身不搬移，只有影片能在資料夾間搬移）。
+- 送連結時可選「只下載音訊」：App 只是在網址旁多送一個旗標，由使用者自己的電腦保留聲音、存成音訊檔，手機上不做任何擷取或轉檔。這類項目用同一個系統播放器播放（音訊有鎖定畫面與背景播放控制）。
 - 影片是從使用者自己的電腦串流，由系統播放器（AVPlayer）**在手機上解碼播放**；App 不留離線副本。
 - App **沒有**自行擷取來源媒體、做離線下載、或轉檔的程式碼，手機上不保存使用者影片的離線副本（播放是即時串流、邊播邊解碼；唯一內建的影片是一段示範用的樣本片段）。使用者分享／貼上網址時，App 只把網址（加上資料夾／檔名）交給使用者自己的電腦；抓取與下載在那台電腦、用使用者自己的工具進行。
 - 審核員不必自備電腦：配對畫面點「先逛逛示範片庫」或輸入 `demo`。示範播放用 App 內建、完全在裝置上播放的樣本片段，示範模式不連網；分享擴充在示範模式下會把連結排入並在回到 App 後真的出現在片庫。
@@ -87,7 +92,9 @@ request.
 |---|---|---|
 | App 會瀏覽、播放、管理（送連結、取消／重試／移除；影片改名／搬移／刪除；資料夾與分類新增／改名／刪除，資料夾不搬移） | `Views/DownloadsView.swift:18-28,146-162`、`Views/ManageViews.swift:5-7,64-119,229-239`、`Model/API.swift:134-177` | 相符 |
 | 播放為串流，系統播放器在手機解碼，不留離線副本 | `Player/Player.swift:69,77,83`；`Model/API.swift` `asset` 用 `/stream` | 相符（AVPlayer 解碼；未見離線下載／永久保存） |
-| App 無擷取／下載到手機／轉檔程式碼；只把 URL 交給使用者的電腦 | iOS 目錄 grep 無 yt-dlp／解析，無影片下載／永久保存（手機不留使用者影片離線副本；demo 分享佇列僅在 App Group 寫入排程用的 JSON）；`API.swift:134-138` 與 `ShareViewController.swift` 只送 URL／folder／name；下載在 `crates/engine/src/download.rs`（主機端） | 相符 |
+| App 無擷取／下載到手機／轉檔程式碼；只把 URL 交給使用者的電腦 | iOS 目錄 grep 無 yt-dlp／解析，無影片下載／永久保存（手機不留使用者影片離線副本；demo 分享佇列僅在 App Group 寫入排程用的 JSON）；`API.swift` `add` 與 `ShareViewController.swift` 只送 URL／folder／name／audio 旗標；下載在 `crates/engine/src/download.rs`（主機端） | 相符 |
+| 「只下載音訊」只是送旗標，擷取／轉檔在主機 | `API.swift` `add(audio:)`、`DownloadsView.swift`／`Pages.swift` Toggle、`ShareViewController.swift` audio 開關，僅在 POST body 加 `audio:true`；音訊擷取（`-x --audio-format m4a`）在 `crates/engine/src/download.rs`（主機端 ffmpeg） | 相符（手機端不擷取、不轉檔） |
+| 音訊項目用同一系統播放器直接播放 | `Model/API.swift` `Video.isAudio`／`needsCompat` 對 kind=audio 或 m4a/mp3/aac 回傳可直接播放，`asset` 走 `/stream`（不請求 `?q=compat`）；`Player/Player.swift`、`Mac/PlayerWindow.swift` 用 AVPlayer | 相符 |
 | 連線走 HTTPS，連到使用者的主機（可能經 Relay） | `Model/Pairing.swift:23` 要求 `https`；`API.swift` 以 `host.origin` 組 URL；`crates/core/src/config.rs` `origins()` 可把 relay 排前 | 相符（不再宣稱一定直連、開發者絕不經手） |
 | 無分析／廣告／第三方 SDK／App 內帳號 | iOS 只 import Apple 框架；`project.yml` 無第三方依賴 | iOS App 相符（整個服務含 Relay 的帳號留存見 app-privacy） |
 | 示範模式不連網、不碰後端／金流／金鑰；樣本本機播放 | `Model/Demo.swift`、`API.swift` 的 `isDemo` 分支；`asset` fail-closed 用 bundled `demo-sample.mp4` 或本機 placeholder | 相符 |

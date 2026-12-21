@@ -34,16 +34,24 @@ struct Thumbnail: View {
                 if isDemo {
                     // Demo mode never fetches thumbnails over the network; a stable
                     // per-title gradient keeps the sample library looking populated.
-                    DemoThumbnail(title: video.title)
+                    DemoThumbnail(title: video.title, glyph: glyph)
                 } else if let image {
                     Image(platformImage: image).resizable().scaledToFill()
                 } else {
-                    Image(systemName: "film").font(.title2).foregroundStyle(Theme.secondary.opacity(0.5))
+                    // Audio downloads have no frames, so the placeholder is the usual art.
+                    Image(systemName: glyph).font(.title2).foregroundStyle(Theme.secondary.opacity(0.5))
                 }
+            }
+            // A small badge marks audio-only items wherever a thumbnail appears
+            // (iPhone cards and rows, Mac posters).
+            .overlay(alignment: .topLeading) {
+                if video.isAudio { AudioBadge().padding(6) }
             }
             .clipped()
         .task(id: video.id) { if !isDemo { await load() } }
     }
+
+    private var glyph: String { video.isAudio ? "music.note" : "film" }
 
     private func load() async {
         let key = "\(model.hosts.current?.origin ?? "")/\(video.id)" as NSString
@@ -59,9 +67,10 @@ struct Thumbnail: View {
     }
 }
 
-/// A stable coloured gradient with a film glyph, used as the demo library's artwork.
+/// A stable coloured gradient with a glyph, used as the demo library's artwork.
 struct DemoThumbnail: View {
     let title: String
+    var glyph: String = "film"
 
     var body: some View {
         let hue = Double(abs(title.hashValue) % 360) / 360
@@ -69,8 +78,20 @@ struct DemoThumbnail: View {
                                 Color(hue: hue, saturation: 0.6, brightness: 0.3)],
                        startPoint: .topLeading, endPoint: .bottomTrailing)
             .overlay {
-                Image(systemName: "film").font(.title2).foregroundStyle(.white.opacity(0.65))
+                Image(systemName: glyph).font(.title2).foregroundStyle(.white.opacity(0.65))
             }
+    }
+}
+
+/// A small "audio only" badge shown on an audio item's thumbnail.
+struct AudioBadge: View {
+    var body: some View {
+        Image(systemName: "music.note")
+            .font(.caption2.bold())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6).padding(.vertical, 4)
+            .background(.black.opacity(0.6), in: .capsule)
+            .accessibilityLabel(Text("badge.audio"))
     }
 }
 
