@@ -30,21 +30,27 @@ fn open_shared(window: &tauri::WebviewWindow, link: &tauri::Url) {
     }
 }
 
+/// `ShareBridge.swift` in the app target: shares a host and its device cookie with the
+/// share extension. `main.mm` hands it over at launch (the Rust library is also linked on its own,
+/// and release builds don't export Swift symbols, so neither linking nor `dlsym` works here).
+#[cfg(target_os = "ios")]
+static SHARE_REMEMBER: std::sync::OnceLock<extern "C" fn(*const std::os::raw::c_char)> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn reelden_set_share_remember(remember: extern "C" fn(*const std::os::raw::c_char)) {
+    let _ = SHARE_REMEMBER.set(remember);
+}
+
 /// Remembers each host page the app opens, so the share sheet can send to it directly.
 fn remember_host(url: &tauri::Url) {
     if url.scheme() != "https" {
         return;
     }
-    // `ShareBridge.swift` in the app target shares the host and its device cookie with the
-    // share extension. Looked up at run time: the Rust library is also linked on its own.
     #[cfg(target_os = "ios")]
-    unsafe {
-        type Remember = unsafe extern "C" fn(*const std::os::raw::c_char);
-        let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"reelden_share_remember".as_ptr());
-        if let (false, Ok(origin)) = (symbol.is_null(), std::ffi::CString::new(url.origin().ascii_serialization())) {
-            // SAFETY: the symbol is the Swift function above; it copies the string before returning.
-            std::mem::transmute::<*mut std::ffi::c_void, Remember>(symbol)(origin.as_ptr());
-        }
+    if let (Some(remember), Ok(origin)) = (SHARE_REMEMBER.get(), std::ffi::CString::new(url.origin().ascii_serialization())) {
+        // The Swift side copies the string before returning.
+        remember(origin.as_ptr());
     }
 }
 

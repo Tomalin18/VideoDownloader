@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const NAME_TEMPLATE: &str = "%(title).45s [%(extractor_key).30s-%(id).32s].%(ext)s";
+const NAME_SUFFIX: &str = "[%(extractor_key).30s-%(id).32s].%(ext)s";
 
 /// External tools. yt-dlp and ffmpeg are required; the Playwright detector is optional.
 #[derive(Debug, Clone)]
@@ -175,6 +175,30 @@ fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, mer
     (success && !control.canceled(), stdout)
 }
 
+/// A file name chosen when adding the download, made safe for every platform.
+/// The returned text has no path separators or reserved characters; `None` keeps the video title.
+pub fn chosen_name(text: &str) -> Option<String> {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() || "/\\:*?\"<>|".contains(c) { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned: String = cleaned.trim_matches(|c: char| c == '.' || c == ' ').chars().take(80).collect();
+    let cleaned = cleaned.trim_end().to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// yt-dlp output template that starts with `name` (or the video title).
+fn named(name: Option<&str>, rest: &str) -> String {
+    match name {
+        // `%` starts a field in yt-dlp templates.
+        Some(name) => format!("{} {rest}", name.replace('%', "%%")),
+        None => format!("%(title).45s {rest}"),
+    }
+}
+
 fn options(directory: &Path, template: &str) -> Vec<OsString> {
     [
         "--ignore-config", "--no-playlist", "--no-overwrites", "--abort-on-unavailable-fragments",
@@ -200,7 +224,8 @@ fn needs_browser(lines: &[String]) -> bool {
 
 /// Downloads `url` into `directory`. yt-dlp runs first; if it cannot find a
 /// video before starting, the browser detector looks for the player's media URL.
-pub fn download(tools: &Tools, url: &str, directory: &Path, control: &Control, on_line: &mut dyn FnMut(&str)) -> bool {
+/// `name` (from [`chosen_name`]) replaces the video title in the file name.
+pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, control: &Control, on_line: &mut dyn FnMut(&str)) -> bool {
     if let Some(tool) = tools.missing() {
         on_line(&format!("ERROR: 缺少 {tool}"));
         return false;
@@ -211,7 +236,7 @@ pub fn download(tools: &Tools, url: &str, directory: &Path, control: &Control, o
     }
     let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
     let _ = std::fs::write(&marker, b"");
-    let mut args = options(directory, NAME_TEMPLATE);
+    let mut args = options(directory, &named(name, NAME_SUFFIX));
     args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
     args.extend([marker.as_os_str().to_owned(), "--".into(), url.into()]);
     let mut seen = Vec::new();
@@ -234,7 +259,7 @@ pub fn download(tools: &Tools, url: &str, directory: &Path, control: &Control, o
     };
     // Different players often share manifest names such as index.m3u8.
     let digest = hex::encode(Sha256::digest(url.as_bytes()));
-    let template = format!("%(title).45s [browser-{}].%(ext)s", &digest[..16]);
+    let template = named(name, &format!("[browser-{}].%(ext)s", &digest[..16]));
     let mut args = options(directory, &template);
     args.extend(["--".into(), media.trim().into()]);
     step(tools, &ytdlp, &args, control, true, on_line).0
