@@ -18,6 +18,31 @@ final class PreparingGlowTests: XCTestCase {
         }
     }
 
+    // Fixed vectors pin the exact hash and phase, so a hash that silently returned 0
+    // (or drifted) would fail here. These same vectors are checked against the web's
+    // JS `glowPhaseSeconds` in a Node run (see the PR description) to guard that the
+    // Swift and JS hashes stay identical — ASCII, CJK and a non-BMP scalar (😀).
+    func testHashAndPhaseFixedVectors() {
+        let cases: [(String, UInt32, Double)] = [
+            ("demo-1/0", 855410408, 0.008),
+            ("進撃/3", 1124433973, 0.373),
+            ("😀", 128512, 1.312),           // U+1F600, a single non-BMP scalar
+            ("a", 97, 0.097),
+            ("ab", 3105, 0.705),
+            ("", 0, 0.0),
+        ]
+        for (id, hash, phase) in cases {
+            XCTAssertEqual(GlowMath.stableHash(id), hash, "hash(\(id))")
+            XCTAssertEqual(GlowMath.phaseOffsetSeconds(id), phase, accuracy: 1e-9, "phase(\(id))")
+        }
+    }
+
+    // Different ids must not collapse to one phase (a zero/constant hash would).
+    func testDistinctIdsGiveDistinctPhases() {
+        let phases = ["demo-1/0", "進撃/3", "😀", "a", "ab"].map { GlowMath.phaseOffsetSeconds($0) }
+        XCTAssertEqual(Set(phases).count, phases.count, "phases should be distinct")
+    }
+
     // trimStart wraps into [0,1) and advances one full lap every 2.4s.
     func testTrimStartWrapsEachPeriod() {
         let id = "x/0"
@@ -76,6 +101,49 @@ final class PreparingGlowTests: XCTestCase {
         XCTAssertEqual(animated, ["m", "a"])
     }
 
+    // MARK: Draw mode (pause / cap win over reduce motion)
+
+    func testModeRestsWhenPausedEvenUnderReduceMotion() {
+        // Paused always rests, regardless of eligibility or reduce motion.
+        XCTAssertEqual(GlowMath.mode(isAnimated: true, paused: true, reduceMotion: false), .resting)
+        XCTAssertEqual(GlowMath.mode(isAnimated: true, paused: true, reduceMotion: true), .resting)
+    }
+
+    func testModeRestsBeyondCapEvenUnderReduceMotion() {
+        // Not in the animating set (past the 6-cap) rests, even under reduce motion.
+        XCTAssertEqual(GlowMath.mode(isAnimated: false, paused: false, reduceMotion: false), .resting)
+        XCTAssertEqual(GlowMath.mode(isAnimated: false, paused: false, reduceMotion: true), .resting)
+    }
+
+    func testEligibleUnpausedModeIsCometOrBreath() {
+        XCTAssertEqual(GlowMath.mode(isAnimated: true, paused: false, reduceMotion: false), .animated)
+        XCTAssertEqual(GlowMath.mode(isAnimated: true, paused: false, reduceMotion: true), .breathing)
+    }
+
+    // The same video shown in two places holds two independent slots: hiding one
+    // instance must not free the other's slot, and six duplicated videos must not
+    // drive twelve rings.
+    @MainActor
+    func testDuplicateInstancesAreTrackedByToken() {
+        let clock = GlowClock()
+        // Two on-screen instances of the same six videos (e.g. "continue" + "recent").
+        var tokens: [String] = []
+        for place in 0..<2 {
+            for i in 0..<6 {
+                let token = "token-\(place)-\(i)"   // distinct per instance
+                tokens.append(token)
+                clock.show(token, order: i)         // same video → same order
+            }
+        }
+        // Only six of the twelve instances animate (the cap), not all twelve.
+        XCTAssertEqual(clock.animated.count, 6)
+        // Hiding one instance of a video does not disturb the other instance.
+        let survivor = "token-1-0"
+        clock.hide("token-0-0")
+        XCTAssertFalse(clock.isRegistered("token-0-0"))
+        XCTAssertTrue(clock.isRegistered(survivor), "the other instance keeps its slot")
+    }
+
     // MARK: Reduce-motion breath
 
     func testBreathStaysWithinBounds() {
@@ -117,5 +185,12 @@ final class PreparingGlowTests: XCTestCase {
         XCTAssertFalse(clock.paused)
         clock.scenePaused = true
         XCTAssertTrue(clock.paused)
+        clock.scenePaused = false
+        XCTAssertFalse(clock.paused)
+        // Low Power Mode alone also pauses.
+        clock.setLowPowerForTesting(true)
+        XCTAssertTrue(clock.paused)
+        clock.setLowPowerForTesting(false)
+        XCTAssertFalse(clock.paused)
     }
 }

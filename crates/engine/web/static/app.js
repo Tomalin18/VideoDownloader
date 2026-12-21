@@ -165,20 +165,33 @@ function thumb(jobId, position) {
 // Only the first 6 on-screen animate; the rest show a static ring, and offscreen
 // or background rings pause. Starting phase is a stable per-id offset (mod 2.4s),
 // applied as a negative animation-delay so items don't march in lockstep.
+// Must stay identical to the native GlowMath.stableHash/phaseOffsetSeconds, so a
+// video starts at the same phase on every platform. Shared check vectors (also
+// asserted in ReeldenTests/PreparingGlowTests): "demo-1/0"→0.008, "進撃/3"→0.373,
+// "😀"→1.312, "a"→0.097, "ab"→0.705, ""→0. `for..of` iterates code points, so a
+// non-BMP scalar (😀, U+1F600) hashes the same as Swift's unicodeScalars.
 function glowPhaseSeconds(id) {
   let hash = 0;
   for (const char of id ?? "") hash = (hash * 31 + char.codePointAt(0)) >>> 0;
-  return (hash % 2400) / 1000;   // 0..<2.4s, matches the native GlowMath
+  return (hash % 2400) / 1000;   // 0..<2.4s
 }
 
 // One shared IntersectionObserver + rAF-batched scheduler (not a timer per ring),
 // so the 6-at-once cap and pausing stay in sync across every ring on the page.
 const GLOW_CAP = 6;
 let glowScheduled = false;
+// Every observed host, so hosts dropped by replaceChildren / remove (which don't
+// go through setPreparing(false)) can be swept and unobserved centrally.
+const glowHosts = new Set();
 const glowObserver = new IntersectionObserver(entries => {
   for (const entry of entries) entry.target.dataset.glowInView = entry.isIntersecting ? "1" : "";
   scheduleGlows();
 });
+
+function unobserveGlow(host) {
+  glowObserver.unobserve(host);
+  glowHosts.delete(host);
+}
 
 function scheduleGlows() {
   if (glowScheduled) return;
@@ -187,6 +200,11 @@ function scheduleGlows() {
 }
 
 function applyGlows() {
+  // Sweep hosts that left the DOM through any path (replaceChildren, row.remove,
+  // rows.delete); the global observer must not keep watching detached elements.
+  for (const host of glowHosts) {
+    if (!host.isConnected) unobserveGlow(host);
+  }
   const hidden = document.hidden;
   let animating = 0;
   // querySelectorAll is in document order = top-to-bottom, left-to-right.
@@ -217,8 +235,9 @@ function setPreparing(host, on, id) {
   if (on && !already) {
     (host.querySelector(".poster-art") ?? host).append(glowRing(id));
     glowObserver.observe(host);
+    glowHosts.add(host);
   } else if (!on && already) {
-    glowObserver.unobserve(host);
+    unobserveGlow(host);
     host.querySelector(".glow-ring")?.remove();
   }
   if (on !== already) scheduleGlows();
@@ -632,6 +651,8 @@ async function refresh() {
     renderRows(list, active);
     renderFolders();
     renderSearch();
+    // Sweep glow hosts dropped by this render's replaceChildren / row.remove paths.
+    scheduleGlows();
   } catch {
     if (version !== requestVersion) return;
     feedback.textContent = labels.connection;

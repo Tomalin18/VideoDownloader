@@ -92,6 +92,7 @@ struct Poster: View {
                 .font(.caption).foregroundStyle(Theme.secondary)
             }
             .contentShape(.rect)
+            .preparingLabel(!video.isPlayable, title: video.title)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }

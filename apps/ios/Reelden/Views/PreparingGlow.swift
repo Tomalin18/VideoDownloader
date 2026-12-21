@@ -9,6 +9,9 @@
 
 import SwiftUI
 
+/// How a ring is drawn right now.
+enum GlowMode { case animated, resting, breathing }
+
 /// Pure, cross-platform maths for the glow, kept free of SwiftUI so it can be
 /// unit-tested directly (phase, window wrap, the visible-item cap and the
 /// reduce-motion breathing curve).
@@ -55,15 +58,26 @@ enum GlowMath {
         return [(0, end - 1), (s, 1)]
     }
 
-    /// The ids that animate right now: the `cap` visible preparing items with the
-    /// smallest layout order (top-to-bottom, left-to-right), id as a stable
-    /// tie-break. Everything else visible shows a static ring.
+    /// The keys that animate right now: the `cap` visible preparing instances with
+    /// the smallest layout order (top-to-bottom, left-to-right), the key as a stable
+    /// tie-break. Everything else visible shows a static ring. The key is a
+    /// per-instance token (not the video id), so the same video shown twice gets two
+    /// independent slots.
     static func animated(visible: [(id: String, order: Int)], cap: Int = cap) -> Set<String> {
         let chosen = visible
             .sorted { ($0.order, $0.id) < ($1.order, $1.id) }
             .prefix(cap)
             .map(\.id)
         return Set(chosen)
+    }
+
+    /// Resolves the draw mode. Pause and the visible-item cap win first: paused or
+    /// past-the-cap instances rest (static ring) even under Reduce Motion; only an
+    /// eligible, unpaused instance breathes (Reduce Motion) or runs the comet.
+    static func mode(isAnimated: Bool, paused: Bool, reduceMotion: Bool) -> GlowMode {
+        if paused { return .resting }
+        if !isAnimated { return .resting }
+        return reduceMotion ? .breathing : .animated
     }
 
     /// Reduce-motion resting ring opacity: an ease-in-out breath between
@@ -87,9 +101,11 @@ final class GlowClock {
     var scenePaused = false
     /// True in Low Power Mode; self-observed.
     private(set) var lowPower = false
-    /// Visible preparing items → their layout order.
+    /// Visible preparing instances (per-instance token → layout order), so the same
+    /// video shown in two places holds two independent slots and one disappearing
+    /// never frees the other's slot.
     private var visible: [String: Int] = [:]
-    /// The currently animating ids, recomputed only when `visible` changes.
+    /// The currently animating tokens, recomputed only when `visible` changes.
     private(set) var animated: Set<String> = []
 
     /// All rings pause (show a static ring) in the background or Low Power Mode.
@@ -104,19 +120,25 @@ final class GlowClock {
         }
     }
 
-    func show(_ id: String, order: Int) {
-        guard visible[id] != order else { return }
-        visible[id] = order
+    func show(_ token: String, order: Int) {
+        guard visible[token] != order else { return }
+        visible[token] = order
         recompute()
     }
 
-    func hide(_ id: String) {
-        guard visible[id] != nil else { return }
-        visible[id] = nil
+    func hide(_ token: String) {
+        guard visible[token] != nil else { return }
+        visible[token] = nil
         recompute()
     }
 
-    func isAnimated(_ id: String) -> Bool { animated.contains(id) }
+    func isAnimated(_ token: String) -> Bool { animated.contains(token) }
+
+    /// Test seam: whether a token is currently registered as visible.
+    func isRegistered(_ token: String) -> Bool { visible[token] != nil }
+
+    /// Test seam: simulate Low Power Mode (normally driven by the system).
+    func setLowPowerForTesting(_ on: Bool) { lowPower = on }
 
     private func recompute() {
         animated = GlowMath.animated(visible: visible.map { ($0.key, $0.value) })
@@ -133,9 +155,6 @@ extension EnvironmentValues {
         set { self[GlowClockKey.self] = newValue }
     }
 }
-
-/// How a ring is drawn right now.
-enum GlowMode { case animated, resting, breathing }
 
 /// The Canvas drawing, free of environment/timing so the live ring and the
 /// deterministic snapshot harness share one code path.
@@ -205,12 +224,12 @@ struct GlowPainter {
 
     private func resting(_ context: GraphicsContext, size: CGSize) {
         context.stroke(path(size), with: .color(accent.opacity(0.5)),
-                       style: StrokeStyle(lineWidth: 2))
+                       style: StrokeStyle(lineWidth: lineWidth))
     }
 
     private func breathing(_ context: GraphicsContext, size: CGSize, time: Double) {
         context.stroke(path(size), with: .color(accent.opacity(GlowMath.breatheOpacity(time: time))),
-                       style: StrokeStyle(lineWidth: 2))
+                       style: StrokeStyle(lineWidth: lineWidth))
     }
 
     /// Strokes an absolute perimeter range `[from, to]` (with `to - from < 1`),
@@ -233,7 +252,10 @@ struct GlowPainter {
 /// moves along the real perimeter (corners included), driven by a `TimelineView`
 /// only while it animates. Decorative, so it is hidden from VoiceOver.
 struct GlowRing: View {
+    /// Video id — used only for the starting phase.
     let id: String
+    /// Per-instance registration token — decides whether this instance animates.
+    let token: String
     let cornerRadius: CGFloat
     var lineWidth: CGFloat = 2
     /// The outer glow on the comet head (dropped on the Mac table and in light mode).
@@ -244,9 +266,8 @@ struct GlowRing: View {
     @Environment(\.colorScheme) private var scheme
 
     private var mode: GlowMode {
-        if reduceMotion { return .breathing }
-        if clock.paused { return .resting }
-        return clock.isAnimated(id) ? .animated : .resting
+        GlowMath.mode(isAnimated: clock.isAnimated(token), paused: clock.paused,
+                      reduceMotion: reduceMotion)
     }
 
     private var painter: GlowPainter {
@@ -283,6 +304,20 @@ extension View {
         modifier(PreparingGlowModifier(active: active, cornerRadius: cornerRadius, id: id,
                                        order: order, lineWidth: lineWidth, glow: glow))
     }
+
+    /// While preparing, collapses a card/row into one VoiceOver element labelled
+    /// "{title}，準備中" (the ring is decorative and hidden), so the state is spoken
+    /// even when another branch would otherwise take the subtitle. Other states are
+    /// left untouched.
+    @ViewBuilder
+    func preparingLabel(_ active: Bool, title: String) -> some View {
+        if active {
+            accessibilityElement(children: .combine)
+                .accessibilityLabel(Text(verbatim: "\(title)，") + Text("library.preparing"))
+        } else {
+            self
+        }
+    }
 }
 
 private struct PreparingGlowModifier: ViewModifier {
@@ -294,18 +329,25 @@ private struct PreparingGlowModifier: ViewModifier {
     let glow: Bool
 
     @Environment(\.glowClock) private var clock
+    /// A token unique to this on-screen instance; the same video shown twice gets
+    /// two tokens, so one disappearing never frees the other's animation slot.
+    @State private var token = UUID().uuidString
 
     func body(content: Content) -> some View {
         content
             .overlay {
                 if active {
-                    GlowRing(id: id, cornerRadius: cornerRadius, lineWidth: lineWidth, glow: glow)
+                    GlowRing(id: id, token: token, cornerRadius: cornerRadius,
+                             lineWidth: lineWidth, glow: glow)
                 }
             }
-            .onAppear { if active { clock.show(id, order: order) } }
-            .onDisappear { clock.hide(id) }
+            .onAppear { if active { clock.show(token, order: order) } }
+            .onDisappear { clock.hide(token) }
             .onChange(of: active) { _, isActive in
-                if isActive { clock.show(id, order: order) } else { clock.hide(id) }
+                if isActive { clock.show(token, order: order) } else { clock.hide(token) }
+            }
+            .onChange(of: order) { _, newOrder in
+                if active { clock.show(token, order: newOrder) }
             }
     }
 }

@@ -32,6 +32,7 @@ struct VideoCard: View {
             Text(video.folder.leaf).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
         }
         .frame(width: width)
+        .preparingLabel(!video.isPlayable, title: video.title)
     }
 }
 
@@ -67,6 +68,7 @@ struct VideoRow: View {
         .contentShape(.rect)
         // The ring wraps the whole row (default 12pt corner), inside its edge.
         .preparingGlow(active: !video.isPlayable, cornerRadius: 12, id: video.id, order: order)
+        .preparingLabel(!video.isPlayable, title: video.title)
     }
 }
 
