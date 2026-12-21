@@ -311,6 +311,16 @@ fn copy_text(text: String) -> CommandResult<()> {
     Ok(())
 }
 
+/// Removes the login item left by builds named "VideoDownloader"; true if one existed.
+fn legacy_login_item() -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let plist = PathBuf::from(home).join("Library/LaunchAgents/VideoDownloader.plist");
+        return plist.is_file() && std::fs::remove_file(plist).is_ok();
+    }
+    false
+}
+
 /// Passed by the login item so a start at login stays quietly in the menu bar.
 const HIDDEN_FLAG: &str = "--hidden";
 
@@ -456,6 +466,9 @@ fn main() {
             if !cfg!(debug_assertions) && std::env::var_os("VIDEO_STATE").is_none() && !marker.exists() {
                 let _ = app.autolaunch().enable();
                 let _ = std::fs::write(&marker, b"");
+            } else if legacy_login_item() {
+                // The app was renamed; carry the login item over to the new name.
+                let _ = app.autolaunch().enable();
             } else if app.autolaunch().is_enabled().unwrap_or(false) {
                 // Rewrites login items made before HIDDEN_FLAG existed.
                 let _ = app.autolaunch().enable();

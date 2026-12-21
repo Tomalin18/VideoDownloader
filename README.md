@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="docs/assets/icon.png" alt="VideoDownloader" width="64" valign="middle" /> VideoDownloader
+  <img src="docs/assets/icon.png" alt="Reelden" width="64" valign="middle" /> Reelden
 </h1>
 
 <p align="center">
@@ -12,11 +12,11 @@
 <h2 align="center">分享一下就存好，打開就能續看。</h2>
 
 <p align="center">
-  私人影片收藏服務。影片存在你自己的電腦，手機只負責串流。<br />
+  你的私人片窩。影片存在你自己的電腦，手機只負責串流。<br />
   不用架伺服器、不碰 IP、憑證或 VPN。在家、在外都一樣快。
 </p>
 
-<h3 align="center"><a href="https://github.com/Tomalin18/VideoDownloader/releases/latest"><ins>下載 VideoDownloader</ins></a> &nbsp;·&nbsp; <a href="docs/PRD.md"><ins>產品規劃 →</ins></a></h3>
+<h3 align="center"><a href="https://github.com/Tomalin18/VideoDownloader/releases/latest"><ins>下載 Reelden</ins></a> &nbsp;·&nbsp; <a href="docs/PRD.md"><ins>產品規劃 →</ins></a></h3>
 
 ## 功能
 

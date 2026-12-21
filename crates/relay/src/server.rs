@@ -150,7 +150,7 @@ async fn billing_route(relay: Arc<Relay>, request: Request) -> Response {
                 .and_then(|(signer, account)| billing::issue(&relay.store, signer, &account, now));
             match token {
                 Some(token) => page(StatusCode::OK, "感謝訂閱 Pro",
-                    &format!("<p>在電腦的 VideoDownloader 設定中貼上授權碼：</p>\
+                    &format!("<p>在電腦的 Reelden 設定中貼上授權碼：</p>\
                         <textarea readonly rows=6 style='width:100%;max-width:520px;background:#131316;color:#f4f4f5;\
                         border:1px solid #27272a;border-radius:12px;padding:12px;font:13px ui-monospace,monospace'>{token}</textarea>\
                         <p style='color:#a1a1aa'>授權會自動續期；換新電腦時貼上同一組授權碼即可。</p>")),
@@ -209,7 +209,7 @@ async fn entry(State(relay): State<Arc<Relay>>, request: Request) -> Response {
         if request.uri().path() == "/healthz" {
             return format!("ok {}\n", online(&relay)).into_response();
         }
-        return (StatusCode::NOT_FOUND, "VideoDownloader relay\n").into_response();
+        return (StatusCode::NOT_FOUND, "Reelden relay\n").into_response();
     }
     match host.strip_suffix(domain.as_str()).and_then(|rest| rest.strip_suffix('.')) {
         Some(id) if !id.is_empty() && !id.contains('.') => proxy(relay, id.to_string(), request).await,
@@ -334,7 +334,7 @@ fn offline() -> Response {
     let page = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>\
         <title>主機離線</title><body style='font:16px system-ui;background:#09090b;color:#e4e4e7;\
         display:grid;place-items:center;height:90vh;text-align:center'><div><h1>主機目前離線</h1>\
-        <p>請確認家裡的電腦已開機並開啟 VideoDownloader。</p></div>";
+        <p>請確認家裡的電腦已開機並開啟 Reelden。</p></div>";
     (StatusCode::BAD_GATEWAY, [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], page)
         .into_response()
 }
@@ -356,7 +356,7 @@ async fn proxy(relay: Arc<Relay>, id: String, request: Request) -> Response {
     if let Some(account) = &tunnel.account {
         let now = license::now();
         if account.expires <= now || relay.store.revoked(&account.id) {
-            return page(StatusCode::PAYMENT_REQUIRED, "方案已到期", "<p>請在電腦的 VideoDownloader 續訂 Pro，或改用 Tailscale 連線。</p>");
+            return page(StatusCode::PAYMENT_REQUIRED, "方案已到期", "<p>請在電腦的 Reelden 續訂 Pro，或改用 Tailscale 連線。</p>");
         }
         if relay.store.usage(&account.id, now) >= account.quota_gb.saturating_mul(1_000_000_000) {
             return page(StatusCode::TOO_MANY_REQUESTS, "本月中繼流量已用完",
