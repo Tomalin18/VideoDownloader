@@ -48,6 +48,16 @@ jobs:
             -destination 'platform=macOS' \
             CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES
 
+  # Guards the Mac packaging path against bundling a stale library helper
+  # (apps/ios/verify-helper.sh, wired as beforeBundleCommand in
+  # tauri.mac-helper.conf.json). macOS-only: the test builds a .app with PlistBuddy.
+  packaging-guard:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: verify-helper staleness guard
+        run: sh apps/ios/verify-helper.test.sh
+
   # Web front-end regression tests (plain Node, no bundler). Runs on Linux only
   # to save CI time; the suite is OS-independent. See crates/engine/web/tests.
   web-tests:

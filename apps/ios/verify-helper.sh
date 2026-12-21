@@ -1,0 +1,50 @@
+#!/bin/sh
+# Build-time guard against shipping a stale native Mac library helper.
+#
+# tauri.mac-helper.conf.json bundles whatever sits at `apps/ios/build/Reelden
+# Library.app` into Reelden.app/Contents/Helpers WITHOUT rebuilding it. If that
+# helper is left over from an earlier version — e.g. `cargo tauri build
+# --config tauri.mac-helper.conf.json` run without `apps/ios/mac-build.sh` first —
+# the outer app silently ships a stale, mismatched helper. That is the shape of
+# the library crash reported against a "0.6.0" app that was in fact running the
+# 0.5.0 helper (which still had the pre-PR-#31 context-menu @Environment crash).
+#
+# The outer host app and the helper both take their version from the workspace
+# Cargo.toml ([workspace.package] version), so comparing the built helper's
+# CFBundleShortVersionString against that version is the same as comparing it
+# against the main app. Wired as `beforeBundleCommand`, this aborts the bundle
+# unless the helper exists and its version matches.
+#
+# Usage: verify-helper.sh [HELPER_APP] [EXPECTED_VERSION]
+#   HELPER_APP        default: <repo>/apps/ios/build/Reelden Library.app
+#   EXPECTED_VERSION  default: [workspace.package] version in <repo>/Cargo.toml
+set -eu
+
+script_dir=$(cd "$(dirname "$0")" && pwd)          # <repo>/apps/ios
+repo_root=$(cd "$script_dir/../.." && pwd)
+
+helper=${1:-"$script_dir/build/Reelden Library.app"}
+if [ $# -ge 2 ]; then
+  expected=$2
+else
+  expected=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "$repo_root/Cargo.toml")
+fi
+
+if [ -z "$expected" ]; then
+  echo "verify-helper: could not read the workspace version from Cargo.toml." >&2
+  exit 1
+fi
+
+plist="$helper/Contents/Info.plist"
+if [ ! -f "$plist" ]; then
+  echo "verify-helper: no helper at '$helper' — run apps/ios/mac-build.sh before bundling." >&2
+  exit 1
+fi
+
+got=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$plist" 2>/dev/null || true)
+if [ "$got" != "$expected" ]; then
+  echo "verify-helper: helper version '$got' != workspace version '$expected' — stale helper; run apps/ios/mac-build.sh." >&2
+  exit 1
+fi
+
+echo "verify-helper: helper version '$got' matches the workspace."
