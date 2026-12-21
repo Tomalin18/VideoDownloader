@@ -209,22 +209,42 @@ const CLEARED_DIAGNOSTICS: &str = "〔舊診斷內容已清除〕";
 const DIAGNOSTICS_SCHEMA_VERSION: i64 = 1;
 
 /// One-time, version-gated bulk clear of pre-existing diagnostic logs. On the first open
-/// at or below an older version, every non-null `diagnostics` body is replaced with
+/// below the current version, every non-null `diagnostics` body is replaced with
 /// [`CLEARED_DIAGNOSTICS`] (row and metadata kept), then `PRAGMA user_version` is set so
 /// the clear never runs again — logs the current engine writes afterwards are untouched.
 /// Idempotent by construction (the version gate). This removes the value from the logical
 /// row; it does not claim to overwrite freed SQLite pages or the WAL.
+///
+/// The clear and the version bump run in **one transaction**: a crash between them cannot
+/// leave the version advanced while plaintext rows survive (which would make the clear
+/// never run again).
+///
+/// Upgrades are assumed to be **single-direction**: `user_version` only moves forward.
+/// Running an *older* engine (one that predates a given version, and so writes that
+/// version's plaintext) against a DB already stamped at or above it is unsupported — the
+/// gate would skip the clear and that engine's logs would not be scrubbed. We do not guard
+/// against downgrade-then-upgrade here; the privacy contract holds only for forward use of
+/// the current or newer engine. (The render-time mask remains as a backstop regardless.)
 fn purge_old_diagnostics(db: &Connection) -> rusqlite::Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version >= DIAGNOSTICS_SCHEMA_VERSION {
         return Ok(());
     }
-    db.execute(
-        "UPDATE jobs SET diagnostics=?1 WHERE diagnostics IS NOT NULL",
-        params![CLEARED_DIAGNOSTICS],
-    )?;
-    db.execute_batch(&format!("PRAGMA user_version = {DIAGNOSTICS_SCHEMA_VERSION}"))?;
-    Ok(())
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| {
+        db.execute(
+            "UPDATE jobs SET diagnostics=?1 WHERE diagnostics IS NOT NULL",
+            params![CLEARED_DIAGNOSTICS],
+        )?;
+        db.execute_batch(&format!("PRAGMA user_version = {DIAGNOSTICS_SCHEMA_VERSION}"))
+    })();
+    match result {
+        Ok(()) => db.execute_batch("COMMIT"),
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
 }
 
 /// How many failed jobs' diagnostic logs to keep. Each log is capped at
@@ -508,8 +528,7 @@ impl Engine {
         let mut final_files: Vec<String> = Vec::new();
         let total_retries = self.retry_delays.len();
         let mut diag = diagnostics::Diagnostics::new();
-        diag.note(format!("Reelden 診斷 — 任務 {}", job_id.get(..8).unwrap_or(job_id)));
-        diag.note(format!("模式：{}", if audio { "只下載音訊" } else { "影片" }));
+        diag.header(job_id, audio);
         'attempt: {
             if !net::parse_url(url).is_ok_and(|address| net::public_host(&address)) {
                 reason = "invalid";
@@ -552,15 +571,21 @@ impl Engine {
                     queue.progress.remove(job_id);
                 }
                 diag.blank();
-                diag.note(format!("嘗試 {n}/{}", total_retries + 1));
-                // A bounded error buffer holding only allow-listed lines: the most recent
-                // plus one representative per permanent category, so a decisive early
-                // signal is never buried and the buffer cannot grow on a flood. Only
-                // lines that fully match a known-safe shape enter it (see
-                // `safelist::safe_line`); anything else is counted as withheld and its
-                // content never stored — so there is no cross-line state to lose and no
-                // way for an unrecognised secret format to reach the database.
-                let mut errors = diagnostics::ErrorLog::new(12);
+                diag.attempt(n, total_retries as u32 + 1);
+                // Two separate buffers, with different lifetimes and audiences:
+                //
+                // * `classify_buf` holds the RAW error text, in memory only, bounded, and
+                //   is **never stored**. Classification/retry run on it, so a bare
+                //   "timed out" (which has no allow-listed canonical form and is therefore
+                //   not stored) still decides a retry correctly.
+                // * `stored` holds only `SafeMessage`s — canonical, secret-free strings
+                //   built from fixed text and validated codes (see `safelist::safe_line`).
+                //   This is the only thing that reaches the database, so a credential in a
+                //   variable slot cannot be persisted.
+                //
+                // An error-shaped line with no canonical form is counted as `withheld`.
+                let mut classify_buf = diagnostics::ErrorLog::new(12);
+                let mut stored: Vec<safelist::SafeMessage> = Vec::new();
                 let mut withheld: usize = 0;
                 let mut files: Vec<String> = Vec::new();
                 let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, &control, &mut diag, &mut |line| {
@@ -571,31 +596,34 @@ impl Engine {
                         if files::resolve(path).parent() == Some(resolved_dir.as_path()) && path.is_file() {
                             files.extend(path.file_name().and_then(|n| n.to_str()).map(str::to_string));
                         }
-                    } else if let Some(safe) = safelist::safe_line(line) {
-                        errors.push(safe);
-                    } else if line.contains("Playwright") || line.contains("加密媒體")
-                        || line.to_ascii_lowercase().contains("error:")
-                    {
-                        // An error-shaped line we cannot prove safe: withhold its content.
-                        withheld += 1;
+                    } else {
+                        let is_error = line.contains("Playwright")
+                            || line.contains("加密媒體")
+                            || line.to_ascii_lowercase().contains("error:");
+                        let safe = safelist::safe_line(line);
+                        if is_error || safe.is_some() || diagnostics::retryable_hint(line) {
+                            // Raw, in-memory, bounded — for classification only, never stored.
+                            classify_buf.push(line.chars().take(500).collect());
+                        }
+                        if let Some(msg) = safe {
+                            stored.push(msg);
+                        } else if is_error {
+                            // An error-shaped line we cannot canonicalise: count only.
+                            withheld += 1;
+                        }
                     }
                 });
                 if success && !files.is_empty() {
                     final_files = files;
                     return retry::Step::Done;
                 }
-                let error_lines = errors.lines();
-                let failure = diagnostics::classify(&error_lines);
+                let failure = diagnostics::classify(&classify_buf.lines());
                 reason = failure.code;
-                diag.note(format!("  → {}（{}）", failure.code, if failure.retryable { "暫時，將重試" } else { "永久" }));
-                // Only allow-listed lines reach here. `render()` masks them again as a
-                // defence-in-depth backstop; security does not depend on that pass.
-                for line in diagnostics::mask(&error_lines.join("\n")).split('\n') {
-                    diag.note(format!("  {line}"));
+                diag.classification(failure.code, failure.retryable);
+                for msg in &stored {
+                    diag.message(msg);
                 }
-                if withheld > 0 {
-                    diag.note(format!("  （另有 {withheld} 行未保存：為保護隱私，只保存已知格式的錯誤與計數）"));
-                }
+                diag.withheld(withheld);
                 if failure.retryable {
                     // Keep the badge visible through the backoff and the next attempt.
                     self.queue.lock().unwrap().retry.insert(job_id.to_string(), json!({ "done": n, "total": total_retries }));
@@ -640,17 +668,17 @@ impl Engine {
         // queue locks still means a slow --version would stall every other job; off
         // the lock it cannot. Only a non-published job can fail, so skip the probe
         // on a successful download.
-        let version_header: Vec<String> = if published.is_none() {
-            let mut header = Vec::new();
+        let version_entries: Vec<(&'static str, String)> = if published.is_none() {
+            let mut entries = Vec::new();
             if let Some(path) = self.tools.ytdlp() {
                 if let Some(v) = download::tool_version(&path) {
-                    header.push(format!("yt-dlp：{}", safelist::safe_version(&v)));
+                    entries.push(("yt-dlp：", v));
                 }
             }
             if let Some((_, v)) = self.tools.find("ffmpeg").and_then(|p| download::tool_version(&p).map(|v| (p, v))) {
-                header.push(format!("ffmpeg：{}", safelist::safe_version(&v)));
+                entries.push(("ffmpeg：", v));
             }
-            header
+            entries
         } else {
             Vec::new()
         };
@@ -684,11 +712,10 @@ impl Engine {
                 db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?1", params![job_id])
             } else {
                 // Record the diagnostic log with the failure, with the tool
-                // versions probed off-lock above on top.
-                if !version_header.is_empty() {
-                    let mut header = version_header;
-                    header.push(String::new());
-                    diag.prepend(header);
+                // versions probed off-lock above on top (each reduced to its numeric
+                // grammar by `diag.versions`).
+                if !version_entries.is_empty() {
+                    diag.versions(&version_entries);
                 }
                 let wrote = db.execute(
                     "UPDATE jobs SET status='failed', error=?1, diagnostics=?2 WHERE id=?3",
@@ -1142,6 +1169,12 @@ mod tests {
         /// `sleep_secs` is how long each real attempt lingers (so a cancel can land
         /// mid-attempt). Retry backoff is shrunk to milliseconds so the test is fast.
         fn fixture(fail_times: u32, then_succeed: bool, error_line: &str, sleep_secs: &str) -> Fixture {
+            fixture_v(fail_times, then_succeed, error_line, sleep_secs, "yt-dlp 9.9.9 (fake)")
+        }
+
+        /// As [`fixture`], but with a custom string returned by the stub's `--version`,
+        /// so a test can prove a hostile version line is sanitised before storage.
+        fn fixture_v(fail_times: u32, then_succeed: bool, error_line: &str, sleep_secs: &str, version: &str) -> Fixture {
             let tag = video_core::devices::token(8);
             let base = std::env::temp_dir().join(format!("reelden-e2e-{tag}"));
             let state = base.join("state");
@@ -1158,7 +1191,7 @@ mod tests {
             let ytdlp = bin.join("yt-dlp");
             let stub = format!(
                 "#!/bin/sh\n\
-                 case \"$1\" in --version) echo 'yt-dlp 9.9.9 (fake)'; exit 0;; esac\n\
+                 case \"$1\" in --version) echo '{version}'; exit 0;; esac\n\
                  C='{counter}'\n\
                  n=$(cat \"$C\" 2>/dev/null || echo 0); n=$((n+1)); echo \"$n\" > \"$C\"\n\
                  out=''; prev=''\n\
@@ -1175,6 +1208,7 @@ mod tests {
                 error_line = error_line,
                 succeed = if then_succeed { "1" } else { "0" },
                 sleep_secs = sleep_secs,
+                version = version,
             );
             script(&ytdlp, &stub);
 
@@ -1268,8 +1302,10 @@ mod tests {
 
             let log = diag.expect("a failed job stores a diagnostic log");
             assert!(log.contains("嘗試 1/4"), "log records the attempt: {log}");
-            assert!(log.contains("yt-dlp 9.9.9"), "log records the tool version: {log}");
-            assert!(log.contains("HTTP") || log.contains("removed") || log.contains("unavailable"), "log keeps the error summary: {log}");
+            // safe_version keeps only the dotted number, so the header reads "yt-dlp：9.9.9".
+            assert!(log.contains("9.9.9"), "log records the tool version: {log}");
+            assert!(!log.contains("(fake)"), "non-numeric version text is dropped: {log}");
+            assert!(log.contains("Video unavailable"), "log keeps the canonical error summary: {log}");
             // The home-directory user name is masked even though temp paths appear.
             if let Some(home) = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).file_name().map(|n| n.to_string_lossy().into_owned())) {
                 if !home.is_empty() && home != "root" {
@@ -1444,6 +1480,82 @@ mod tests {
             let (status, error, _diag) = job_row(&fx.engine, &id);
             assert_eq!(status, "failed");
             assert_eq!(error.as_deref(), Some("removed"), "a lowercase error line must still be collected and classified");
+        }
+
+        /// P1: a fake credential sitting in a *recognised* line's variable slot
+        /// (extractor, host, HTTP reason) must not reach the database. The canonical,
+        /// slot-free message is stored instead. Relaxing `safelist::safe_line` to echo
+        /// any slot turns this red.
+        #[test]
+        fn a_slot_credential_in_a_known_line_never_reaches_the_database() {
+            let err = concat!(
+                "ERROR: [fake-extractor-xxx] HTTP Error 403: Forbidden\n",
+                "ERROR: unable to connect to host fake-host-yyy\n",
+                "ERROR: HTTP Error 403: fake-reason-zzz",
+            );
+            let fx = fixture(99, false, err, "0");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, _error, diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "failed");
+            let log = diag.expect("a failed job stores a diagnostic log");
+            // No slot value survives, in any diagnostics column.
+            assert!(!diagnostics_contain(&fx.engine, b"fake-"), "a slot credential reached the database: {log}");
+            // The canonical, slot-free message is what gets stored.
+            assert!(log.contains("HTTP Error 403: Forbidden"), "the canonical HTTP message is stored: {log}");
+            assert!(log.contains("Unable to connect"), "the canonical connect message is stored: {log}");
+        }
+
+        /// P1: a hostile `--version` string (no real version grammar) must be reduced to
+        /// the placeholder, never stored verbatim. `safe_version` returning the original
+        /// turns this red.
+        #[test]
+        fn a_fake_tool_version_never_reaches_the_database() {
+            let fx = fixture_v(99, false, "ERROR: Video unavailable", "0", "fake-token-vvv");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, _error, diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "failed");
+            let log = diag.expect("a failed job stores a diagnostic log");
+            assert!(!diagnostics_contain(&fx.engine, b"fake-token-vvv"), "a hostile version string reached the database: {log}");
+            assert!(log.contains("yt-dlp：〔不明〕"), "an unparseable version becomes the placeholder: {log}");
+        }
+
+        /// Classification/retry run on the raw error text, not on the (not-stored)
+        /// canonical form. A bare `timed out` has no canonical shape — so it is never
+        /// stored — yet it must still be classified as a transient network error and
+        /// retried. Routing classification through storage instead turns this red.
+        #[test]
+        fn a_bare_timed_out_line_still_retries() {
+            let fx = fixture(99, false, "timed out", "0");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, error, _diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "failed", "it fails only after exhausting retries");
+            assert_eq!(error.as_deref(), Some("network"), "a bare timed-out line is a transient network error");
+            assert_eq!(attempts(&fx), 4, "a retryable error retries through all attempts (1 + 3)");
+        }
+
+        /// The withheld count covers only error-shaped lines with no canonical form; other
+        /// unrecognised output is not counted.
+        #[test]
+        fn withheld_counts_only_error_shaped_unknown_lines() {
+            let err = concat!(
+                "ERROR: something totally unknown zzz\n",
+                "just some ordinary chatter yyy",
+            );
+            let fx = fixture(99, false, err, "0");
+            let id = insert_running_job(&fx.engine, URL);
+            fx.engine.run(&id, URL, None, None, false);
+
+            let (status, _error, diag) = job_row(&fx.engine, &id);
+            assert_eq!(status, "failed");
+            let log = diag.expect("a failed job stores a diagnostic log");
+            assert!(log.contains("另有 1 行未保存"), "only the one error-shaped unknown line is counted: {log}");
+            assert!(!log.contains("2 行未保存"), "non-error chatter is not counted as withheld: {log}");
         }
     }
 }

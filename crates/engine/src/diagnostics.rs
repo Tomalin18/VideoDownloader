@@ -50,8 +50,7 @@ impl Failure {
 /// intermittent, retryable case. An unrecognised failure is not retried, to
 /// avoid hammering a source for an error we do not understand.
 pub fn classify(lines: &[String]) -> Failure {
-    static PATTERNS: OnceLock<Patterns> = OnceLock::new();
-    let p = PATTERNS.get_or_init(Patterns::new);
+    let p = patterns();
     let text = lines.join("\n").to_lowercase();
 
     // Permanent, in priority order.
@@ -96,8 +95,7 @@ pub fn classify(lines: &[String]) -> Failure {
 /// disk full(1), login/age/region(2), removed(3), not-found(4). Used to pin one
 /// decisive early error without unbounded growth.
 pub fn permanent_category(line: &str) -> Option<u8> {
-    static PATTERNS: OnceLock<Patterns> = OnceLock::new();
-    let p = PATTERNS.get_or_init(Patterns::new);
+    let p = patterns();
     let text = line.to_lowercase();
     if p.drm.is_match(&text) {
         Some(0)
@@ -115,6 +113,23 @@ pub fn permanent_category(line: &str) -> Option<u8> {
 }
 
 const PERMANENT_CATEGORIES: usize = 5;
+
+/// The shared, lazily-built failure patterns.
+fn patterns() -> &'static Patterns {
+    static PATTERNS: OnceLock<Patterns> = OnceLock::new();
+    PATTERNS.get_or_init(Patterns::new)
+}
+
+/// Whether a single line carries a transient, retryable signal on its own — a network
+/// problem (reset/timeout/refused) or throttling (403/429/5xx). The collector uses this
+/// so classification still sees a bare `timed out` line that is deliberately *not* stored
+/// (it has no allow-listed canonical shape), keeping retry behaviour correct even though
+/// the line never reaches the database.
+pub fn retryable_hint(line: &str) -> bool {
+    let p = patterns();
+    let t = line.to_lowercase();
+    p.throttled.is_match(&t) || p.network.is_match(&t)
+}
 
 /// A bounded accumulator of error lines for one job.
 ///
@@ -667,9 +682,14 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index.min(text.len())
 }
 
-/// Accumulates the raw diagnostic record for one job across all retry attempts.
-/// Secrets are left intact while building; [`Diagnostics::render`] masks and caps
-/// the whole thing so masking cannot be bypassed by any single entry.
+/// Accumulates the diagnostic record for one job across all retry attempts.
+///
+/// There is deliberately **no** method that takes an arbitrary caller string: every
+/// entry is built from a fixed message, a validated number, a sanitised id, or a
+/// [`crate::safelist::SafeMessage`] / [`crate::safelist::safe_version`] result. So no
+/// code path can push a raw external line into the record in the first place, and
+/// [`Diagnostics::render`] masks and caps the whole thing as a defence-in-depth backstop
+/// — security no longer *depends* on that backstop.
 #[derive(Default)]
 pub struct Diagnostics {
     lines: Vec<String>,
@@ -680,18 +700,67 @@ impl Diagnostics {
         Self::default()
     }
 
-    pub fn note(&mut self, line: impl Into<String>) {
-        self.lines.push(line.into());
+    /// The only place a string enters the record. Private, so callers must go through
+    /// a typed method that controls what the string can contain.
+    fn push(&mut self, line: String) {
+        self.lines.push(line);
     }
 
-    /// Inserts lines at the front, keeping their order (used for a header the
-    /// caller builds only once the job has finished, e.g. tool versions).
-    pub fn prepend(&mut self, lines: Vec<String>) {
-        self.lines.splice(0..0, lines);
+    /// A fixed, compile-time message (no runtime data).
+    pub fn fixed(&mut self, msg: &'static str) {
+        self.push(msg.to_string());
+    }
+
+    /// The log header: the job id (reduced to alphanumerics, first 8) and the mode.
+    pub fn header(&mut self, job_id: &str, audio: bool) {
+        let id: String = job_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+        self.push(format!("Reelden 診斷 — 任務 {id}"));
+        self.push(format!("模式：{}", if audio { "只下載音訊" } else { "影片" }));
+    }
+
+    /// Records the attempt counter.
+    pub fn attempt(&mut self, n: u32, total: u32) {
+        self.push(format!("嘗試 {n}/{total}"));
+    }
+
+    /// Records the resolved failure classification (a fixed code and whether it retries).
+    pub fn classification(&mut self, code: &'static str, retryable: bool) {
+        self.push(format!("  → {code}（{}）", if retryable { "暫時，將重試" } else { "永久" }));
+    }
+
+    /// Records one canonical, secret-free failure message. A [`crate::safelist::SafeMessage`]
+    /// is constructible only by `safelist::safe_line`, so this method cannot receive a
+    /// raw line carrying a credential in a variable slot.
+    pub fn message(&mut self, msg: &crate::safelist::SafeMessage) {
+        self.push(format!("  {}", msg.as_str()));
+    }
+
+    /// Records how many error lines were withheld (not of a known safe shape).
+    pub fn withheld(&mut self, count: usize) {
+        if count > 0 {
+            self.push(format!("  （另有 {count} 行未保存：只保存已知格式的錯誤與計數）"));
+        }
+    }
+
+    /// Records a missing required tool. `tool` is a fixed tool name, never user input.
+    pub fn missing_tool(&mut self, tool: &'static str) {
+        self.push(format!("ERROR: 缺少 {tool}"));
+    }
+
+    /// Prepends the tool-version header. Each raw version string is reduced to its
+    /// numeric grammar via [`crate::safelist::safe_version`] before it is stored, so no
+    /// unexpected tool output reaches the record. `label` is a fixed caption.
+    pub fn versions(&mut self, entries: &[(&'static str, String)]) {
+        let mut header: Vec<String> = entries
+            .iter()
+            .map(|(label, raw)| format!("{label}{}", crate::safelist::safe_version(raw)))
+            .collect();
+        header.push(String::new());
+        self.lines.splice(0..0, header);
     }
 
     pub fn blank(&mut self) {
-        self.lines.push(String::new());
+        self.push(String::new());
     }
 
     /// Records a command about to run, masked as it enters memory (never stored
@@ -721,13 +790,13 @@ impl Diagnostics {
                 rendered.push_str("<redacted>");
             }
         }
-        self.lines.push(rendered);
+        self.push(rendered);
     }
 
     /// Records how the most recent command finished.
     pub fn exit(&mut self, success: bool, code: Option<i32>) {
         let code = code.map(|c| c.to_string()).unwrap_or_else(|| "訊號中止".into());
-        self.lines.push(format!("  結束碼：{code}{}", if success { "" } else { "（失敗）" }));
+        self.push(format!("  結束碼：{code}{}", if success { "" } else { "（失敗）" }));
     }
 
     /// Renders the masked, size-capped log.
@@ -994,7 +1063,7 @@ mod tests {
     #[test]
     fn diagnostics_render_is_masked() {
         let mut d = Diagnostics::new();
-        d.note("yt-dlp 2026.01.01");
+        d.fixed("yt-dlp 2026.01.01");
         d.command(
             Path::new("/Users/tomalin/.venvs/download-video/bin/yt-dlp"),
             &[OsString::from("--output"), OsString::from("https://x/v?sig=SECRET")],
@@ -1195,12 +1264,13 @@ mod tests {
         assert!(masked.contains("kept line"), "a blank line ends the continuation: {masked}");
     }
 
-    /// `render()` masks as a backstop: a raw, unmasked note still cannot leak. Removing
-    /// the mask from `render()` turns this red.
+    /// `render()` masks as a defence-in-depth backstop: even if some internal path were
+    /// to push raw, unmasked text (the private `push`, exercised here directly), it still
+    /// cannot leak. Removing the mask from `render()` turns this red.
     #[test]
     fn render_masks_a_raw_note_as_a_backstop() {
         let mut d = Diagnostics::new();
-        d.note("Authorization: Bearer fake-token-xxx");
+        d.push("Authorization: Bearer fake-token-xxx".to_string());
         assert!(!d.render().contains("fake-token-xxx"), "render must mask: {}", d.render());
     }
 

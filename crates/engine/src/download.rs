@@ -142,7 +142,7 @@ fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, mer
         Err(error) => {
             on_line(&format!("ERROR: {}: {error}", program.display()));
             // The OS error string is external free text; keep a fixed note, not its Display.
-            diag.note("  無法啟動下載器".to_string());
+            diag.fixed("  無法啟動下載器");
             return (false, Vec::new());
         }
     };
@@ -251,7 +251,7 @@ fn needs_browser(lines: &[String]) -> bool {
 pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, control: &Control, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> bool {
     if let Some(tool) = tools.missing() {
         on_line(&format!("ERROR: 缺少 {tool}"));
-        diag.note(format!("ERROR: 缺少 {tool}"));
+        diag.missing_tool(tool);
         return false;
     }
     let Some(ytdlp) = tools.ytdlp() else { return false };
