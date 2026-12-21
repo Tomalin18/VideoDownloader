@@ -64,6 +64,7 @@
         <span class="crumb-sep" aria-hidden="true">/</span>
         <button id="back-category" type="button" hidden></button>
         <h3 id="folder-title" tabindex="-1"></h3>
+        <button id="edit-folder" class="btn small" type="button" hidden>{{ t.manage_folder }}</button>
       </nav>
       <ul id="folders" class="folders"></ul>
       <p id="library-empty" class="empty" hidden>{{ t.library_empty }}</p>
@@ -84,6 +85,34 @@
       <div class="dialog-actions">
         <button id="close-folder" type="button">{{ t.cancel }}</button>
         <button type="submit">{{ t.create_folder }}</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="edit-dialog" aria-labelledby="edit-dialog-title">
+    <form id="edit-video">
+      <h2 id="edit-dialog-title">{{ t.edit_video }}</h2>
+      <label for="edit-name">{{ t.video_name }}</label>
+      <input id="edit-name" maxlength="80" required autocomplete="off">
+      <label for="edit-folder-select">{{ t.folder }}</label>
+      <select id="edit-folder-select"></select>
+      <p id="edit-feedback" role="status"></p>
+      <div class="dialog-actions">
+        <button id="delete-video" class="danger" type="button">{{ t.delete_video }}</button>
+        <button id="close-edit" type="button">{{ t.cancel }}</button>
+        <button type="submit">{{ t.save_changes }}</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="folder-edit-dialog" aria-labelledby="folder-edit-title">
+    <form id="rename-folder">
+      <h2 id="folder-edit-title">{{ t.manage_folder }}</h2>
+      <label for="rename-folder-name">{{ t.folder_name }}</label>
+      <input id="rename-folder-name" maxlength="120" required autocomplete="off">
+      <p id="folder-edit-feedback" role="status"></p>
+      <div class="dialog-actions">
+        <button id="delete-folder" class="danger" type="button">{{ t.delete_folder }}</button>
+        <button id="close-folder-edit" type="button">{{ t.cancel }}</button>
+        <button type="submit">{{ t.save_changes }}</button>
       </div>
     </form>
   </dialog>

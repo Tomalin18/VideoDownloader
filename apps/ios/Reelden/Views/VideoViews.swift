@@ -112,15 +112,26 @@ struct VideoRow: View {
     }
 }
 
-/// Opens the player, and offers watched / unwatched in the context menu.
+/// Opens the player; its context menu offers watched / unwatched, rename, move and delete.
 struct PlayButton<Content: View>: View {
     @Environment(AppModel.self) private var model
     @Environment(Player.self) private var player
     let video: Video
     @ViewBuilder let label: () -> Content
     @State private var preparing = false
+    @State private var action: VideoAction?
+    @Environment(\.editMode) private var editMode
 
     var body: some View {
+        // While selecting in a list, a tap selects the row instead of playing.
+        if editMode?.wrappedValue.isEditing == true {
+            label()
+        } else {
+            playButton
+        }
+    }
+
+    private var playButton: some View {
         Button {
             if video.isPlayable { player.play(video) } else { preparing = true }
         } label: { label() }
@@ -139,7 +150,14 @@ struct PlayButton<Content: View>: View {
                     Label("video.mark_watched", systemImage: "checkmark.circle")
                 }
             }
+            Divider()
+            VideoMenuItems(action: $action)
         }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) { action = .delete } label: { Label("manage.delete", systemImage: "trash") }
+            Button { action = .move } label: { Label("manage.move", systemImage: "folder") }.tint(.indigo)
+        }
+        .modifier(VideoManager(video: video, action: $action))
         .alert("library.preparing", isPresented: $preparing) {} message: { Text("video.preparing") }
     }
 }
