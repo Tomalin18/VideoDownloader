@@ -114,12 +114,18 @@ enum FolderAction: Identifiable {
     case create(category: String)
     case rename(folder: String)
     case delete(folder: String)
+    case createCategory
+    case renameCategory(String)
+    case deleteCategory(String)
 
     var id: String {
         switch self {
         case .create(let category): "create:\(category)"
         case .rename(let folder): "rename:\(folder)"
         case .delete(let folder): "delete:\(folder)"
+        case .createCategory: "create-category"
+        case .renameCategory(let category): "rename-category:\(category)"
+        case .deleteCategory(let category): "delete-category:\(category)"
         }
     }
 }
@@ -135,7 +141,7 @@ struct FolderManager: ViewModifier {
     func body(content: Content) -> some View {
         content
             .alert(title, isPresented: naming) {
-                TextField("folder.name", text: $name)
+                TextField(isCategory ? "category.name" : "folder.name", text: $name)
                 Button("manage.cancel", role: .cancel) {}
                 Button(isCreating ? "folder.create" : "manage.save") { submit() }
             }
@@ -148,32 +154,67 @@ struct FolderManager: ViewModifier {
             } message: {
                 Text("folder.delete_message")
             }
+            .confirmationDialog(Text("category.delete_title \(deletingCategory ?? "")"), isPresented: confirmingCategoryDelete,
+                                titleVisibility: .visible) {
+                Button("category.delete", role: .destructive) {
+                    guard let category = deletingCategory else { return }
+                    run(after: done) { try await $0.deleteCategory(category) }
+                }
+            } message: {
+                Text("category.delete_message")
+            }
             .alert("manage.failed", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             } message: {
                 Text(failure ?? "")
             }
             .onChange(of: action?.id) { _, _ in
-                if case .rename(let folder) = action { name = folder.leaf } else { name = "" }
+                switch action {
+                case .rename(let folder): name = folder.leaf
+                case .renameCategory(let category): name = category
+                default: name = ""
+                }
             }
     }
 
     private var isCreating: Bool {
-        if case .create = action { return true }
-        return false
+        switch action {
+        case .create, .createCategory: true
+        default: false
+        }
+    }
+
+    private var isCategory: Bool {
+        switch action {
+        case .createCategory, .renameCategory: true
+        default: false
+        }
     }
 
     private var title: LocalizedStringKey {
-        if case .create(let category) = action { return "folder.new_in \(category)" }
-        return "folder.rename"
+        switch action {
+        case .create(let category): "folder.new_in \(category)"
+        case .createCategory: "category.new"
+        case .renameCategory: "category.rename"
+        default: "folder.rename"
+        }
     }
 
     private var naming: Binding<Bool> {
         Binding(get: {
             switch action {
-            case .create, .rename: true
+            case .create, .rename, .createCategory, .renameCategory: true
             default: false
             }
-        }, set: { if !$0, deleting == nil { action = nil } })
+        }, set: { if !$0, deleting == nil, deletingCategory == nil { action = nil } })
+    }
+
+    private var deletingCategory: String? {
+        if case .deleteCategory(let category) = action { return category }
+        return nil
+    }
+
+    private var confirmingCategoryDelete: Binding<Bool> {
+        Binding(get: { deletingCategory != nil }, set: { if !$0, deletingCategory != nil { action = nil } })
     }
 
     private var deleting: String? {
@@ -192,6 +233,10 @@ struct FolderManager: ViewModifier {
             run { try await $0.addFolder(text, category: category) }
         case .rename(let folder):
             run(after: done) { try await $0.renameFolder(folder, to: text) }
+        case .createCategory:
+            run { try await $0.addCategory(text) }
+        case .renameCategory(let category):
+            run(after: done) { try await $0.renameCategory(category, to: text) }
         default:
             break
         }
@@ -219,6 +264,23 @@ struct FolderMenuItems: View {
             Button { action = .rename(folder: folder) } label: { Label("folder.rename", systemImage: "pencil") }
             Button(role: .destructive) { action = .delete(folder: folder) } label: {
                 Label("folder.delete", systemImage: "trash")
+            }
+        }
+    }
+}
+
+/// New folder / rename / delete entries for a category; the default folder's category can't be deleted.
+struct CategoryMenuItems: View {
+    @Environment(AppModel.self) private var model
+    let category: String
+    @Binding var action: FolderAction?
+
+    var body: some View {
+        Button { action = .create(category: category) } label: { Label("folder.new", systemImage: "folder.badge.plus") }
+        Button { action = .renameCategory(category) } label: { Label("category.rename", systemImage: "pencil") }
+        if category != model.unfiledCategory {
+            Button(role: .destructive) { action = .deleteCategory(category) } label: {
+                Label("category.delete", systemImage: "trash")
             }
         }
     }

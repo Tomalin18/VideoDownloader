@@ -52,6 +52,7 @@ pub fn router(engine: Shared) -> Router {
         .route("/api/jobs/{job_id}/{action}", post(change_job))
         .route("/api/folders", get(list_folders).post(add_folder))
         .route("/api/folders/{action}", post(change_folder))
+        .route("/api/categories/{action}", post(change_category))
         .route("/files/{job_id}/{position}", get(download_file))
         .route("/watch/{job_id}/{position}", get(watch))
         .route("/stream/{job_id}/{position}", get(stream))
@@ -230,7 +231,7 @@ async fn index(State(engine): State<Shared>, Extension(context): Extension<Conte
     } else {
         String::new()
     };
-    let options: String = engine.layout.categories.iter().map(|c| format!("<option>{}</option>", escape(c))).collect();
+    let options: String = engine.layout.categories().iter().map(|c| format!("<option>{}</option>", escape(c))).collect();
     let mut response = render(&engine, include_str!("../web/templates/index.html"), &[("owner_link", owner_link), ("category_options", options)]);
     // Re-issue the cookie so devices paired before the SameSite change get the current attributes.
     if let (Some(token), Some(device)) = (&context.token, &context.device) {
@@ -316,7 +317,10 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
     let space = engine.space().map(|(free, total)| json!({
         "free": free, "total": total, "low": free < crate::LOW_FREE, "full": free < crate::MIN_FREE,
     }));
-    Json(json!({ "jobs": jobs, "folders": folders, "disk": mounted, "space": space })).into_response()
+    Json(json!({
+        "jobs": jobs, "folders": folders, "categories": engine.layout.categories(), "unfiled": engine.unfiled(),
+        "disk": mounted, "space": space,
+    })).into_response()
 }
 
 /// Folder choices for quick-add clients such as the iPhone share sheet.
@@ -327,7 +331,7 @@ async fn list_folders(State(engine): State<Shared>) -> Response {
         statement.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
     };
     Json(json!({
-        "folders": folders, "categories": engine.layout.categories, "unfiled": engine.unfiled(),
+        "folders": folders, "categories": engine.layout.categories(), "unfiled": engine.unfiled(),
         "disk": engine.layout.disk_ready(),
     })).into_response()
 }
@@ -336,12 +340,13 @@ async fn add_folder(State(engine): State<Shared>, Payload(payload): Payload) -> 
     let Some(payload) = payload.as_object() else {
         return error(StatusCode::BAD_REQUEST, "invalid_folder");
     };
-    let default = Value::String(engine.layout.categories.last().cloned().unwrap_or_default());
+    let unfiled = engine.unfiled();
+    let default = Value::String(unfiled.split_once('/').map(|(c, _)| c.to_string()).unwrap_or_default());
     let category = payload.get("category").unwrap_or(&default);
     let (Some(name), Some(category)) = (payload.get("name").and_then(Value::as_str), category.as_str()) else {
         return error(StatusCode::BAD_REQUEST, "invalid_folder");
     };
-    if !engine.layout.categories.iter().any(|c| c == category) {
+    if !engine.layout.categories().iter().any(|c| c == category) {
         return error(StatusCode::BAD_REQUEST, "invalid_folder");
     }
     let folder = format!("{category}/{}", name.trim());
@@ -474,6 +479,20 @@ async fn change_folder(State(engine): State<Shared>, Params(action): Params<Stri
     let result = match (action.as_str(), name) {
         ("rename", Some(name)) => tokio::task::spawn_blocking(move || engine.rename_folder(&folder, &name)).await,
         ("delete", _) => tokio::task::spawn_blocking(move || engine.delete_folder(&folder)).await,
+        _ => return error(StatusCode::NOT_FOUND, "missing"),
+    };
+    outcome(result.unwrap_or(Err("job_changed")))
+}
+
+/// Adds ({"name"}), renames ({"category", "name"}) or deletes an empty ({"category"}) category.
+async fn change_category(State(engine): State<Shared>, Params(action): Params<String>, Payload(payload): Payload) -> Response {
+    let text = |key: &str| payload.get(key).and_then(Value::as_str).map(str::to_string);
+    let engine = engine.clone();
+    let result = match (action.as_str(), text("category"), text("name")) {
+        ("add", _, Some(name)) => tokio::task::spawn_blocking(move || engine.add_category(&name)).await,
+        ("rename", Some(category), Some(name)) => tokio::task::spawn_blocking(move || engine.rename_category(&category, &name)).await,
+        ("delete", Some(category), _) => tokio::task::spawn_blocking(move || engine.delete_category(&category)).await,
+        ("add" | "rename" | "delete", ..) => return error(StatusCode::BAD_REQUEST, "invalid_category"),
         _ => return error(StatusCode::NOT_FOUND, "missing"),
     };
     outcome(result.unwrap_or(Err("job_changed")))

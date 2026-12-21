@@ -21,6 +21,7 @@ tokio-stream = "0.1"
 url = "2"
 ring = "0.17"
 fs2 = "0.4"
+unicode-normalization = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

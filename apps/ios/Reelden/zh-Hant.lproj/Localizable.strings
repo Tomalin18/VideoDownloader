@@ -51,6 +51,14 @@
 "folder.delete" = "刪除資料夾";
 "folder.delete_title %@" = "刪除資料夾「%@」？";
 "folder.delete_message" = "只能刪除空的資料夾，裡面的影片請先搬走或刪除。";
+"category.new" = "新增分類";
+"category.empty" = "還沒有資料夾";
+"category.manage %@" = "管理分類「%@」";
+"category.name" = "分類名稱";
+"category.rename" = "重新命名分類";
+"category.delete" = "刪除分類";
+"category.delete_title %@" = "刪除分類「%@」？";
+"category.delete_message" = "只能刪除沒有資料夾的分類。";
 /* Mac */
 "mac.add_download" = "加入下載…";
 "mac.refresh" = "重新整理";
@@ -154,6 +162,10 @@
 "error.folder_busy" = "這個資料夾有影片正在下載，完成後再試。";
 "error.folder_locked" = "預設資料夾不能更改。";
 "error.folder_not_empty" = "資料夾裡還有影片，請先搬走或刪除。";
+"error.invalid_category" = "請輸入有效的分類名稱。";
+"error.category_exists" = "這個名稱已被其他分類或資料夾使用。";
+"error.category_locked" = "預設下載資料夾所在的分類不能刪除。";
+"error.category_not_empty" = "分類裡還有資料夾，請先刪除或搬走。";
 "error.rename_failed" = "無法重新命名，請確認影片硬碟可寫入。";
 "error.move_failed" = "無法搬移，請確認影片硬碟可寫入。";
 "error.delete_failed" = "無法刪除，請確認影片硬碟可寫入。";

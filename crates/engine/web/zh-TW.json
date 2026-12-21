@@ -19,8 +19,8 @@
   "folder_name": "資料夾名稱",
   "category": "分類",
   "categories": {
-    "anime": "アニメ",
-    "video": "ビデオ"
+    "anime": "動畫",
+    "video": "影片"
   },
   "create_folder": "建立",
   "unfiled": "未分類",
@@ -128,5 +128,14 @@
   "folder_busy": "這個資料夾有影片正在下載，完成後再試。",
   "folder_locked": "預設資料夾不能更改。",
   "folder_not_empty": "資料夾裡還有影片，請先搬走或刪除。",
+  "manage_category": "管理分類",
+  "new_category": "新增分類",
+  "category_name": "分類名稱",
+  "delete_category": "刪除分類",
+  "delete_category_confirm": "要刪除分類「{name}」嗎？",
+  "invalid_category": "請輸入有效的分類名稱。",
+  "category_exists": "這個名稱已被其他分類或資料夾使用。",
+  "category_locked": "預設下載資料夾所在的分類不能刪除。",
+  "category_not_empty": "分類裡還有資料夾，請先刪除或搬走。",
   "space_full": "儲存空間不足，新的下載會先排隊，空出空間後自動開始。"
 }

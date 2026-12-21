@@ -106,13 +106,13 @@
   <dialog id="folder-edit-dialog" aria-labelledby="folder-edit-title">
     <form id="rename-folder">
       <h2 id="folder-edit-title">{{ t.manage_folder }}</h2>
-      <label for="rename-folder-name">{{ t.folder_name }}</label>
+      <label id="rename-folder-label" for="rename-folder-name">{{ t.folder_name }}</label>
       <input id="rename-folder-name" maxlength="120" required autocomplete="off">
       <p id="folder-edit-feedback" role="status"></p>
       <div class="dialog-actions">
         <button id="delete-folder" class="danger" type="button">{{ t.delete_folder }}</button>
         <button id="close-folder-edit" type="button">{{ t.cancel }}</button>
-        <button type="submit">{{ t.save_changes }}</button>
+        <button id="save-folder-edit" type="submit">{{ t.save_changes }}</button>
       </div>
     </form>
   </dialog>

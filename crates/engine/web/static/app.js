@@ -40,6 +40,10 @@ const renameFolder = document.querySelector("#rename-folder");
 const renameFolderName = document.querySelector("#rename-folder-name");
 const folderEditFeedback = document.querySelector("#folder-edit-feedback");
 const editFolderButton = document.querySelector("#edit-folder");
+const folderEditTitle = document.querySelector("#folder-edit-title");
+const renameFolderLabel = document.querySelector("#rename-folder-label");
+const saveFolderEdit = document.querySelector("#save-folder-edit");
+const deleteFolderButton = document.querySelector("#delete-folder");
 let editing = null;
 const rows = new Map();
 // Inside the phone app: offer going back to its start page to pair another host.
@@ -281,9 +285,21 @@ function openFolder(name) {
   else folders.querySelector("button")?.focus();
 }
 
+function categoryList() {
+  return latest?.categories ?? [];
+}
+
+function unfiledPath() {
+  return latest?.unfiled ?? "";
+}
+
+function defaultCategory() {
+  return unfiledPath().split("/")[0];
+}
+
 function categoryFor(path) {
   const [category] = (path ?? "").split("/");
-  return Object.values(labels.categories).includes(category) ? category : labels.categories.video;
+  return categoryList().includes(category) ? category : defaultCategory();
 }
 
 function folderLabel(path) {
@@ -299,8 +315,8 @@ function renderFolders() {
     byFolder.get(job.folder)?.push(job);
   }
   const current = new URL(location.href).searchParams.get("folder");
-  const categories = Object.values(labels.categories);
-  const selected = byFolder.get(current) ?? byFolder.get(`${labels.categories.video}/${current}`);
+  const categories = categoryList();
+  const selected = byFolder.get(current) ?? byFolder.get(`${defaultCategory()}/${current}`);
   const category = categories.includes(current) || selected ? categoryFor(current) : null;
   folderNav.hidden = !category;
   folders.hidden = Boolean(selected);
@@ -309,9 +325,11 @@ function renderFolders() {
   backCategory.hidden = !selected;
   backCategory.textContent = category ?? "";
   folderTitle.textContent = selected ? folderLabel(current) : category ?? "";
-  const path = selected && (byFolder.has(current) ? current : `${labels.categories.video}/${current}`);
-  editFolderButton.hidden = !selected || path === `${labels.categories.video}/${labels.unfiled}`;
-  editFolderButton.dataset.folder = path || "";
+  const path = selected && (byFolder.has(current) ? current : `${defaultCategory()}/${current}`);
+  editFolderButton.hidden = selected ? path === unfiledPath() : !category;
+  editFolderButton.textContent = selected ? labels.manage_folder : labels.manage_category;
+  editFolderButton.dataset.kind = selected ? "folder" : "category";
+  editFolderButton.dataset.folder = path || category || "";
   categoryEmpty.hidden = true;
   if (selected) {
     renderRows(library, selected.sort((a, b) => orderTitles.compare(a.title, b.title)));
@@ -345,6 +363,23 @@ function renderFolders() {
     const count = document.createElement("small");
     count.textContent = labels[category ? "count" : "folder_count"].replace("{count}", total);
     text.append(count);
+    button.append(art, text);
+    card.append(button);
+    folders.append(card);
+  }
+  if (!category) {
+    const card = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "folder-card add-card";
+    button.addEventListener("click", () => openManage("new-category", ""));
+    const art = document.createElement("span");
+    art.className = "poster-art";
+    art.setAttribute("aria-hidden", "true");
+    art.innerHTML = '<svg class="icon plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>';
+    const text = document.createElement("span");
+    text.className = "folder-label";
+    text.textContent = labels.new_category;
     button.append(art, text);
     card.append(button);
     folders.append(card);
@@ -418,7 +453,7 @@ function renderSearch() {
 }
 
 function folderOptions(names) {
-  return Object.values(labels.categories).map(category => {
+  return categoryList().map(category => {
     const group = document.createElement("optgroup");
     group.label = category;
     group.append(...names.filter(name => categoryFor(name) === category).map(name => new Option(folderLabel(name), name)));
@@ -439,12 +474,15 @@ async function refresh() {
     submit.disabled = !disk || submitting;
     saveFolder.disabled = !disk;
     newFolder.disabled = !disk;
-    const signature = JSON.stringify(names);
+    const signature = JSON.stringify([names, data.categories]);
     if (signature !== selectionSignature) {
       selectionSignature = signature;
       const previous = saveFolder.value;
       saveFolder.replaceChildren(...folderOptions(names));
-      saveFolder.value = names.includes(previous) ? previous : `${labels.categories.video}/${labels.unfiled}`;
+      saveFolder.value = names.includes(previous) ? previous : unfiledPath();
+      const category = folderCategory.value;
+      folderCategory.replaceChildren(...data.categories.map(name => new Option(name, name)));
+      folderCategory.value = data.categories.includes(category) ? category : defaultCategory();
     }
     const active = jobs.filter(job => job.status !== "done");
     transfers.hidden = active.length === 0;
@@ -567,32 +605,55 @@ document.querySelector("#delete-video").addEventListener("click", async () => {
   }
 });
 
-editFolderButton.addEventListener("click", () => {
-  renameFolderName.value = folderLabel(editFolderButton.dataset.folder);
+// One dialog renames or deletes a folder or category, or names a new category.
+let managing = {kind: "folder", path: ""};
+function openManage(kind, path) {
+  managing = {kind, path};
+  const folder = kind === "folder";
+  folderEditTitle.textContent = labels[{folder: "manage_folder", category: "manage_category"}[kind] ?? "new_category"];
+  renameFolderLabel.textContent = folder ? labels.folder_name : labels.category_name;
+  deleteFolderButton.textContent = folder ? labels.delete_folder : labels.delete_category;
+  deleteFolderButton.hidden = kind === "new-category";
+  saveFolderEdit.textContent = kind === "new-category" ? labels.create_folder : labels.save_changes;
+  renameFolderName.value = path ? folderLabel(path) : "";
   folderEditFeedback.textContent = "";
   folderEditDialog.showModal();
-});
-document.querySelector("#close-folder-edit").addEventListener("click", () => folderEditDialog.close());
-renameFolder.addEventListener("submit", async event => {
-  event.preventDefault();
-  const folder = editFolderButton.dataset.folder;
-  const name = renameFolderName.value.trim();
-  const renamed = `${folder.split("/")[0]}/${name}`;
-  const done = await busy(renameFolder, () => api("/api/folders/rename", {folder, name}), folderEditFeedback);
-  if (!done) return;
-  folderEditDialog.close();
+}
+
+function showFolder(name) {
   const url = new URL(location.href);
-  url.searchParams.set("folder", renamed);
+  url.searchParams.set("folder", name);
   history.replaceState({}, "", url);
   folderSignature = "";
   renderFolders();
+}
+
+editFolderButton.addEventListener("click", () => openManage(editFolderButton.dataset.kind, editFolderButton.dataset.folder));
+document.querySelector("#close-folder-edit").addEventListener("click", () => folderEditDialog.close());
+renameFolder.addEventListener("submit", async event => {
+  event.preventDefault();
+  const {kind, path} = managing;
+  const name = renameFolderName.value.trim();
+  const request = {
+    folder: () => api("/api/folders/rename", {folder: path, name}),
+    category: () => api("/api/categories/rename", {category: path, name}),
+    "new-category": () => api("/api/categories/add", {name}),
+  }[kind];
+  if (!await busy(renameFolder, request, folderEditFeedback)) return;
+  folderEditDialog.close();
+  showFolder(kind === "folder" ? `${path.split("/")[0]}/${name}` : name);
 });
-document.querySelector("#delete-folder").addEventListener("click", async () => {
-  const folder = editFolderButton.dataset.folder;
-  if (!confirm(labels.delete_folder_confirm.replace("{name}", folderLabel(folder)))) return;
-  if (await busy(renameFolder, () => api("/api/folders/delete", {folder}), folderEditFeedback)) {
+deleteFolderButton.addEventListener("click", async () => {
+  const {kind, path} = managing;
+  const folder = kind === "folder";
+  const question = folder ? labels.delete_folder_confirm : labels.delete_category_confirm;
+  if (!confirm(question.replace("{name}", folderLabel(path)))) return;
+  const request = folder
+    ? () => api("/api/folders/delete", {folder: path})
+    : () => api("/api/categories/delete", {category: path});
+  if (await busy(renameFolder, request, folderEditFeedback)) {
     folderEditDialog.close();
-    openFolder(categoryFor(folder));
+    openFolder(folder ? categoryFor(path) : null);
   }
 });
 
