@@ -1,4 +1,6 @@
-# VideoDownloader PRD｜私人影片收藏服務
+# Reelden PRD｜私人影片收藏服務
+
+> 產品名稱 2026-12-21 由 VideoDownloader 更名為 Reelden（Reel＋den，「你的私人片窩」）。程式內部代號、資料夾與套件名稱沿用 `video-*`。
 
 - 版本：v0.1（2026-12-21）
 - 狀態：方向已定，市場差異化待驗證

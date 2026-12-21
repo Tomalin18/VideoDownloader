@@ -49,7 +49,7 @@ pub fn run() {
                 .background_color(tauri::window::Color(9, 9, 11, 255));
             #[cfg(desktop)]
             {
-                window = window.title("VideoDownloader").inner_size(420.0, 820.0);
+                window = window.title("Reelden").inner_size(420.0, 820.0);
             }
             // Keep the platform's own user agent (sites check it) and append ours.
             let agent = if cfg!(target_os = "ios") {

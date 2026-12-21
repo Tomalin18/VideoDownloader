@@ -1,5 +1,5 @@
 [Unit]
-Description=VideoDownloader connection service
+Description=Reelden connection service
 After=network-online.target
 Wants=network-online.target
 

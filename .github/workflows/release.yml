@@ -60,7 +60,7 @@ jobs:
           tauriScript: cargo tauri
           args: ${{ matrix.args }} --config tauri.release.conf.json
           tagName: ${{ github.ref_name }}
-          releaseName: VideoDownloader ${{ github.ref_name }}
+          releaseName: Reelden ${{ github.ref_name }}
           releaseDraft: true
           # Publishes latest.json, the update manifest VIDEO_UPDATER_ENDPOINT points to.
           includeUpdaterJson: true

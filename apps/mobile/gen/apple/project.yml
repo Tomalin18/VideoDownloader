@@ -10,7 +10,7 @@ configs:
 settingGroups:
   app:
     base:
-      PRODUCT_NAME: VideoDownloader
+      PRODUCT_NAME: Reelden
       PRODUCT_BUNDLE_IDENTIFIER: app.videodownloader.mobile
       DEVELOPMENT_TEAM: TMQU43F66F
       CODE_SIGN_STYLE: Automatic
@@ -104,7 +104,7 @@ targets:
     info:
       path: ShareExtension/Info.plist
       properties:
-        CFBundleDisplayName: VideoDownloader
+        CFBundleDisplayName: Reelden
         CFBundleShortVersionString: 0.1.0
         CFBundleVersion: "0.1.0"
         NSExtension:
