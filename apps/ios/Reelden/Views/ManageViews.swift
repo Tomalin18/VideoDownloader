@@ -254,8 +254,13 @@ struct FolderManager: ViewModifier {
 }
 
 /// Rename / delete entries for a folder's context menu (none for the default folder).
+///
+/// `model` is passed in rather than read from `@Environment`: on macOS a context
+/// menu's content is hosted in a detached NSHostingView that does not carry the
+/// scene's injected `AppModel`, so an `@Environment(AppModel.self)` read here would
+/// trap ("No Observable object of type AppModel found") when the menu is shown.
 struct FolderMenuItems: View {
-    @Environment(AppModel.self) private var model
+    let model: AppModel
     let folder: String
     @Binding var action: FolderAction?
 
@@ -270,8 +275,11 @@ struct FolderMenuItems: View {
 }
 
 /// New folder / rename / delete entries for a category; the default folder's category can't be deleted.
+///
+/// `model` is passed in (not read from `@Environment`) for the same reason as
+/// `FolderMenuItems`: its content is realised in a detached menu NSHostingView.
 struct CategoryMenuItems: View {
-    @Environment(AppModel.self) private var model
+    let model: AppModel
     let category: String
     @Binding var action: FolderAction?
 

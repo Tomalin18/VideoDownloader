@@ -121,3 +121,29 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: app.reelden.library.signin
             CFBundleURLSchemes: [reelden-library]
+  # Unit tests for the Mac library app (hosted, so it can @testable import the app module).
+  ReeldenMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: MacTests
+    dependencies:
+      - target: ReeldenMac
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.reelden.library.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Reelden Library.app/Contents/MacOS/Reelden Library"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+schemes:
+  ReeldenMac:
+    build:
+      targets:
+        ReeldenMac: all
+    test:
+      targets:
+        - ReeldenMacTests
