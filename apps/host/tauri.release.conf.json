@@ -10,5 +10,13 @@
         "installMode": "currentUser"
       }
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IERCRTg2RkVEMzM5N0Y0Q0YKUldUUDlKY3o3Vy9vMitIRmhKUGxPUWlMK1JvQzdMdTFFcERuLzU0TE5NK1lHZVRzZnBXTTNhZ3QK",
+      "endpoints": [
+        "https://github.com/Tomalin18/VideoDownloader/releases/latest/download/latest.json"
+      ]
+    }
   }
 }

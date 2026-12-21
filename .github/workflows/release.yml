@@ -3,6 +3,10 @@ on:
   push:
     tags: ["v*"]
 
+# Creates the GitHub Release and uploads assets.
+permissions:
+  contents: write
+
 # Secrets (see docs/RELEASE.md):
 #   VIDEO_RELAY_URL, VIDEO_RELAY_ACCESS            connection service baked into the app
 #   VIDEO_UPDATER_PUBKEY, VIDEO_UPDATER_ENDPOINT   update channel
