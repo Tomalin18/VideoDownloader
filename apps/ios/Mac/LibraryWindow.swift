@@ -84,15 +84,26 @@ struct LibraryWindow: View {
                             .buttonStyle(.borderless)
                             .help(Text("folder.new_in \(category)"))
                     }
+                    .contentShape(.rect)
+                    .contextMenu { CategoryMenuItems(category: category, action: $folderAction) }
                 }
             }
         }
+        .contextMenu {
+            Button("category.new") { folderAction = .createCategory }
+        }
         .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
         .safeAreaInset(edge: .bottom) {
-            if let space = diskNotice {
-                Label(space, systemImage: "externaldrive.badge.exclamationmark")
-                    .font(.caption).foregroundStyle(Theme.danger)
-                    .padding(10)
+            VStack(alignment: .leading, spacing: 0) {
+                if let space = diskNotice {
+                    Label(space, systemImage: "externaldrive.badge.exclamationmark")
+                        .font(.caption).foregroundStyle(Theme.danger)
+                        .padding(10)
+                }
+                Button { folderAction = .createCategory } label: { Label("category.new", systemImage: "plus") }
+                    .buttonStyle(.borderless)
+                    .disabled(!model.diskReady)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
             }
         }
     }
@@ -127,8 +138,8 @@ struct LibraryWindow: View {
         case .newFolder:
             if case .folder(let folder) = selection, let category = folder.components(separatedBy: "/").first {
                 folderAction = .create(category: category)
-            } else if let category = model.categories.last {
-                folderAction = .create(category: category)
+            } else if !model.unfiledCategory.isEmpty {
+                folderAction = .create(category: model.unfiledCategory)
             }
         case .refresh:
             Task { await model.refresh() }

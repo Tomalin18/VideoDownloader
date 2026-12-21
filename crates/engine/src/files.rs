@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 pub const VIDEO_TYPES: [(&str, &str); 5] = [
     ("mp4", "video/mp4"),
@@ -26,15 +26,36 @@ pub fn playable(name: &str) -> bool {
 
 /// Where videos live. `library` mode accepts any folder; volume mode keeps the
 /// original layout `<volume>/Videos` and requires the disk to be mounted.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Layout {
     pub disk: PathBuf,
     pub videos: PathBuf,
     /// Per-job temporary download folders.
     pub root: PathBuf,
     pub library_mode: bool,
+    taxonomy: RwLock<Taxonomy>,
+}
+
+/// The library's top-level categories (in display order) and the default `category/folder`.
+#[derive(Debug, Clone, Default)]
+pub struct Taxonomy {
     pub categories: Vec<String>,
     pub unfiled: String,
+}
+
+/// Whether `name` may be a category or folder title: one visible path component.
+pub fn valid_title(name: &str) -> bool {
+    !(name.is_empty()
+        || name.starts_with('.')
+        || name.trim() != name
+        || name.eq_ignore_ascii_case("web")
+        || name.len() > 120
+        || name.chars().any(|c| matches!(c, '/' | '\\' | ':') || (c as u32) < 32 || c as u32 == 0x7f))
+}
+
+/// Finder and other tools leave these next to real files.
+pub fn hidden_entry(name: &str) -> bool {
+    name.starts_with('.') || name.eq_ignore_ascii_case("Thumbs.db") || name.eq_ignore_ascii_case("desktop.ini")
 }
 
 /// Resolves symlinks of the existing part of a path, keeping the rest as-is.
@@ -86,7 +107,19 @@ impl Layout {
         let disk = library.unwrap_or(volume);
         let videos = if library_mode { disk.clone() } else { disk.join("Videos") };
         let root = videos.join("Web");
-        Self { disk, videos, root, library_mode, categories, unfiled }
+        Self { disk, videos, root, library_mode, taxonomy: RwLock::new(Taxonomy { categories, unfiled }) }
+    }
+
+    pub fn categories(&self) -> Vec<String> {
+        self.taxonomy.read().unwrap().categories.clone()
+    }
+
+    pub fn unfiled(&self) -> String {
+        self.taxonomy.read().unwrap().unfiled.clone()
+    }
+
+    pub fn set_taxonomy(&self, taxonomy: Taxonomy) {
+        *self.taxonomy.write().unwrap() = taxonomy;
     }
 
     pub fn disk_ready(&self) -> bool {
@@ -100,17 +133,12 @@ impl Layout {
             Some((category, title)) => (category, title, true),
             None => (name, name, false),
         };
-        if nested && !self.categories.iter().any(|c| c == category) {
+        let categories = self.categories();
+        if nested && !categories.iter().any(|c| c == category) {
             return None;
         }
         let lowered = title.to_lowercase();
-        if title.is_empty()
-            || title.starts_with('.')
-            || lowered == "web"
-            || self.categories.iter().any(|c| c.to_lowercase() == lowered)
-            || title.len() > 120
-            || title.chars().any(|c| matches!(c, '/' | '\\' | ':') || (c as u32) < 32 || c as u32 == 0x7f)
-        {
+        if !valid_title(title) || categories.iter().any(|c| c.to_lowercase() == lowered) {
             return None;
         }
         let parent = if nested { self.videos.join(category) } else { self.videos.clone() };
@@ -225,7 +253,7 @@ fn episode(url: &str) -> Option<u64> {
 pub fn publish_files(layout: &Layout, directory: &Path, names: &[String], folder: &str, url: &str) -> io::Result<Vec<String>> {
     let destination = layout.safe_folder(folder).ok_or_else(|| io::Error::other("invalid folder"))?;
     fs::create_dir_all(&destination)?;
-    let episode = episode(url).filter(|_| folder != layout.unfiled && names.len() == 1);
+    let episode = episode(url).filter(|_| folder != layout.unfiled() && names.len() == 1);
     let tag: String = directory.file_name().and_then(|n| n.to_str()).unwrap_or("").chars().take(8).collect();
     let mut published = Vec::new();
     for name in names {

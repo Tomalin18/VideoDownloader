@@ -11,7 +11,10 @@ struct LibraryView: View {
         List {
             if query.isEmpty {
                 ForEach(model.categories, id: \.self) { category in
-                    Section(category) {
+                    Section {
+                        if model.folders(in: category).isEmpty {
+                            Text("category.empty").foregroundStyle(Theme.secondary)
+                        }
                         ForEach(model.folders(in: category), id: \.self) { folder in
                             NavigationLink(value: folder) { FolderRow(folder: folder) }
                                 .contextMenu { FolderMenuItems(folder: folder, action: $folderAction) }
@@ -25,6 +28,18 @@ struct LibraryView: View {
                                         }
                                     }
                                 }
+                        }
+                    } header: {
+                        HStack {
+                            Text(category)
+                            Spacer()
+                            Menu {
+                                CategoryMenuItems(category: category, action: $folderAction)
+                            } label: {
+                                Image(systemName: "ellipsis.circle").imageScale(.large)
+                            }
+                            .accessibilityLabel(Text("category.manage \(category)"))
+                            .disabled(!model.diskReady)
                         }
                     }
                 }
@@ -51,6 +66,9 @@ struct LibraryView: View {
                                 Label(category, systemImage: "folder.badge.plus")
                             }
                         }
+                    }
+                    Button { folderAction = .createCategory } label: {
+                        Label("category.new", systemImage: "square.grid.2x2")
                     }
                 } label: {
                     Image(systemName: "folder.badge.plus")

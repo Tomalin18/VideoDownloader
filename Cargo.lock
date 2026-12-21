@@ -5390,6 +5390,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "unicode-segmentation"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5479,7 +5488,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "dirs 6.0.0",
  "hex",
@@ -5493,7 +5502,7 @@ dependencies = [
 
 [[package]]
 name = "video-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5509,13 +5518,14 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-stream",
+ "unicode-normalization",
  "url",
  "video-core",
 ]
 
 [[package]]
 name = "video-host"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5533,7 +5543,7 @@ dependencies = [
 
 [[package]]
 name = "video-mobile"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde_json",
  "tauri",
@@ -5544,7 +5554,7 @@ dependencies = [
 
 [[package]]
 name = "video-relay"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
