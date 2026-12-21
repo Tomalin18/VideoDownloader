@@ -24,6 +24,53 @@ private struct Host {
     let origin: String
     let token: String
     var name: String { URL(string: origin)?.host ?? origin }
+    // Matches Demo.origin in the app; the share sheet answers locally and never dials it.
+    var isDemo: Bool { origin == "https://demo.reelden.app" }
+}
+
+// Demo library bridge, so the share flow works end to end in demo mode (App Store
+// review) without a paired computer and without any network. Folders come from what
+// the app published to the app group (so folders the user created in the app appear
+// here too); the shared link is queued as its own file in the app group and imported
+// by the app's DemoBackend when the reviewer returns. Keys/paths mirror Demo in the app.
+private enum DemoShare {
+    static let group = "group.app.reelden.mobile"
+    static let foldersKey = "demo.folders"
+    static let categoriesKey = "demo.categories"
+    static let unfiledKey = "demo.unfiled"
+
+    static func list(_ defaults: UserDefaults?) -> Folders {
+        let featured = text("demo.category.featured", "精選")
+        let lessons = text("demo.category.lessons", "教學")
+        let seedUnfiled = "\(featured)/\(text("demo.folder.unfiled", "未整理"))"
+        let seedFolders = [seedUnfiled,
+                           "\(featured)/\(text("demo.folder.scenery", "風景"))",
+                           "\(lessons)/\(text("demo.folder.intro", "入門"))"]
+        return Folders(folders: defaults?.stringArray(forKey: foldersKey) ?? seedFolders,
+                       categories: defaults?.stringArray(forKey: categoriesKey) ?? [featured, lessons],
+                       unfiled: defaults?.string(forKey: unfiledKey) ?? seedUnfiled,
+                       disk: true)
+    }
+
+    enum ShareError: Error { case containerUnavailable }
+
+    // One JSON file per share, so the extension and the app never write the same
+    // object concurrently (matches Demo.inboxDirectory / Demo.enqueueShare in the app).
+    // Throws if the shared container is unavailable or the write fails: we never fall
+    // back to a per-process temp dir (the app could not read it), so the caller can
+    // show an error instead of a false "added".
+    static func enqueue(url: String, folder: String, name: String?) throws {
+        guard let base = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
+            throw ShareError.containerUnavailable
+        }
+        let dir = base.appendingPathComponent("demo-inbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var entry = ["url": url, "folder": folder]
+        if let name, !name.isEmpty { entry["name"] = name }
+        let file = dir.appendingPathComponent(UUID().uuidString + ".json")
+        let data = try JSONSerialization.data(withJSONObject: entry)
+        try data.write(to: file, options: .atomic)
+    }
 }
 
 private struct Folders: Decodable {
@@ -287,6 +334,15 @@ final class ShareViewController: UIViewController {
         folderButton.isEnabled = false
         sendButton.isEnabled = false
         status(nil)
+        if host.isDemo {
+            let list = DemoShare.list(defaults)
+            unfiled = list.unfiled
+            let remembered = defaults?.string(forKey: "lastFolder")
+            folder = list.folders.contains(remembered ?? "") ? remembered : list.unfiled
+            updateFolderMenu(list)
+            sendButton.isEnabled = true
+            return
+        }
         do {
             let (data, response) = try await URLSession.shared.data(for: request(host, path: "/api/folders"))
             switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
@@ -364,6 +420,25 @@ final class ShareViewController: UIViewController {
         folderButton.isEnabled = false
         spinner.startAnimating()
         status(nil)
+        if host.isDemo {
+            // Queue into the app group; the app's DemoBackend imports it on return,
+            // so the shared link really appears in the demo library. Only show success
+            // if the write into the shared container actually succeeded.
+            do {
+                try DemoShare.enqueue(url: shared.absoluteString, folder: folder,
+                                      name: nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines))
+            } catch {
+                spinner.stopAnimating()
+                fail(text("share_failed", "無法加入，請再試一次。"))
+                sendButton.isEnabled = true
+                folderButton.isEnabled = true
+                return
+            }
+            defaults?.set(folder, forKey: "lastFolder")
+            defaults?.set(host.origin, forKey: "lastHost")
+            spinner.stopAnimating()
+            return done()
+        }
         var request = request(host, path: "/api/jobs")
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

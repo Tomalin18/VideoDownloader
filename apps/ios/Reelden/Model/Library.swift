@@ -28,6 +28,11 @@ final class AppModel {
     var pairingLink: String?
 
     private var polling: Task<Void, Never>?
+    /// Bumped whenever the current host changes. A `refresh()` captures it before
+    /// awaiting and discards its result if it changed meanwhile, so a response
+    /// already in flight for a previous host (or demo) can't overwrite the new one.
+    private(set) var generation = 0
+    var refreshToken: Int { generation }
 
     init() {
         connection = hosts.current == nil ? .unpaired : .connecting
@@ -43,24 +48,41 @@ final class AppModel {
             connection = .unpaired
             return
         }
+        let token = generation
         do {
             let list = try await api.jobs()
-            jobs = list.jobs
-            folders = list.folders
-            diskReady = list.disk
-            connection = .ready
-            if let categories = list.categories, let unfiled = list.unfiled {
-                categoryNames = categories
-                self.unfiled = unfiled
+            guard token == generation else { return }
+            var categories = categoryNames
+            var unfiledFolder = unfiled
+            if let listCategories = list.categories, let listUnfiled = list.unfiled {
+                categories = listCategories
+                unfiledFolder = listUnfiled
             } else if categoryNames.isEmpty, let info = try? await api.folders() {
-                categoryNames = info.categories
-                unfiled = info.unfiled
+                guard token == generation else { return }
+                categories = info.categories
+                unfiledFolder = info.unfiled
             }
+            ingest(list, categories: categories, unfiled: unfiledFolder, token: token)
         } catch let error as APIError where error.status == 401 {
+            guard token == generation else { return }
             connection = .signedOut
         } catch {
+            guard token == generation else { return }
             if connection != .ready || jobs.isEmpty { connection = .offline }
         }
+    }
+
+    /// Applies a fetched list only if the current host hasn't changed since the
+    /// fetch began. Internal so tests can exercise the stale-response guard.
+    @MainActor
+    func ingest(_ list: JobList, categories: [String], unfiled: String, token: Int) {
+        guard token == generation else { return }
+        jobs = list.jobs
+        folders = list.folders
+        diskReady = list.disk
+        connection = .ready
+        categoryNames = categories
+        self.unfiled = unfiled
     }
 
     /// Polls while the app is in the foreground: faster while something downloads.
@@ -83,27 +105,36 @@ final class AppModel {
 
     @MainActor
     func switchTo(_ host: Host) async {
+        generation += 1
         hosts.select(host)
         jobs = []
+        folders = []
         categoryNames = []
+        unfiled = ""
         connection = .connecting
         await refresh()
     }
 
     @MainActor
     func paired(_ host: Host) async {
+        generation += 1
         hosts.save(host)
         jobs = []
+        folders = []
         categoryNames = []
+        unfiled = ""
         connection = .connecting
         await refresh()
     }
 
     @MainActor
     func forget(_ host: Host) async {
+        generation += 1
         hosts.remove(host)
         jobs = []
+        folders = []
         categoryNames = []
+        unfiled = ""
         connection = hosts.current == nil ? .unpaired : .connecting
         await refresh()
     }

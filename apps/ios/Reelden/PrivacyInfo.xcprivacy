@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Reelden does not track users (no cross-app/website tracking, no advertising). -->
+	<key>NSPrivacyTracking</key>
+	<false/>
+	<key>NSPrivacyTrackingDomains</key>
+	<array/>
+	<!--
+	  The app itself collects no data: what it handles (paired-host addresses, device
+	  sign-in token, watch progress, library names) is sent to the host origin the user
+	  pairs with. That origin is usually the user's own computer; it may be an optional
+	  relay ("connection service") the host is configured to use, which passes the
+	  traffic through (see docs/app-store/app-privacy.md). As shipped there is no
+	  developer-operated relay with data retention, so no data types are declared here;
+	  if one is enabled, update this manifest and the App Store Connect App Privacy
+	  answers together.
+	-->
+	<key>NSPrivacyCollectedDataTypes</key>
+	<array/>
+	<key>NSPrivacyAccessedAPITypes</key>
+	<array>
+		<dict>
+			<!-- UserDefaults. CA92.1: standard defaults used only by the app itself
+			     (the cellular-quality preference in Player/SettingsView). 1C8F.1: the
+			     app-group suite (group.app.reelden.mobile) shared with the share
+			     extension for paired hosts and the sign-in token. -->
+			<key>NSPrivacyAccessedAPIType</key>
+			<string>NSPrivacyAccessedAPICategoryUserDefaults</string>
+			<key>NSPrivacyAccessedAPITypeReasons</key>
+			<array>
+				<string>CA92.1</string>
+				<string>1C8F.1</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

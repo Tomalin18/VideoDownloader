@@ -124,52 +124,63 @@ struct API {
     }
 
     func jobs() async throws -> JobList {
-        try JSONDecoder().decode(JobList.self, from: try await send(request("/api/jobs")))
+        if host.isDemo { return await DemoBackend.shared.jobList() }
+        return try JSONDecoder().decode(JobList.self, from: try await send(request("/api/jobs")))
     }
 
     func folders() async throws -> FolderList {
-        try JSONDecoder().decode(FolderList.self, from: try await send(request("/api/folders")))
+        if host.isDemo { return await DemoBackend.shared.folderList() }
+        return try JSONDecoder().decode(FolderList.self, from: try await send(request("/api/folders")))
     }
 
     func add(url: String, folder: String, name: String?) async throws {
+        if host.isDemo { return await DemoBackend.shared.add(url: url, folder: folder, name: name) }
         var body: [String: Any] = ["urls": url, "folder": folder]
         if let name, !name.isEmpty { body["name"] = name }
         try await send(request("/api/jobs", method: "POST", body: body))
     }
 
     func change(_ job: Job, _ action: String) async throws {
+        if host.isDemo { return await DemoBackend.shared.change(job.id, action) }
         try await send(request("/api/jobs/\(job.id)/\(action)", method: "POST", body: [:]))
     }
 
     /// Creates "category/name"; returns the new folder's full name.
     @discardableResult
     func addFolder(_ name: String, category: String) async throws -> String {
+        if host.isDemo { return await DemoBackend.shared.addFolder(name, category: category) }
         let data = try await send(request("/api/folders", method: "POST", body: ["name": name, "category": category]))
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["folder"] as? String ?? "\(category)/\(name)"
     }
 
     func renameFolder(_ folder: String, to name: String) async throws {
+        if host.isDemo { return try await DemoBackend.shared.renameFolder(folder, to: name) }
         try await send(request("/api/folders/rename", method: "POST", body: ["folder": folder, "name": name]))
     }
 
     func deleteFolder(_ folder: String) async throws {
+        if host.isDemo { return try await DemoBackend.shared.deleteFolder(folder) }
         try await send(request("/api/folders/delete", method: "POST", body: ["folder": folder]))
     }
 
     func addCategory(_ name: String) async throws {
+        if host.isDemo { return await DemoBackend.shared.addCategory(name) }
         try await send(request("/api/categories/add", method: "POST", body: ["name": name]))
     }
 
     func renameCategory(_ category: String, to name: String) async throws {
+        if host.isDemo { return try await DemoBackend.shared.renameCategory(category, to: name) }
         try await send(request("/api/categories/rename", method: "POST", body: ["category": category, "name": name]))
     }
 
     func deleteCategory(_ category: String) async throws {
+        if host.isDemo { return try await DemoBackend.shared.deleteCategory(category) }
         try await send(request("/api/categories/delete", method: "POST", body: ["category": category]))
     }
 
     /// Renames a finished video and/or moves it to another folder.
     func edit(_ job: Job, name: String? = nil, folder: String? = nil) async throws {
+        if host.isDemo { return await DemoBackend.shared.edit(job.id, name: name, folder: folder) }
         var body: [String: Any] = [:]
         if let name { body["name"] = name }
         if let folder { body["folder"] = folder }
@@ -177,6 +188,10 @@ struct API {
     }
 
     func saveProgress(_ video: Video, seconds: Double, duration: Double) async {
+        if host.isDemo {
+            return await DemoBackend.shared.saveProgress(id: video.job.id, position: video.position,
+                                                         seconds: seconds, duration: duration)
+        }
         let body: [String: Any] = ["id": video.job.id, "position": video.position, "seconds": seconds, "duration": duration]
         _ = try? await send(request("/api/progress", method: "POST", body: body))
     }
@@ -187,6 +202,12 @@ struct API {
 
     /// Player item for a video; AVPlayer sends the device cookie with every range request.
     func asset(_ video: Video, quality: Quality) -> AVURLAsset {
+        // Demo mode plays a bundled local clip; nothing is streamed from the network.
+        // Fail closed: if the clip is somehow missing, use a local placeholder path
+        // (playback fails) rather than falling back to the sentinel demo origin.
+        if host.isDemo {
+            return AVURLAsset(url: Demo.sampleVideoURL ?? Demo.missingSampleURL)
+        }
         var path = "/stream/\(video.job.id)/\(video.position)"
         if quality == .compact, video.variants.contains("compact") {
             path += "?q=compact"
