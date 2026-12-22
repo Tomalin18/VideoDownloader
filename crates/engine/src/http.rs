@@ -166,6 +166,15 @@ fn admit(engine: &Engine, peer: IpAddr, request: &mut Request) -> Result<(), Res
     let device = engine.devices.lock().unwrap().authenticate(token.as_deref());
     let token = device.as_ref().and(token);
     let path = request.uri().path();
+    // Rate-limit the unauthenticated pairing endpoints (defence-in-depth against
+    // request floods and online guessing). The normal status poll (~every 1.5 s)
+    // stays well under the limit; a flood from one address is capped. Keyed by the
+    // client's canonical address and checked only after the cheap host/CSRF checks.
+    if matches!(path, "/api/pairing/claim" | "/api/pairing/status")
+        && !engine.pairing_limiter.lock().unwrap().allow(peer, Instant::now())
+    {
+        return Err(error(StatusCode::TOO_MANY_REQUESTS, "too_many"));
+    }
     let public = matches!(path, "/pair" | "/handoff" | "/sw.js" | "/api/labels" | "/api/pairing/claim" | "/api/pairing/status" | "/manifest.webmanifest")
         || path.starts_with("/static/");
     if !public && device.is_none() {
@@ -1133,6 +1142,63 @@ mod tests {
         };
         let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
         (engine, TempDirs { state, library })
+    }
+
+    /// The public pairing endpoints are rate-limited, a normal poll is admitted,
+    /// and other endpoints are unaffected. Exercises `admit` directly (the layer
+    /// where the limiter runs) over a trusted-loopback forwarded-https POST.
+    #[test]
+    fn pairing_endpoints_are_rate_limited() {
+        let tag = devices::token(8);
+        let state = std::env::temp_dir().join(format!("reelden-rl-state-{tag}"));
+        let library = std::env::temp_dir().join(format!("reelden-rl-lib-{tag}"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let settings = crate::Settings {
+            library: Some(library.clone()),
+            volume: library.clone(),
+            state: state.clone(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            peers: vec!["127.0.0.1".into()],
+            hosts: None,
+            public_url: None,
+            extra_origins: Vec::new(),
+            trusted_proxy: Some("127.0.0.1".parse().unwrap()),
+            detector: None,
+        };
+        let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
+        let _dirs = TempDirs { state, library };
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        // A same-origin forwarded-https POST, the shape a real pairing request takes.
+        let build = |path: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1")
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, "https://127.0.0.1")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // A normal pairing poll is admitted.
+        assert!(admit(&engine, peer, &mut build("/api/pairing/status")).is_ok(), "a normal pairing poll is admitted");
+
+        // A flood from one client is eventually refused with 429.
+        let mut refused = false;
+        for _ in 0..(crate::ratelimit::PAIRING_CAPACITY as usize + 50) {
+            if let Err(response) = admit(&engine, peer, &mut build("/api/pairing/status")) {
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "a pairing flood from one client must be refused with 429");
+
+        // A non-pairing public endpoint is unaffected by the pairing limiter.
+        assert!(admit(&engine, peer, &mut build("/api/labels")).is_ok(), "other endpoints are not pairing-rate-limited");
     }
 
     /// Builds an engine over throwaway state/library dirs and plants one finished

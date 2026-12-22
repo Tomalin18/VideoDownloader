@@ -62,8 +62,10 @@ HOW TO REVIEW WITHOUT A COMPUTER (Demo mode):
 
 CONNECTION & PRIVACY:
 - Besides same-network / Tailscale direct connections, the host can be configured
-  to use an optional relay ("connection service") that forwards the encrypted
-  connection between phone and computer. The iPhone app has no analytics, no ads,
+  to use an optional relay ("connection service") that relays traffic between
+  phone and computer. TLS terminates at the relay, so it can see the traffic it
+  forwards (it is not end-to-end encrypted) but does not store video content. The
+  iPhone app has no analytics, no ads,
   no third-party SDKs and no in-app account. See our privacy policy for how the
   relay forwards traffic and (for paid tunnels) meters monthly usage per account.
   (As of submission, no such relay is deployed.)

@@ -118,6 +118,22 @@ pub fn is_global(ip: IpAddr) -> bool {
     }
 }
 
+/// Re-validates a URL discovered *after* the initial check — the browser
+/// detector's media URL, or any address the engine is about to hand back to
+/// yt-dlp. It must be an acceptable public web URL ([`parse_url`]) **and** every
+/// address it resolves to must be public ([`public_host`]). Returns the parsed
+/// URL only when both hold, so a detector that is steered toward loopback,
+/// link-local/metadata, private or CGNAT space cannot cause an internal fetch.
+///
+/// This does not close yt-dlp's *own* redirect following (yt-dlp resolves and
+/// follows redirects internally, out of the engine's reach); that, and the
+/// DNS-rebinding window between this check and the fetch, need a filtering
+/// egress proxy and are tracked separately.
+pub fn safe_media_url(text: &str) -> Option<Url> {
+    let url = parse_url(text).ok()?;
+    public_host(&url).then_some(url)
+}
+
 /// Every resolved address must be public, so downloads cannot reach the home network.
 pub fn public_host(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
@@ -161,5 +177,36 @@ mod tests {
         assert!(!is_global("100.100.1.1".parse().unwrap()));
         assert!(!is_global("fd00::1".parse().unwrap()));
         assert!(is_global("93.184.216.34".parse().unwrap()));
+    }
+
+    /// SSRF re-check for a URL discovered after the first pass (the browser
+    /// detector's media URL, a redirect target we get to re-inspect). Every
+    /// internal destination must be refused; a plain public one must pass.
+    /// All cases use IP literals, so the check resolves without any network.
+    #[test]
+    fn safe_media_url_refuses_internal_destinations() {
+        // loopback, link-local + the cloud metadata address, private, CGNAT —
+        // the exact hops a redirect or a steered detector would try to reach.
+        let internal = [
+            "http://127.0.0.1/x",
+            "https://127.0.0.1/latest/meta-data/",
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+            "http://169.254.169.254/",
+            "http://10.0.0.1/x",
+            "https://192.168.1.1/admin",
+            "http://172.16.0.1/x",
+            "http://100.64.0.1/x",
+            "http://0.0.0.0/x",
+        ];
+        for url in internal {
+            assert!(safe_media_url(url).is_none(), "internal destination must be refused: {url}");
+        }
+        // A public web URL passes the re-check unchanged.
+        assert!(safe_media_url("https://93.184.216.34/video.m3u8").is_some());
+        // The ordinary parse_url rules still apply after the first pass: no odd
+        // ports, no credentials, no .local names.
+        for bad in ["https://93.184.216.34:8080/x", "https://user:pw@93.184.216.34/x", "http://nas.local/x"] {
+            assert!(safe_media_url(bad).is_none(), "{bad}");
+        }
     }
 }

@@ -87,6 +87,9 @@ targets:
     platform: iOS
     sources:
       - path: ShareExtension
+      # Shared Keychain token store, so the extension reads the same device
+      # sign-in token the app wrote (App Group keychain access group).
+      - path: Reelden/Model/Keychain.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.reelden.mobile.share

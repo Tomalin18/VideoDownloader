@@ -122,8 +122,14 @@ final class ShareViewController: UIViewController {
         view.backgroundColor = .clear
         overrideUserInterfaceStyle = .dark
         build()
+        // The device sign-in token now lives in the shared Keychain (see Keychain.swift);
+        // older builds stored it inline in the App Group, so fall back to that until the
+        // app has launched once and migrated. The demo host's token is a sentinel.
+        let tokens = KeychainTokenStore()
         hosts = (defaults?.array(forKey: "hosts") as? [[String: String]] ?? []).compactMap { entry in
-            guard let origin = entry["origin"], let token = entry["token"] else { return nil }
+            guard let origin = entry["origin"] else { return nil }
+            if origin == "https://demo.reelden.app" { return Host(origin: origin, token: "demo") }
+            guard let token = tokens.token(forOrigin: origin) ?? entry["token"], !token.isEmpty else { return nil }
             return Host(origin: origin, token: token)
         }
         let last = defaults?.string(forKey: "lastHost")
