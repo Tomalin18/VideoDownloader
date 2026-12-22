@@ -753,8 +753,17 @@ async fn save_progress(State(engine): State<Shared>, Extension(context): Extensi
     // actually watched (its `updated_at`, in seconds); without one, use the server's
     // clock. The write is monotonic per device, so a late upload of an older session
     // never overwrites a newer position for that device.
+    //
+    // Clamp a client timestamp to the server clock (allowing a few seconds of benign
+    // skew): a device whose clock is set far in the future would otherwise win forever
+    // under newest-wins, permanently holding the household's resume point and freezing
+    // that device's own progress. A couple of seconds of tolerance keeps slightly-ahead
+    // clocks from being pinned behind the server's.
+    const CLOCK_SKEW: i64 = 5;
     let device = device_id(&context);
-    let updated_at = payload["updated_at"].as_i64().filter(|v| *v > 0).unwrap_or(now);
+    let requested = payload["updated_at"].as_i64().filter(|v| *v > 0).unwrap_or(now);
+    // Cap at the server clock; keep timestamps within a few seconds ahead (benign skew).
+    let updated_at = if requested > now + CLOCK_SKEW { now } else { requested };
     let db = engine.db.lock().unwrap();
     let _ = db.execute(
         "INSERT INTO device_progress(job_id,position,device_id,seconds,duration,updated_at) VALUES(?1,?2,?3,?4,?5,?6)
@@ -1396,6 +1405,25 @@ mod tests {
             .query_row("SELECT count(*) FROM device_progress WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
         assert_eq!(count, 2, "each device stores its own row");
         assert_eq!(watched_seconds(&engine, &id).await, Some(200.0), "newest across devices wins");
+    }
+
+    /// A device whose clock is set far in the future must not win forever: its
+    /// timestamp is clamped to the server clock, so a normal device updating a
+    /// moment later takes over (its own progress is not frozen out for a day).
+    #[tokio::test]
+    async fn future_timestamp_is_clamped_and_cannot_dominate() {
+        let (engine, id, dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        let now = devices::now();
+        // A device a full day ahead posts its position.
+        save_progress(State(engine.clone()), context_with_device(&dirs.state),
+            Payload(json!({ "id": id, "position": 0, "seconds": 500.0, "duration": 1000.0, "updated_at": now + 86_400 }))).await;
+        let stored: i64 = engine.db.lock().unwrap()
+            .query_row("SELECT updated_at FROM device_progress WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
+        assert!(stored <= now + 5, "a far-future client timestamp must be clamped to the server clock (got {stored}, now {now})");
+        // A different device updating a second later therefore wins the shared resume.
+        save_progress(State(engine.clone()), context_with_device(&dirs.state),
+            Payload(json!({ "id": id, "position": 0, "seconds": 600.0, "duration": 1000.0, "updated_at": now + 1 }))).await;
+        assert_eq!(watched_seconds(&engine, &id).await, Some(600.0), "a later normal update beats the clamped future one");
     }
 }
 
