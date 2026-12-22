@@ -373,6 +373,16 @@ final class AppModel {
         }
         try? offlineStore.removeAll()
     }
+
+    /// The user-confirmed recovery action: deletes the offline files that can no longer
+    /// be accounted for (after a corrupt or lost catalog) and clears the recovery state.
+    /// Reached from Settings only when `offlineStore.needsRecovery`, behind a dialog;
+    /// deliberately not gated on the runtime toggle so leftover files can always be
+    /// cleaned up. Does not affect the library on the host.
+    @MainActor
+    func cleanupUnrecognizedOffline() {
+        offlineStore.cleanupUnrecognized()
+    }
     #endif
 }
 

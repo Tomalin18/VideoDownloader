@@ -38,8 +38,18 @@ final class OfflineStore {
     /// Locally-recorded playback positions, keyed by `OfflineItem.id`. Persisted with
     /// the catalog; reserved for Line 3 to drain (`pendingProgress`/`markSynced`).
     private(set) var progress: [String: OfflineProgress] = [:]
-    /// The result of the last catalog load or write; gates `reconcile` deletion.
+    /// The result of the last catalog load or write; informational (see `needsRecovery`
+    /// for what actually gates deletion).
     private(set) var catalogStatus: CatalogStatus = .missing
+    /// Whether the store is in recovery mode: the catalog was found corrupt, or absent
+    /// while offline media still sat on disk (e.g. after a backup restore). Backed by a
+    /// persistent root-level marker file so it survives relaunches and — unlike
+    /// `catalogStatus` — is *not* cleared by a later successful `persist`. While set,
+    /// `reconcile` deletes nothing; only an explicit, user-confirmed `cleanupUnrecognized`
+    /// clears it. This closes the window where one `persist` (a new download, a state
+    /// update, even recorded progress) would otherwise re-enable cleanup and wipe the
+    /// pre-corruption files it can no longer account for.
+    private(set) var needsRecovery: Bool = false
     private let root: URL
     private let fileManager: FileManager
     /// Free space (bytes) on the volume, injectable so the space guard is testable
@@ -68,22 +78,27 @@ final class OfflineStore {
     func resumeDataURL(for id: String) -> URL { root.appendingPathComponent("resume-\(Self.originDir(id)).dat") }
 
     func load() {
+        // A marker from a previous launch persists recovery mode across relaunches.
+        needsRecovery = fileManager.fileExists(atPath: recoveryMarkerURL().path)
         let url = catalogURL()
-        // Absent catalog: first use (or an accidental deletion). Empty is normal here,
-        // but reconcile stays conservative and will not delete files it can't account
-        // for, in case the catalog was lost while downloads remain on disk.
         guard fileManager.fileExists(atPath: url.path) else {
+            // Absent catalog. On a fresh install (nothing on disk) this is normal and
+            // must NOT arm recovery. But a catalog that is gone while offline media is
+            // still present (an accidental deletion, or a device/backup restore that
+            // dropped the catalog) means we can no longer account for those files, so
+            // arm recovery and keep them until the user decides.
+            if hasMediaOnDisk() { enterRecovery() }
             items = []
             progress = [:]
             catalogStatus = .missing
             return
         }
-        // Present but undecodable: corrupt. Preserve the bytes under a timestamped
-        // root-level name (never overwrite them with an empty catalog) and mark the
-        // catalog unreadable so reconcile refuses to delete.
+        // Present but undecodable: corrupt. Preserve the bytes (never overwrite them with
+        // an empty catalog) and arm recovery so reconcile refuses to delete.
         guard let data = try? Data(contentsOf: url),
               let catalog = try? JSONDecoder().decode(OfflineCatalog.self, from: data) else {
             preserveCorruptCatalog(at: url)
+            enterRecovery()
             items = []
             progress = [:]
             catalogStatus = .unreadable
@@ -94,19 +109,69 @@ final class OfflineStore {
         catalogStatus = .loaded
     }
 
+    /// Whether any offline media file sits in a per-origin subdirectory. Only the
+    /// subdirectories are scanned (like `reconcile`), so the root-level marker and
+    /// `catalog.corrupt-*` copies never count as media — otherwise a lone preserved
+    /// copy could falsely look like a library worth protecting.
+    private func hasMediaOnDisk() -> Bool {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+        let rootEntries = (try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: [])) ?? []
+        for dir in rootEntries {
+            let rv = try? dir.resourceValues(forKeys: Set(keys))
+            guard rv?.isSymbolicLink != true, rv?.isDirectory == true else { continue }
+            let files = (try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [])) ?? []
+            if !files.isEmpty { return true }
+        }
+        return false
+    }
+
+    /// The persistent recovery marker. Its mere existence arms recovery; contents are
+    /// unimportant (a timestamp, for a human reading the sandbox).
+    func recoveryMarkerURL() -> URL { root.appendingPathComponent("needs-recovery") }
+
+    /// Arms recovery: sets the flag and writes the persistent marker. Idempotent.
+    private func enterRecovery() {
+        needsRecovery = true
+        let marker = recoveryMarkerURL()
+        if !fileManager.fileExists(atPath: marker.path) {
+            try? Data(String(Int64(Date().timeIntervalSince1970)).utf8).write(to: marker, options: .atomic)
+        }
+    }
+
     /// Moves a corrupt catalog aside so a later write never clobbers it and cleanup
-    /// never scans it. The copy keeps a `catalog.corrupt-<unix seconds>` name at the
-    /// root level — reconcile only enumerates per-origin subdirectories, so it is
-    /// never treated as an orphan. A same-second collision gets a numeric suffix.
+    /// never scans it. The copy is named `catalog.corrupt-<6-digit monotonic seq>-<unix
+    /// seconds>` at the root level: reconcile only enumerates per-origin subdirectories,
+    /// so it is never treated as an orphan, and the leading sequence makes the copies
+    /// sort in creation order even within the same second. Only the newest 3 are kept.
     private func preserveCorruptCatalog(at url: URL) {
         let stamp = Int64(Date().timeIntervalSince1970)
-        var dest = root.appendingPathComponent("catalog.corrupt-\(stamp).json")
-        var n = 1
-        while fileManager.fileExists(atPath: dest.path) {
-            dest = root.appendingPathComponent("catalog.corrupt-\(stamp)-\(n).json")
-            n += 1
+        let nextSeq = (corruptCatalogURLs().compactMap { Self.corruptSeq($0.lastPathComponent) }.max() ?? -1) + 1
+        let seqStr = String(repeating: "0", count: max(0, 6 - String(nextSeq).count)) + String(nextSeq)
+        let name = "catalog.corrupt-\(seqStr)-\(stamp).json"
+        try? fileManager.moveItem(at: url, to: root.appendingPathComponent(name))
+        pruneCorruptCatalogs(keeping: 3)
+    }
+
+    /// All preserved corrupt-catalog copies at the root.
+    private func corruptCatalogURLs() -> [URL] {
+        let entries = (try? fileManager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [])) ?? []
+        return entries.filter { $0.lastPathComponent.hasPrefix("catalog.corrupt-") }
+    }
+
+    /// The monotonic sequence encoded in a `catalog.corrupt-NNNNNN-...` name, for ordering.
+    static func corruptSeq(_ name: String) -> Int? {
+        guard name.hasPrefix("catalog.corrupt-") else { return nil }
+        return name.dropFirst("catalog.corrupt-".count).split(separator: "-").first.flatMap { Int($0) }
+    }
+
+    /// Keeps only the newest `limit` corrupt-catalog copies (by sequence), deleting older.
+    private func pruneCorruptCatalogs(keeping limit: Int) {
+        let sorted = corruptCatalogURLs().sorted {
+            (Self.corruptSeq($0.lastPathComponent) ?? -1) < (Self.corruptSeq($1.lastPathComponent) ?? -1)
         }
-        try? fileManager.moveItem(at: url, to: dest)
+        let excess = sorted.count - limit
+        guard excess > 0 else { return }
+        for url in sorted.prefix(excess) { try? fileManager.removeItem(at: url) }
     }
 
     /// Adds a queued item. Throws `.alreadyExists` for a duplicate and
@@ -192,9 +257,10 @@ final class OfflineStore {
 
     private func persist() {
         guard let data = try? JSONEncoder().encode(OfflineCatalog(items: items, progress: progress)) else { return }
-        // A successful write makes the on-disk catalog authoritative again, so cleanup
-        // is permitted (e.g. after the first enqueue on a fresh install, or after a
-        // deliberate removeAll).
+        // A successful write makes the on-disk catalog readable again. It deliberately
+        // does NOT clear `needsRecovery`: once recovery is armed, only an explicit,
+        // user-confirmed cleanup lifts it, so a stray write (new download, state update,
+        // recorded progress) can never silently re-enable the orphan sweep.
         if (try? data.write(to: catalogURL(), options: .atomic)) != nil {
             catalogStatus = .loaded
         }
@@ -211,12 +277,25 @@ final class OfflineStore {
     /// target cannot be removed by mistake; orphans are decided by exact filename set
     /// difference (`OfflinePolicy.orphanFileNames`), never a substring match.
     func reconcile() {
-        // Never delete while the catalog is missing or corrupt: `items` is then empty
-        // for lack of a trustworthy index, which would make every downloaded file look
-        // like an orphan and wipe the user's whole offline library. Only a catalog that
-        // loaded or was just written cleanly authorizes deletion. (Removing this guard
-        // makes testZZCorruptCatalogDoesNotWipeFiles red.)
-        guard catalogStatus == .loaded else { return }
+        // Never delete while recovery is armed (catalog corrupt, or absent with media
+        // still on disk): `items` is then an untrustworthy index — empty or partial —
+        // which would make pre-existing downloads look like orphans and wipe the user's
+        // offline library. The marker persists across relaunches and across any
+        // intervening `persist`, so this stays closed until the user explicitly cleans
+        // up. (Removing this guard makes testZZCorruptCatalogDoesNotWipeFiles red.)
+        guard !needsRecovery else { return }
+        sweepOrphans()
+    }
+
+    /// The actual orphan sweep, shared by `reconcile` (gated on recovery) and the
+    /// user-confirmed `cleanupUnrecognized` (which runs it deliberately). Deletion is
+    /// confined to the per-origin subdirectories under the root: the root-level
+    /// `catalog.json`, `catalog.corrupt-*`, `needs-recovery`, `staging-*.part`, and
+    /// `resume-*.dat` are never enumerated, so neither an in-progress download's
+    /// partial/resume data nor the recovery bookkeeping is ever touched. Symlinks are
+    /// not followed and subdirectories are never deleted; orphans are decided by exact
+    /// filename set difference (`OfflinePolicy.orphanFileNames`), never a substring match.
+    private func sweepOrphans() {
         let fm = fileManager
         var knownByDir: [String: Set<String>] = [:]
         for item in items {
@@ -227,7 +306,7 @@ final class OfflineStore {
         for dir in rootEntries {
             let rv = try? dir.resourceValues(forKeys: Set(keys))
             // Only descend into real subdirectories (origin dirs); skip symlinks and
-            // the root-level catalog/staging/resume files.
+            // the root-level catalog/staging/resume/marker files.
             guard rv?.isSymbolicLink != true, rv?.isDirectory == true else { continue }
             let known = knownByDir[dir.lastPathComponent] ?? []
             let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [])) ?? []
@@ -247,6 +326,18 @@ final class OfflineStore {
         }
     }
 
+    /// The user-confirmed recovery action (reached from Settings when `needsRecovery`):
+    /// deletes the offline files the catalog can no longer account for, then clears the
+    /// recovery marker and the preserved `catalog.corrupt-*` copies. Any downloads the
+    /// user re-made after the loss are in `items` and are kept; everything else in the
+    /// origin subdirectories is swept. Must only be called behind a confirmation dialog.
+    func cleanupUnrecognized() {
+        sweepOrphans()
+        try? fileManager.removeItem(at: recoveryMarkerURL())
+        for url in corruptCatalogURLs() { try? fileManager.removeItem(at: url) }
+        needsRecovery = false
+    }
+
     /// Removes every offline copy on the phone: deletes each saved file and resets the
     /// catalog and progress, keeping the (backup-excluded) root. Does not affect the
     /// library on the host.
@@ -257,13 +348,15 @@ final class OfflineStore {
         }
         items = []
         progress = [:]
-        // Persist the now-empty catalog first: this both records the removal and makes
-        // the catalog authoritative (`catalogStatus == .loaded`), so the reconcile sweep
-        // below is permitted even if the catalog had been corrupt/missing on load. The
-        // user explicitly confirmed removing every offline copy, so sweeping leftover
-        // orphan media in the origin subdirs is intended.
+        // Record the removal, then sweep leftover orphan media directly (not via
+        // reconcile, which is gated on recovery): the user explicitly confirmed removing
+        // every offline copy, so clear any recovery state and preserved corrupt copies
+        // too — removeAll is itself a complete, intentional wipe.
         persist()
-        reconcile()
+        sweepOrphans()
+        try? fileManager.removeItem(at: recoveryMarkerURL())
+        for url in corruptCatalogURLs() { try? fileManager.removeItem(at: url) }
+        needsRecovery = false
         ensureRoot()  // keep the directory and its backup-exclusion
     }
 
