@@ -46,6 +46,11 @@ const STRIP: &[&str] = &[
     "x-forwarded-for",
     "x-forwarded-host",
     "forwarded",
+    // Client-IP and proxy-chain headers the client could forge to spoof its
+    // origin or the proxy path; `HeaderMap::remove` is case-insensitive and
+    // clears every value, so mixed-case and duplicate copies go too.
+    "x-real-ip",
+    "via",
 ];
 
 /// Loads the persisted LAN identity from `dir`, or generates and persists a new
@@ -272,8 +277,11 @@ mod tests {
                             *recorder.target.lock().unwrap() = Some(req.uri().to_string());
                             // A trusted loopback proxy must not let the client forge
                             // who/where the request came from: these must be stripped.
-                            let leaked: Vec<String> = ["x-forwarded-for", "x-forwarded-host", "forwarded"]
-                                .into_iter().filter(|h| req.headers().contains_key(*h)).map(str::to_string).collect();
+                            // `contains_key` is case-insensitive, so a mixed-case
+                            // client header (e.g. `X-Real-IP`, `Via`) is caught too.
+                            let leaked: Vec<String> =
+                                ["x-forwarded-for", "x-forwarded-host", "forwarded", "x-real-ip", "via"]
+                                    .into_iter().filter(|h| req.headers().contains_key(*h)).map(str::to_string).collect();
                             *recorder.leaked.lock().unwrap() = leaked;
                             Ok::<_, io::Error>(Response::new(Full::new(Bytes::from_static(b"ok"))))
                         }
@@ -314,6 +322,12 @@ mod tests {
             .header("x-forwarded-for", "9.9.9.9")
             .header("x-forwarded-host", "evil.example")
             .header("forwarded", "for=9.9.9.9;host=evil.example;proto=http")
+            // Also forge client-IP and proxy-chain headers, with mixed case and a
+            // duplicate, to prove STRIP is case-insensitive and clears every value.
+            .header("x-real-ip", "9.9.9.9")
+            .header("X-Real-IP", "8.8.8.8")
+            .header("Via", "1.1 evil.example")
+            .header("via", "1.0 also.evil")
             .body(Full::<Bytes>::new(Bytes::new()))
             .unwrap();
         let response = sender.send_request(request).await.unwrap();

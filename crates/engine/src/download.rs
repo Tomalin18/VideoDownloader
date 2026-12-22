@@ -119,24 +119,6 @@ fn signal(pid: u32, _kill: bool) {
 
 /// Runs one step, forwarding each output line; returns success and stdout lines.
 /// The command and its exit code are recorded in `diag` for the job's diagnostic log.
-/// Proxy-related environment variables that must not reach a spawned network tool.
-/// Both cases are listed because the lower/upper-case forms are distinct keys.
-const PROXY_ENV_VARS: [&str; 8] = [
-    "http_proxy", "HTTP_PROXY",
-    "https_proxy", "HTTPS_PROXY",
-    "no_proxy", "NO_PROXY",
-    "all_proxy", "ALL_PROXY",
-];
-
-/// Removes every inherited proxy variable from `command`'s environment, so no child
-/// (yt-dlp, the ffmpeg it spawns, the Playwright detector) can be steered around the
-/// filtering proxy by a `no_proxy` bypass or a stray `http_proxy`.
-fn scrub_proxy_env(command: &mut Command) {
-    for key in PROXY_ENV_VARS {
-        command.env_remove(key);
-    }
-}
-
 fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, merge: bool, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
     if control.canceled() {
         return (false, Vec::new());
@@ -151,7 +133,7 @@ fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, mer
     // directly, defeating the SSRF filter; and http(s)_proxy/all_proxy could point a
     // child at some other proxy. This covers yt-dlp (and the ffmpeg it may spawn) and
     // the Playwright/detect-video.py detector, which all inherit this environment.
-    scrub_proxy_env(&mut command);
+    crate::proxy::scrub_proxy_env(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -739,12 +721,12 @@ mod tests {
             .env("http_proxy", "http://evil:9").env("HTTP_PROXY", "http://evil:9")
             .env("https_proxy", "http://evil:9").env("HTTPS_PROXY", "http://evil:9")
             .env("all_proxy", "socks5://evil:9").env("ALL_PROXY", "socks5://evil:9");
-        scrub_proxy_env(&mut command);
+        crate::proxy::scrub_proxy_env(&mut command);
         let status = command.status().unwrap();
         assert!(status.success(), "fake tool should run");
         let recorded = std::fs::read_to_string(&dump).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        for key in PROXY_ENV_VARS {
+        for key in crate::proxy::PROXY_ENV_VARS {
             assert!(
                 !recorded.lines().any(|l| l.split('=').next() == Some(key)),
                 "spawned tool must not inherit {key}; recorded env:\n{recorded}"

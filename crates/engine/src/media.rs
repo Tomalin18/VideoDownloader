@@ -154,7 +154,7 @@ impl Media {
 
     pub fn probe(&self, path: &Path) -> Option<Probe> {
         let ffprobe = self.ffprobe()?;
-        let mut command = Command::new(ffprobe);
+        let mut command = media_command(&ffprobe);
         command
             .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
             .arg(path);
@@ -198,7 +198,7 @@ impl Media {
             return false;
         };
         let temporary = target.with_extension("part.mp4");
-        let mut command = Command::new(ffmpeg);
+        let mut command = media_command(&ffmpeg);
         command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(path)
             .args(["-map", "0:v:0", "-map", "0:a:0?", "-sn"]).args(variant.arguments()).arg(&temporary)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -221,7 +221,7 @@ impl Media {
         let at = (duration * 0.12).clamp(0.0, 60.0);
         let temporary = target.with_extension("part.jpg");
         for seek in [at, 0.0] {
-            let mut command = Command::new(&ffmpeg);
+            let mut command = media_command(&ffmpeg);
             command
                 .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", &format!("{seek:.2}"), "-i"])
                 .arg(path)
@@ -240,6 +240,17 @@ impl Media {
 /// the user to allow access to an external drive; never let that wedge a worker.
 const PROBE_LIMIT: Duration = Duration::from_secs(30);
 const THUMBNAIL_LIMIT: Duration = Duration::from_secs(60);
+
+/// Builds a `Command` for a media tool (ffmpeg/ffprobe) with proxy environment
+/// variables scrubbed. These tools are given only local file paths and never need
+/// a proxy, so stripping any inherited `http(s)_proxy`/`no_proxy`/`all_proxy` keeps
+/// a crafted input from being routed anywhere — the same egress discipline the
+/// download pipeline applies to yt-dlp (see [`crate::proxy::scrub_proxy_env`]).
+fn media_command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    crate::proxy::scrub_proxy_env(&mut command);
+    command
+}
 
 /// Runs to completion within `limit`, returning stdout on success; killed otherwise.
 fn run_for(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
@@ -285,6 +296,25 @@ fn lower_priority(_: &mut Command) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every media tool the engine spawns (probe, transcode, thumbnail all build
+    /// their `Command` through `media_command`) must have the inherited proxy
+    /// variables scrubbed, so a crafted input cannot be routed through a proxy.
+    /// `env_remove` records each key as a `(key, None)` entry in the command's env;
+    /// dropping the scrub in `media_command` leaves them unset and turns this red.
+    #[test]
+    fn media_commands_scrub_proxy_env() {
+        let command = media_command(Path::new("/does/not/matter"));
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for key in crate::proxy::PROXY_ENV_VARS {
+            assert!(removed.iter().any(|k| k == key),
+                "media command must scrub {key}; scrubbed: {removed:?}");
+        }
+    }
 
     /// Needs ffmpeg/ffprobe on PATH (Homebrew); skipped otherwise.
     #[test]
