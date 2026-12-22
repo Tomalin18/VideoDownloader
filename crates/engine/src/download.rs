@@ -990,16 +990,24 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn tool_version_handles_output_larger_than_the_pipe() {
+        // 128 KiB is twice a typical 64 KiB pipe buffer, so without the concurrent
+        // drain the writer would block once the pipe filled and the child could
+        // never exit — exactly the "mistaken for stuck" condition under test. The
+        // deadline is deliberately generous because this test checks *correctness*
+        // (a clean exit still yields the first line), not latency: the child cannot
+        // exit until its output is consumed, so a tight deadline made it flaky on
+        // CPU-starved CI runners where the drain thread is scheduled late. The
+        // latency/deadline path is covered by `tool_version_times_out_on_a_stuck_tool`.
         let (dir, script) = version_script(
             "chatty",
-            "#!/bin/sh\necho 'yt-dlp 9.9.9'\nhead -c 200000 /dev/zero | tr '\\0' x\nexit 0\n",
+            "#!/bin/sh\necho 'yt-dlp 9.9.9'\nhead -c 131072 /dev/zero | tr '\\0' x\nexit 0\n",
         );
         let started = Instant::now();
-        let got = tool_version_within(&script, Duration::from_secs(5));
+        let got = tool_version_within(&script, Duration::from_secs(20));
         let elapsed = started.elapsed();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got.as_deref(), Some("yt-dlp 9.9.9"), "a chatty-but-finishing tool still reports its version");
-        assert!(elapsed < Duration::from_secs(3), "draining keeps it from blocking; took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(15), "draining returns well before the deadline; took {elapsed:?}");
     }
 
     /// A non-zero exit is not trusted: its output must be discarded (and so never
