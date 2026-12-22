@@ -9,6 +9,7 @@ struct SettingsView: View {
     @AppStorage(Player.autoCompactKey) private var autoCompactOnSlow = true
     #if OFFLINE_DOWNLOADS
     @AppStorage(AppModel.offlineEnabledKey) private var offlineEnabled = false
+    @State private var confirmRecover = false
     #endif
     @State private var pairing = false
     @State private var markSegments = false
@@ -76,8 +77,20 @@ struct SettingsView: View {
                         LabeledContent("settings.offline_manage", value: offlineSpaceText)
                     }
                 }
+                // Recovery: offered only when the catalog was lost/corrupt and files the
+                // app can no longer identify remain on disk. Nothing is deleted until the
+                // user taps this and confirms.
+                if model.offlineStore.needsRecovery {
+                    Button("offline.recover", role: .destructive) { confirmRecover = true }
+                }
             } footer: {
-                Text("settings.offline_hint")
+                Text(model.offlineStore.needsRecovery ? "offline.recover.hint" : "settings.offline_hint")
+            }
+            .confirmationDialog("offline.recover", isPresented: $confirmRecover, titleVisibility: .visible) {
+                Button("offline.recover.confirm", role: .destructive) { model.cleanupUnrecognizedOffline() }
+                Button("offline.recover.cancel", role: .cancel) {}
+            } message: {
+                Text("offline.recover.message")
             }
             #endif
             Section("settings.version") {

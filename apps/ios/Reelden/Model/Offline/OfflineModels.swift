@@ -80,9 +80,22 @@ struct OfflineItem: Codable, Identifiable, Hashable {
     }
 }
 
-/// The persisted catalog of offline items.
+/// One video's locally-recorded playback position. Kept on the phone so an offline
+/// session's resume point survives with no network, and reserved for Line 3 to sync
+/// to the host later (`synced` marks what Line 3 has drained). 4c records and exposes
+/// these; it never POSTs them or touches any server table.
+struct OfflineProgress: Codable, Hashable {
+    var seconds: Double
+    var duration: Double
+    var updatedAt: Int64
+    var synced: Bool
+}
+
+/// The persisted catalog of offline items and locally-recorded progress.
 struct OfflineCatalog: Codable, Hashable {
     var items: [OfflineItem] = []
+    /// Keyed by `OfflineItem.id`. Defaults empty so older catalogs decode.
+    var progress: [String: OfflineProgress] = [:]
 }
 
 /// Tracks the ids of download tasks started this session but possibly not yet
@@ -168,6 +181,26 @@ enum OfflinePolicy {
     static func nextState(current: OfflineState, proposed: OfflineState) -> OfflineState {
         if case .completed = current { return current }
         return proposed
+    }
+
+    /// Seconds to resume playback from, or nil when there is effectively nothing to
+    /// resume: within the first 5 seconds, or practically finished (>= 95%). Mirrors
+    /// `Video.resume` so offline playback resumes the same way; deliberately kept as
+    /// its own copy rather than refactoring the shared `Video.resume` (that lives in
+    /// `API.swift`, which Line 3 also edits, and this type is compiled out of the
+    /// default build). (Removing either bound makes the resumeSeconds test red.)
+    static func resumeSeconds(seconds: Double, duration: Double) -> Double? {
+        guard seconds > 5 else { return nil }
+        if duration > 0, seconds / duration >= 0.95 { return nil }
+        return seconds
+    }
+
+    /// File names present on disk but not referenced by the catalog — the orphans to
+    /// delete during cleanup. Exact set difference, never a substring/`contains`
+    /// match, so a name is removed only when it is literally not a known file.
+    /// (Returning `onDisk` unchanged — ignoring `known` — makes the orphan test red.)
+    static func orphanFileNames(onDisk: Set<String>, known: Set<String>) -> Set<String> {
+        onDisk.subtracting(known)
     }
 }
 

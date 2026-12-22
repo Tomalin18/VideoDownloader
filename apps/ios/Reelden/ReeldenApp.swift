@@ -33,8 +33,12 @@ struct ReeldenApp: App {
             if phase == .active {
                 model.startPolling()
                 #if OFFLINE_DOWNLOADS
-                // Pick up any unfinished downloads after a relaunch or reconnection.
-                if model.offlineEnabled { model.downloader.resumeAll() }
+                // Reconcile the on-disk files first (so cleanup never races a resume
+                // over a staging file), then pick up unfinished downloads.
+                if model.offlineEnabled {
+                    model.cleanupOffline()
+                    model.downloader.resumeAll()
+                }
                 #endif
             } else {
                 model.stopPolling()

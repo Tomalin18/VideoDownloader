@@ -577,6 +577,283 @@ final class OfflineStoreTests: XCTestCase {
     func testApplyErrorIgnoresMissingItem() {
         XCTAssertEqual(OfflineFinalizer.applyError(currentState: nil, resumeData: Data([1])), .ignore)
     }
+
+    // MARK: Offline progress recorded locally (Task 9)
+
+    /// Same rule as Video.resume: nothing to resume in the first 5s or past 95%.
+    /// (Removing either bound turns this red.)
+    func testResumeSecondsRuleMatchesWatched() {
+        XCTAssertNil(OfflinePolicy.resumeSeconds(seconds: 3, duration: 100))
+        XCTAssertEqual(OfflinePolicy.resumeSeconds(seconds: 50, duration: 100), 50)
+        XCTAssertNil(OfflinePolicy.resumeSeconds(seconds: 96, duration: 100))
+        XCTAssertEqual(OfflinePolicy.resumeSeconds(seconds: 50, duration: 0), 50)
+    }
+
+    func testRecordProgressUpsertsAndPersists() throws {
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        store.recordProgress(id: item.id, seconds: 42, duration: 100, at: 1000)
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.progress[item.id], OfflineProgress(seconds: 42, duration: 100, updatedAt: 1000, synced: false))
+    }
+
+    func testPendingProgressAndMarkSynced() throws {
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let a = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        let b = try store.enqueue(sampleVideo(id: "j2"), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        store.recordProgress(id: a.id, seconds: 10, duration: 100, at: 1)
+        store.recordProgress(id: b.id, seconds: 20, duration: 100, at: 2)
+        XCTAssertEqual(Set(store.pendingProgress().map(\.id)), [a.id, b.id])
+        store.markSynced([a.id])
+        XCTAssertEqual(store.pendingProgress().map(\.id), [b.id])
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.pendingProgress().map(\.id), [b.id])
+    }
+
+    func testOfflineResumeUsesRecordedPosition() throws {
+        let store = OfflineStore(root: tempRoot())
+        let video = sampleVideo()
+        _ = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: nil)
+        let id = OfflineItem.makeID(origin: "https://a.example", jobId: video.job.id, position: video.position)
+        store.recordProgress(id: id, seconds: 50, duration: 100, at: 1)
+        XCTAssertEqual(store.offlineResume(for: video, origin: "https://a.example"), 50)
+        store.recordProgress(id: id, seconds: 2, duration: 100, at: 2)
+        XCTAssertNil(store.offlineResume(for: video, origin: "https://a.example"))
+    }
+
+    // MARK: Cleanup / retention (Task 10)
+
+    func testOrphanFileNamesFindsUnknownOnly() {
+        XCTAssertEqual(OfflinePolicy.orphanFileNames(onDisk: ["a", "b"], known: ["a"]), ["b"])
+        XCTAssertEqual(OfflinePolicy.orphanFileNames(onDisk: ["a"], known: ["a", "x"]), [])
+    }
+
+    /// Deletes only orphan media inside the origin subdirs; never a known file, a
+    /// nested dir, a symlink's external target, a file outside the root, or the
+    /// root-level catalog/staging/resume files.
+    func testReconcileDeletesOnlyOrphanMediaInSubdirs() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let video = sampleVideo(id: "j1")
+        let item = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let known = store.fileURL(for: item)
+        try Data(repeating: 1, count: 4).write(to: known)
+        let originDir = known.deletingLastPathComponent()
+
+        let orphan = originDir.appendingPathComponent("orphan.mp4")
+        try Data(repeating: 2, count: 2).write(to: orphan)
+        let traversal = originDir.appendingPathComponent("..evil.mp4")
+        try Data(repeating: 2, count: 2).write(to: traversal)
+        let nested = originDir.appendingPathComponent("nested", isDirectory: true)
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+
+        let external = root.deletingLastPathComponent().appendingPathComponent("external-\(UUID().uuidString).mp4")
+        try Data(repeating: 3, count: 3).write(to: external)
+        try fm.createSymbolicLink(at: originDir.appendingPathComponent("link.mp4"), withDestinationURL: external)
+
+        let staging = store.stagingURL(for: item.id)
+        try Data(repeating: 4, count: 1).write(to: staging)
+        let resume = store.resumeDataURL(for: item.id)
+        try Data(repeating: 5, count: 1).write(to: resume)
+
+        store.reconcile()
+
+        XCTAssertTrue(fm.fileExists(atPath: known.path))
+        XCTAssertFalse(fm.fileExists(atPath: orphan.path))
+        var isDir: ObjCBool = false
+        XCTAssertTrue(fm.fileExists(atPath: nested.path, isDirectory: &isDir) && isDir.boolValue)
+        XCTAssertTrue(fm.fileExists(atPath: external.path))   // symlink target outside root untouched
+        XCTAssertTrue(fm.fileExists(atPath: staging.path))
+        XCTAssertTrue(fm.fileExists(atPath: resume.path))
+        XCTAssertTrue(fm.fileExists(atPath: store.catalogURL().path))
+        try? fm.removeItem(at: external)
+    }
+
+    func testReconcileDropsStaleProgress() throws {
+        let store = OfflineStore(root: tempRoot())
+        let live = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        let gone = try store.enqueue(sampleVideo(id: "j2"), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        store.recordProgress(id: live.id, seconds: 10, duration: 100, at: 1)
+        store.recordProgress(id: gone.id, seconds: 10, duration: 100, at: 1)
+        // Removing an item leaves its progress entry behind until reconcile prunes it —
+        // the real path by which progress goes stale (recordProgress itself refuses
+        // unknown ids, see testRecordProgressIgnoresUnknownItem).
+        try store.remove(gone.id)
+        store.reconcile()
+        XCTAssertNotNil(store.progress[live.id])
+        XCTAssertNil(store.progress[gone.id])
+    }
+
+    /// recordProgress never creates a position from nothing: an id not in the catalog
+    /// is ignored, so progress can't accumulate for a video that was never downloaded.
+    /// (Removing the existence guard in recordProgress turns this red.)
+    func testRecordProgressIgnoresUnknownItem() throws {
+        let store = OfflineStore(root: tempRoot())
+        store.recordProgress(id: "https://a.example|ghost/0", seconds: 10, duration: 100, at: 1)
+        XCTAssertTrue(store.progress.isEmpty)
+    }
+
+    /// A corrupt catalog must never let cleanup wipe the downloaded files. `load`
+    /// distinguishes corrupt from absent (marking `.unreadable`), preserves the corrupt
+    /// bytes under a root-level `catalog.corrupt-*` name rather than overwriting them,
+    /// and `reconcile` deletes nothing while unreadable. (Removing the `.loaded` guard
+    /// in `reconcile` turns the file-survival assertion red.)
+    func testZZCorruptCatalogDoesNotWipeFiles() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        // A healthy store with one completed download on disk.
+        let store = OfflineStore(root: root)
+        let video = sampleVideo(id: "j1")
+        let item = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let fileURL = store.fileURL(for: item)
+        try Data(repeating: 1, count: 4).write(to: fileURL)
+        store.update(item.id, .completed(bytes: 4))
+        XCTAssertTrue(fm.fileExists(atPath: fileURL.path))
+
+        // Corrupt the catalog with bytes that will not decode as JSON.
+        try Data("this is not a valid catalog".utf8).write(to: store.catalogURL())
+
+        // A fresh store loads it: must be flagged unreadable and arm recovery, not
+        // silently emptied.
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.catalogStatus, .unreadable)
+        XCTAssertTrue(reloaded.needsRecovery)
+        XCTAssertTrue(fm.fileExists(atPath: reloaded.recoveryMarkerURL().path))
+        XCTAssertTrue(reloaded.items.isEmpty)  // could not decode
+        // The corrupt bytes are preserved at the root (not overwritten), and the
+        // original catalog.json has been moved aside.
+        let preserved = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("catalog.corrupt-") }
+        XCTAssertEqual(preserved.count, 1)
+
+        // Cleanup must NOT delete the downloaded file while recovery is armed.
+        reloaded.reconcile()
+        XCTAssertTrue(fm.fileExists(atPath: fileURL.path))
+    }
+
+    /// Catalog absent with files still on disk (e.g. the catalog was deleted by
+    /// mistake): reconcile is conservative and deletes nothing, since those files may
+    /// still be wanted. (The `.loaded` guard also covers the `.missing` case.)
+    func testReconcileKeepsFilesWhenCatalogAbsent() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let item = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let fileURL = store.fileURL(for: item)
+        try Data(repeating: 1, count: 4).write(to: fileURL)
+        store.update(item.id, .completed(bytes: 4))
+        // Simulate an accidental loss of the catalog while the media remains.
+        try fm.removeItem(at: store.catalogURL())
+
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.catalogStatus, .missing)
+        XCTAssertTrue(reloaded.needsRecovery)  // catalog gone but media present ⇒ recover
+        reloaded.reconcile()
+        XCTAssertTrue(fm.fileExists(atPath: fileURL.path))
+    }
+
+    /// The residual-window fix: after a corrupt catalog, a later successful persist
+    /// (a new download, a state update, recorded progress) must NOT re-enable the sweep.
+    /// The recovery marker survives the persist, so reconcile still refuses to delete the
+    /// pre-corruption file. (Clearing needsRecovery on persist turns this red.)
+    func testRecoveryMarkerSurvivesPersistAndBlocksReconcile() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let old = try store.enqueue(sampleVideo(id: "old"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let oldFile = store.fileURL(for: old)
+        try Data(repeating: 1, count: 4).write(to: oldFile)
+        store.update(old.id, .completed(bytes: 4))
+
+        try Data("corrupt".utf8).write(to: store.catalogURL())
+        let recovered = OfflineStore(root: root)
+        XCTAssertTrue(recovered.needsRecovery)
+
+        // A new download persists a fresh catalog (items no longer references the old
+        // file) — exactly the write that used to re-arm the sweep.
+        let new = try recovered.enqueue(sampleVideo(id: "new"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        try Data(repeating: 2, count: 4).write(to: recovered.fileURL(for: new))
+        recovered.update(new.id, .completed(bytes: 4))
+        XCTAssertTrue(recovered.needsRecovery)  // persist did not clear recovery
+
+        recovered.reconcile()
+        XCTAssertTrue(fm.fileExists(atPath: oldFile.path))   // pre-corruption file survives
+    }
+
+    /// The user-confirmed recovery action sweeps the unaccountable files, then clears the
+    /// marker and the preserved corrupt copies.
+    func testCleanupUnrecognizedDeletesOrphansAndClearsMarker() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let item = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let file = store.fileURL(for: item)
+        try Data(repeating: 1, count: 4).write(to: file)
+        store.update(item.id, .completed(bytes: 4))
+
+        try Data("corrupt".utf8).write(to: store.catalogURL())
+        let recovered = OfflineStore(root: root)
+        XCTAssertTrue(recovered.needsRecovery)
+        XCTAssertEqual(recovered.items.count, 0)  // the file is now unaccountable
+
+        recovered.cleanupUnrecognized()
+
+        XCTAssertFalse(recovered.needsRecovery)
+        XCTAssertFalse(fm.fileExists(atPath: recovered.recoveryMarkerURL().path))
+        XCTAssertFalse(fm.fileExists(atPath: file.path))  // swept as unrecognized
+        let corrupt = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("catalog.corrupt-") }
+        XCTAssertTrue(corrupt.isEmpty)
+    }
+
+    /// A fresh install (no catalog, no media on disk) is normal and must never arm
+    /// recovery or write a marker.
+    func testFirstInstallCreatesNoRecoveryMarker() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        XCTAssertFalse(store.needsRecovery)
+        XCTAssertEqual(store.catalogStatus, .missing)
+        XCTAssertFalse(fm.fileExists(atPath: store.recoveryMarkerURL().path))
+    }
+
+    /// Only the newest three preserved corrupt copies are kept.
+    func testCorruptCatalogRetentionCapsAtThree() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        _ = OfflineStore(root: root)  // create the root
+        for i in 0..<5 {
+            try Data("corrupt \(i)".utf8).write(to: root.appendingPathComponent("catalog.json"))
+            _ = OfflineStore(root: root)
+        }
+        let corrupt = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("catalog.corrupt-") }
+        XCTAssertEqual(corrupt.count, 3)
+    }
+
+    func testRemoveAllClearsFilesAndCatalog() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let a = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let b = try store.enqueue(sampleVideo(id: "j2"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        try Data(repeating: 1, count: 4).write(to: store.fileURL(for: a))
+        try Data(repeating: 1, count: 4).write(to: store.fileURL(for: b))
+        store.recordProgress(id: a.id, seconds: 10, duration: 100, at: 1)
+
+        try store.removeAll()
+
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertTrue(store.progress.isEmpty)
+        XCTAssertFalse(fm.fileExists(atPath: store.fileURL(for: a).path))
+        XCTAssertFalse(fm.fileExists(atPath: store.fileURL(for: b).path))
+        XCTAssertTrue(fm.fileExists(atPath: root.path))
+        let excluded = try root.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        XCTAssertEqual(excluded, true)
+    }
 }
 
 #endif

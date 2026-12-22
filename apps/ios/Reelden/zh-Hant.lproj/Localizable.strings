@@ -223,6 +223,15 @@
 "offline.ready" = "可離線觀看";
 "offline.paused" = "已暫停";
 "offline.failed" = "沒有成功，請再試一次";
+"offline.removeAll" = "全部移除";
+"offline.removeAll.message" = "這只會移除存在這支手機上的離線副本，不會動到你電腦上的片庫。";
+"offline.removeAll.confirm" = "全部移除";
+"offline.removeAll.cancel" = "先不要";
+"offline.recover" = "清理無法辨認的離線檔";
+"offline.recover.hint" = "有一些離線檔目前無法辨認（可能是資料毀損，或還原後對不起來）。在你清理之前，這些檔案都會先保留著，不會自動刪除。";
+"offline.recover.message" = "這只會刪掉這支手機上無法辨認的離線副本，不會動到你電腦上的片庫。";
+"offline.recover.confirm" = "清理";
+"offline.recover.cancel" = "先不要";
 
 /* Errors (host error codes) */
 "error.offline_space" = "這支手機空間不足，請先清理後再試。";
