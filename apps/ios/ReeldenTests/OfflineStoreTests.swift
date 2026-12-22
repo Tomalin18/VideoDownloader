@@ -181,6 +181,84 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(OfflineFinalizer.finalize(received: 7, expected: nil), .completed(bytes: 7))
         XCTAssertEqual(OfflineFinalizer.finalize(received: 7, expected: 0), .completed(bytes: 7))
     }
+
+    // MARK: HTTP status & resume-length decisions (QA P2-1 / P2-2)
+
+    /// A download task calls didFinishDownloadingTo even for 4xx/5xx, with the
+    /// error page as the body. The outcome must reject it, not save it as the
+    /// video. (Removing the status guard in `outcome` turns this test red.)
+    func testOutcomeRejectsErrorStatusPages() {
+        // 401/403: a matching Content-Length must NOT make it "complete".
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 401, contentRange: nil, contentLength: 500,
+                                                storedExpected: 500, receivedBytes: 500),
+                       .failed(reason: "unauthorized"))
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 403, contentRange: nil, contentLength: 500,
+                                                storedExpected: 500, receivedBytes: 500),
+                       .failed(reason: "unauthorized"))
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 500, contentRange: nil, contentLength: nil,
+                                                storedExpected: nil, receivedBytes: 123),
+                       .failed(reason: "server_500"))
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 404, contentRange: nil, contentLength: nil,
+                                                storedExpected: nil, receivedBytes: 1),
+                       .failed(reason: "server_404"))
+    }
+
+    func testOutcomeAcceptsFull200() {
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 200, contentRange: nil, contentLength: 500,
+                                                storedExpected: nil, receivedBytes: 500),
+                       .completed(bytes: 500))
+        // 200 whose body is truncated relative to Content-Length ⇒ incomplete.
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 200, contentRange: nil, contentLength: 500,
+                                                storedExpected: nil, receivedBytes: 480),
+                       .failed(reason: "incomplete"))
+    }
+
+    /// A 206 resume: URLSession reassembles the full file, so received is the full
+    /// length; Content-Length is only the remaining slice. The outcome must use the
+    /// Content-Range total, not Content-Length, or a good file is wrongly deleted.
+    /// (Making `outcome` trust Content-Length on 206 turns this test red.)
+    func testOutcomeResumeUsesContentRangeTotal() {
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 206, contentRange: "bytes 200-499/500",
+                                                contentLength: 300, storedExpected: 500, receivedBytes: 500),
+                       .completed(bytes: 500))
+    }
+
+    func testOutcome206WithoutContentRangeFallsBackToStored() {
+        // No Content-Range: Content-Length (remaining slice) must be ignored; the
+        // stored full size is the yardstick.
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 206, contentRange: nil, contentLength: 300,
+                                                storedExpected: 500, receivedBytes: 500),
+                       .completed(bytes: 500))
+    }
+
+    func testTotalFromContentRangeParsing() {
+        XCTAssertEqual(OfflineFinalizer.totalFromContentRange("bytes 0-99/500"), 500)
+        XCTAssertEqual(OfflineFinalizer.totalFromContentRange("bytes 200-499/500"), 500)
+        XCTAssertNil(OfflineFinalizer.totalFromContentRange("bytes 0-99/*"))
+        XCTAssertNil(OfflineFinalizer.totalFromContentRange("garbage"))
+        XCTAssertNil(OfflineFinalizer.totalFromContentRange(nil))
+    }
+
+    func testExpectedTotalPrecedence() {
+        // Content-Range total wins over everything.
+        XCTAssertEqual(OfflineFinalizer.expectedTotal(statusCode: 206, contentRange: "bytes 0-9/42",
+                                                      contentLength: 10, storedExpected: 999), 42)
+        // 200: Content-Length is the full length.
+        XCTAssertEqual(OfflineFinalizer.expectedTotal(statusCode: 200, contentRange: nil,
+                                                      contentLength: 42, storedExpected: 999), 42)
+        // 206 without range: ignore Content-Length, fall back to stored.
+        XCTAssertEqual(OfflineFinalizer.expectedTotal(statusCode: 206, contentRange: nil,
+                                                      contentLength: 10, storedExpected: 42), 42)
+    }
+
+    func testTerminalFailureAndReasonMapping() {
+        XCTAssertEqual(OfflineFinalizer.failureReason(forStatus: 401), "unauthorized")
+        XCTAssertEqual(OfflineFinalizer.failureReason(forStatus: 403), "unauthorized")
+        XCTAssertEqual(OfflineFinalizer.failureReason(forStatus: 503), "server_503")
+        XCTAssertTrue(OfflineFinalizer.isTerminalFailure("unauthorized"))
+        XCTAssertFalse(OfflineFinalizer.isTerminalFailure("incomplete"))
+        XCTAssertFalse(OfflineFinalizer.isTerminalFailure("server_500"))
+    }
 }
 
 #endif

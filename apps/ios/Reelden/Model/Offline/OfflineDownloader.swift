@@ -13,13 +13,71 @@
 import Foundation
 
 /// Decides the terminal state of a finished transfer from the bytes received vs.
-/// the expected size. Pure, so it is unit-testable without a session.
+/// the expected size. Pure, so it is unit-testable without a session — which
+/// matters because a *background* URLSession ignores custom URLProtocol, so the
+/// delegate can't be driven by a fake protocol in a unit test. The delegate is a
+/// thin caller of `outcome(...)`; these functions carry every decision instead.
 enum OfflineFinalizer {
+    /// The terminal outcome the delegate applies to a finished transfer.
+    enum Outcome: Equatable {
+        case completed(bytes: Int64)
+        case failed(reason: String)
+    }
+
+    /// 200 (full) and 206 (ranged resume) carry the real file; anything else is an
+    /// error page, not the media.
+    static func isSuccessStatus(_ code: Int) -> Bool { code == 200 || code == 206 }
+
+    /// A stable failure reason for a non-success status. 401/403 are terminal
+    /// (expired/forbidden token) so the caller must not auto-retry them.
+    static func failureReason(forStatus code: Int) -> String {
+        switch code {
+        case 401, 403: return "unauthorized"
+        default: return "server_\(code)"
+        }
+    }
+
+    /// Whether a failure reason is terminal and must not be auto-resumed (avoids a
+    /// retry storm against an expired/forbidden token).
+    static func isTerminalFailure(_ reason: String) -> Bool { reason == "unauthorized" }
+
+    /// The resource's full length from a Content-Range value ("bytes 0-99/500" →
+    /// 500); nil for "*" or a malformed value.
+    static func totalFromContentRange(_ value: String?) -> Int64? {
+        guard let value, let slash = value.lastIndex(of: "/") else { return nil }
+        let total = value[value.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+        return Int64(total)
+    }
+
+    /// The authoritative *full* length of the resource. Content-Range wins (its
+    /// total is right for both 200 and 206). On a plain 200 the Content-Length is
+    /// the full length. On a 206 without Content-Range, Content-Length is only the
+    /// remaining slice, so fall back to the stored expected size rather than trust
+    /// it — otherwise a resumed download looks "incomplete" and gets deleted.
+    static func expectedTotal(statusCode: Int, contentRange: String?, contentLength: Int64?, storedExpected: Int64?) -> Int64? {
+        if let fromRange = totalFromContentRange(contentRange) { return fromRange }
+        if statusCode == 200, let contentLength, contentLength >= 0 { return contentLength }
+        return storedExpected
+    }
+
     static func finalize(received: Int64, expected: Int64?) -> OfflineState {
         if let expected, expected > 0, received != expected {
             return .failed(reason: "incomplete")
         }
         return .completed(bytes: received)
+    }
+
+    /// The whole decision for a finished transfer: reject error-status bodies, then
+    /// verify the received bytes against the true full length.
+    static func outcome(statusCode: Int, contentRange: String?, contentLength: Int64?,
+                        storedExpected: Int64?, receivedBytes: Int64) -> Outcome {
+        guard isSuccessStatus(statusCode) else { return .failed(reason: failureReason(forStatus: statusCode)) }
+        let expected = expectedTotal(statusCode: statusCode, contentRange: contentRange,
+                                     contentLength: contentLength, storedExpected: storedExpected)
+        switch finalize(received: receivedBytes, expected: expected) {
+        case .completed(let bytes): return .completed(bytes: bytes)
+        default: return .failed(reason: "incomplete")
+        }
     }
 }
 
@@ -81,11 +139,16 @@ final class OfflineDownloader: NSObject {
         try? store.remove(id)
     }
 
-    /// Resumes every not-yet-completed item (on launch or when back online).
+    /// Resumes items worth continuing (on launch or when back online): skips the
+    /// already-completed and terminal failures (e.g. an expired token), so a 401/403
+    /// never becomes a retry storm. A still-retryable failure (network) is picked up.
     func resumeAll() {
         for item in store.items {
-            if case .completed = item.state { continue }
-            startTask(for: item, resumeData: readResumeData(for: item.id))
+            switch item.state {
+            case .completed: continue
+            case .failed(let reason) where OfflineFinalizer.isTerminalFailure(reason): continue
+            default: startTask(for: item, resumeData: readResumeData(for: item.id))
+            }
         }
     }
 
@@ -143,33 +206,54 @@ extension OfflineDownloader: URLSessionDownloadDelegate {
         let moved = (try? fm.moveItem(at: location, to: staging)) != nil
         let attrs = try? fm.attributesOfItem(atPath: staging.path)
         let received = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        let count = downloadTask.countOfBytesExpectedToReceive  // -1 when unknown
-        let etag = (downloadTask.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag")
+        // The HTTP status and length headers decide the outcome. A download task
+        // calls this even for a 4xx/5xx — the error page is at `location` — so the
+        // status must gate whether the body is kept. On a 206 resume, the full
+        // length is in Content-Range, not Content-Length (which is the slice).
+        let http = downloadTask.response as? HTTPURLResponse
+        let statusCode = http?.statusCode ?? 0
+        let contentRange = http?.value(forHTTPHeaderField: "Content-Range")
+        let contentLength = http?.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) }
+        let etag = http?.value(forHTTPHeaderField: "ETag")
         DispatchQueue.main.async {
             self.finish(id: id, staging: staging, moved: moved, received: received,
-                        countExpected: count, etag: etag)
+                        statusCode: statusCode, contentRange: contentRange,
+                        contentLength: contentLength, etag: etag)
         }
     }
 
-    private func finish(id: String, staging: URL, moved: Bool, received: Int64, countExpected: Int64, etag: String?) {
+    private func finish(id: String, staging: URL, moved: Bool, received: Int64,
+                        statusCode: Int, contentRange: String?, contentLength: Int64?, etag: String?) {
         let fm = FileManager.default
         guard let item = store.items.first(where: { $0.id == id }) else {
             try? fm.removeItem(at: staging)
             return
         }
-        let destination = store.fileURL(for: item)
-        try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? fm.removeItem(at: destination)
-        guard moved, (try? fm.moveItem(at: staging, to: destination)) != nil else {
+        guard moved else {
             store.update(id, .failed(reason: "write_failed"))
             return
         }
-        let expected: Int64? = countExpected >= 0 ? countExpected : item.expectedBytes
-        let state = OfflineFinalizer.finalize(received: received, expected: expected)
-        if case .failed = state { try? fm.removeItem(at: destination) }
-        clearResumeData(for: id)
-        store.setETag(etag, for: id)
-        store.update(id, state)
+        switch OfflineFinalizer.outcome(statusCode: statusCode, contentRange: contentRange,
+                                        contentLength: contentLength, storedExpected: item.expectedBytes,
+                                        receivedBytes: received) {
+        case .failed(let reason):
+            // Error page or truncated body: never keep it. Clear resume data; a
+            // terminal reason (401/403) also keeps resumeAll from retrying.
+            try? fm.removeItem(at: staging)
+            clearResumeData(for: id)
+            store.update(id, .failed(reason: reason))
+        case .completed(let bytes):
+            let destination = store.fileURL(for: item)
+            try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: destination)
+            guard (try? fm.moveItem(at: staging, to: destination)) != nil else {
+                store.update(id, .failed(reason: "write_failed"))
+                return
+            }
+            clearResumeData(for: id)
+            store.setETag(etag, for: id)
+            store.update(id, .completed(bytes: bytes))
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
