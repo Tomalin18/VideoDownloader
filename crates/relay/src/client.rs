@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -27,6 +27,9 @@ pub struct Config {
     pub license: Option<String>,
     /// Engine port on 127.0.0.1.
     pub local_port: u16,
+    /// Initial per-stream send budget in bytes; `None` uses [`frame::WINDOW_SIZE`].
+    /// Only the benchmark harness sets this, to sweep window sizes.
+    pub window: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -37,16 +40,47 @@ pub enum Status {
     Offline(String),
 }
 
+/// Per-host window budget shared by every active stream. A stream always gets its
+/// floor ([`frame::MIN_WINDOW`]) from a reserve sized for all [`frame::MAX_STREAMS`]
+/// streams, plus a share of a single shared upgrade pool (`upgrade`, charged by
+/// compare-exchange against [`frame::UPGRADE_BUDGET`]). `active` counts open
+/// streams. The reserved window total is `active * MIN_WINDOW + upgrade`, which
+/// never exceeds [`frame::WINDOW_BUDGET`] because `active ≤ MAX_STREAMS` (the relay
+/// caps streams per host) and `upgrade ≤ UPGRADE_BUDGET`.
+#[derive(Default)]
+struct Budget {
+    upgrade: AtomicUsize,
+    active: AtomicUsize,
+}
+
+impl Budget {
+    fn reserved_window(&self) -> usize {
+        self.active.load(Ordering::Relaxed) * frame::MIN_WINDOW as usize
+            + self.upgrade.load(Ordering::Relaxed)
+    }
+}
+
 /// Running tunnel; stops when dropped.
 pub struct Handle {
     stop: Arc<(AtomicBool, Notify)>,
     status: Arc<Mutex<Status>>,
+    /// Shared per-host window budget (shared with the session); exposed for the
+    /// benchmark to confirm the budget cap holds.
+    budget: Arc<Budget>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Handle {
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
+    }
+
+    /// Window budget (bytes) reserved by active streams right now, counting every
+    /// stream's floor plus its upgrade. Never exceeds [`frame::WINDOW_BUDGET`]; a
+    /// stream that arrives once the upgrade budget is spent still gets its floor
+    /// (it is never refused), so the total stays within the cap.
+    pub fn reserved_window(&self) -> usize {
+        self.budget.reserved_window()
     }
 }
 
@@ -63,25 +97,27 @@ impl Drop for Handle {
 pub fn spawn(config: Config) -> Handle {
     let stop = Arc::new((AtomicBool::new(false), Notify::new()));
     let status = Arc::new(Mutex::new(Status::Connecting));
-    let (thread_stop, thread_status) = (stop.clone(), status.clone());
+    let budget = Arc::new(Budget::default());
+    let (thread_stop, thread_status, thread_budget) = (stop.clone(), status.clone(), budget.clone());
     let thread = std::thread::Builder::new().name("video-relay".into()).spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
         let Ok(runtime) = runtime else {
             *thread_status.lock().unwrap() = Status::Offline("runtime".into());
             return;
         };
-        runtime.block_on(keep_connected(config, thread_stop, thread_status));
+        runtime.block_on(keep_connected(config, thread_stop, thread_status, thread_budget));
     }).expect("relay thread");
-    Handle { stop, status, thread: Some(thread) }
+    Handle { stop, status, budget, thread: Some(thread) }
 }
 
-async fn keep_connected(config: Config, stop: Arc<(AtomicBool, Notify)>, status: Arc<Mutex<Status>>) {
+async fn keep_connected(config: Config, stop: Arc<(AtomicBool, Notify)>, status: Arc<Mutex<Status>>,
+                        budget: Arc<Budget>) {
     let mut delay = 1;
     while !stop.0.load(Ordering::SeqCst) {
         *status.lock().unwrap() = Status::Connecting;
         let stopped = stop.1.notified();
         let result = tokio::select! {
-            result = session(&config, &status) => result,
+            result = session(&config, &status, &budget) => result,
             _ = stopped => return,
         };
         if let Err(detail) = result {
@@ -106,7 +142,7 @@ enum Local {
 
 type Streams = Arc<Mutex<HashMap<u32, Local>>>;
 
-async fn session(config: &Config, status: &Mutex<Status>) -> Result<(), String> {
+async fn session(config: &Config, status: &Mutex<Status>, budget: &Arc<Budget>) -> Result<(), String> {
     let url = config.server.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
     let mut request = format!("{url}{}", frame::TUNNEL_PATH).into_client_request().map_err(|_| "relay_url_invalid")?;
     let auth = HeaderValue::from_str(&format!("Bearer {}", config.secret)).map_err(|_| "relay_secret_invalid")?;
@@ -180,9 +216,23 @@ async fn session(config: &Config, status: &Mutex<Status>) -> Result<(), String> 
             }
             frame::END => {
                 if let Some(Local::Receiving(head, body)) = map.remove(&stream) {
-                    let credit = Arc::new(Semaphore::new(frame::WINDOW_SIZE as usize));
+                    // The benchmark pins the window and bypasses the budget; a real
+                    // stream draws its window from the shared budget. Every stream is
+                    // guaranteed its floor (MIN_WINDOW) plus a share of the shared
+                    // upgrade pool, so a stream is never refused — when the budget is
+                    // tight it just gets a smaller window. Charging every window
+                    // keeps the reserved total within WINDOW_BUDGET across all
+                    // MAX_STREAMS concurrent streams.
+                    let (window, reservation) = match config.window {
+                        Some(window) => (window, None),
+                        None => {
+                            let (window, guard) = WindowReservation::acquire(budget);
+                            (window, Some(guard))
+                        }
+                    };
+                    let credit = Arc::new(Semaphore::new(window));
                     let task = tokio::spawn(forward(client.clone(), config.local_port, stream, head, body,
-                        credit.clone(), out.clone(), streams.clone()));
+                        credit.clone(), out.clone(), streams.clone(), reservation));
                     map.insert(stream, Local::Running(credit, task.abort_handle()));
                 }
             }
@@ -209,9 +259,50 @@ async fn session(config: &Config, status: &Mutex<Status>) -> Result<(), String> 
     result
 }
 
+/// Releases a stream's window reservation when dropped — on normal completion of
+/// `forward` or when its task is aborted (RESET or shutdown): one off the active
+/// count (freeing its floor) and its upgrade back to the shared pool.
+struct WindowReservation {
+    budget: Arc<Budget>,
+    upgrade: usize,
+}
+
+impl WindowReservation {
+    /// Draws this stream's window from the shared budget and returns it. The
+    /// stream always gets at least its floor ([`frame::MIN_WINDOW`]) — never `0`,
+    /// so it is never refused — plus a share of the shared upgrade pool up to a
+    /// full [`frame::WINDOW_SIZE`]. Only the upgrade (`window - MIN_WINDOW`) is
+    /// charged, by compare-exchange against [`frame::UPGRADE_BUDGET`], so the pool
+    /// never overshoots; the floor is drawn from a reserve sized for all
+    /// [`frame::MAX_STREAMS`] streams. The compare-exchange loop makes the
+    /// read-window-then-charge one atomic step under concurrent opens.
+    fn acquire(budget: &Arc<Budget>) -> (usize, Self) {
+        let mut current = budget.upgrade.load(Ordering::Relaxed);
+        let upgrade = loop {
+            let window = frame::window_for(current);
+            let upgrade = window - frame::MIN_WINDOW as usize;
+            match budget.upgrade.compare_exchange_weak(
+                current, current + upgrade, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => break upgrade,
+                Err(observed) => current = observed,
+            }
+        };
+        budget.active.fetch_add(1, Ordering::Relaxed);
+        (frame::MIN_WINDOW as usize + upgrade, Self { budget: budget.clone(), upgrade })
+    }
+}
+
+impl Drop for WindowReservation {
+    fn drop(&mut self) {
+        self.budget.active.fetch_sub(1, Ordering::Relaxed);
+        self.budget.upgrade.fetch_sub(self.upgrade, Ordering::Relaxed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward(client: reqwest::Client, port: u16, stream: u32, head: RequestHead, body: Vec<u8>,
-                 credit: Arc<Semaphore>, out: mpsc::UnboundedSender<Message>, streams: Streams) {
+                 credit: Arc<Semaphore>, out: mpsc::UnboundedSender<Message>, streams: Streams,
+                 _reservation: Option<WindowReservation>) {
     let send = |kind: u8, payload: &[u8]| {
         let _ = out.send(Message::Binary(frame::encode(stream, kind, payload).into()));
     };
@@ -252,6 +343,66 @@ async fn relay_response(client: &reqwest::Client, port: u16, head: &RequestHead,
             permit.forget();
             send(frame::DATA, piece);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Driving the reservation directly: it charges the budget on acquire and
+    /// returns it on drop. Removing either `fetch_sub` in `Drop` leaves the budget
+    /// charged and turns this red (the mutation check the review asked for).
+    #[test]
+    fn reservation_returns_its_budget_on_drop() {
+        let budget = Arc::new(Budget::default());
+        let (window, guard) = WindowReservation::acquire(&budget);
+        assert_eq!(window, frame::WINDOW_SIZE as usize, "first stream gets a full window");
+        assert_eq!(budget.reserved_window(), window);
+        drop(guard);
+        assert_eq!(budget.reserved_window(), 0, "dropping the reservation must return its budget");
+    }
+
+    /// Every window is charged to the one budget, so opening all MAX_STREAMS
+    /// streams never pushes the reserved total past the cap — and no stream is ever
+    /// refused: once the upgrade pool is spent, further streams still get their
+    /// floor. Dropping every reservation frees the budget.
+    #[test]
+    fn all_windows_share_one_capped_budget() {
+        let budget = Arc::new(Budget::default());
+        let mut guards = Vec::new();
+        for n in 1..=frame::MAX_STREAMS {
+            let (window, guard) = WindowReservation::acquire(&budget);
+            assert!(window >= frame::MIN_WINDOW as usize, "stream {n} refused (window {window})");
+            assert!(budget.reserved_window() <= frame::WINDOW_BUDGET,
+                "stream {n} pushed the reserved total over the budget");
+            guards.push(guard);
+        }
+        assert_eq!(budget.reserved_window(), frame::WINDOW_BUDGET,
+            "the budget is fully reserved at the cap, never above it");
+        // A stream arriving on a spent budget still gets its floor, not a reset.
+        let (window, floor_guard) = WindowReservation::acquire(&budget);
+        assert_eq!(window, frame::MIN_WINDOW as usize, "a spent upgrade budget still grants the floor");
+        drop(floor_guard);
+        guards.clear(); // drop every reservation
+        assert_eq!(budget.reserved_window(), 0, "releasing every stream frees the whole budget");
+    }
+
+    /// The reservation lives inside the spawned `forward` task; aborting that task
+    /// (RESET or shutdown) drops the reservation and frees its budget.
+    #[tokio::test]
+    async fn aborting_a_stream_task_frees_its_budget() {
+        let budget = Arc::new(Budget::default());
+        let (window, guard) = WindowReservation::acquire(&budget);
+        let task = tokio::spawn(async move {
+            let _reservation = guard; // held for the task's lifetime, like forward()
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(budget.reserved_window(), window);
+        task.abort();
+        let _ = task.await;
+        assert_eq!(budget.reserved_window(), 0, "aborting the task drops the reservation and frees budget");
     }
 }
 

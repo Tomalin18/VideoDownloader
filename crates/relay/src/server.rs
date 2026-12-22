@@ -22,8 +22,6 @@ use crate::license::{self, License, Signer};
 use crate::store::Store;
 use crate::billing;
 
-/// Streams one host may have open at once.
-const MAX_STREAMS: usize = 256;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 const PING_EVERY: Duration = Duration::from_secs(20);
 
@@ -368,7 +366,7 @@ async fn proxy(relay: Arc<Relay>, id: String, request: Request) -> Response {
     let stream = tunnel.next.fetch_add(1, Ordering::Relaxed);
     {
         let mut streams = tunnel.streams.lock().unwrap();
-        if streams.len() >= MAX_STREAMS {
+        if streams.len() >= frame::MAX_STREAMS {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         streams.insert(stream, Pending { head: Some(head_tx), body: body_tx });

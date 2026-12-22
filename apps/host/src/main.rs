@@ -106,6 +106,7 @@ impl Host {
                 access: settings.access.clone(),
                 license: settings.license.clone(),
                 local_port: port,
+                window: None,
             });
             *tunnel = Some((settings, port, handle));
         }
