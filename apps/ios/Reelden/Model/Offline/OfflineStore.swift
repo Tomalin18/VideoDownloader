@@ -40,6 +40,12 @@ final class OfflineStore {
             .appendingPathComponent(item.fileName)
     }
 
+    /// Deterministic from the id alone (no mutable state), so a background delegate
+    /// can move a finished temp file here synchronously, off the main actor.
+    func stagingURL(for id: String) -> URL { root.appendingPathComponent("staging-\(Self.originDir(id)).part") }
+    /// Where a paused download's resume data is kept, so it survives relaunch.
+    func resumeDataURL(for id: String) -> URL { root.appendingPathComponent("resume-\(Self.originDir(id)).dat") }
+
     func load() {
         guard let data = try? Data(contentsOf: catalogURL()),
               let catalog = try? JSONDecoder().decode(OfflineCatalog.self, from: data) else {
@@ -63,7 +69,9 @@ final class OfflineStore {
         let item = OfflineItem(
             origin: origin, jobId: video.job.id, position: video.position,
             title: video.title, folder: video.folder, etag: etag, expectedBytes: expectedBytes,
-            state: .queued, fileName: OfflineItem.fileName(jobId: video.job.id, position: video.position, ext: ext))
+            state: .queued, fileName: OfflineItem.fileName(jobId: video.job.id, position: video.position, ext: ext),
+            sourcePath: OfflineItem.sourcePath(jobId: video.job.id, position: video.position,
+                                               needsCompat: video.needsCompat, hasCompat: video.variants.contains("compat")))
         try? fileManager.createDirectory(at: fileURL(for: item).deletingLastPathComponent(), withIntermediateDirectories: true)
         items.append(item)
         persist()
@@ -73,6 +81,13 @@ final class OfflineStore {
     func update(_ id: String, _ state: OfflineState) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].state = state
+        persist()
+    }
+
+    /// Records the host ETag seen for an item (for later change detection).
+    func setETag(_ etag: String?, for id: String) {
+        guard let etag, let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].etag = etag
         persist()
     }
 

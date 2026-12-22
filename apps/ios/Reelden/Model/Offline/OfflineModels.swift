@@ -36,6 +36,10 @@ struct OfflineItem: Codable, Identifiable, Hashable {
     var state: OfflineState
     /// The on-disk file name within the offline directory.
     var fileName: String
+    /// The host path to fetch from (e.g. "/files/j/0" or "/stream/j/0?q=compat").
+    /// Stored so a background task can be rebuilt from the item alone, with no
+    /// `Video` in hand, after an app relaunch. Defaults empty for older catalogs.
+    var sourcePath: String = ""
 
     var id: String { Self.makeID(origin: origin, jobId: jobId, position: position) }
 
@@ -55,6 +59,16 @@ struct OfflineItem: Codable, Identifiable, Hashable {
         let safeExt = keepAlphanumerics(ext.lowercased())
         let finalExt = safeExt.isEmpty ? "mp4" : safeExt
         return "\(job)_\(position).\(finalExt)"
+    }
+
+    /// The host path to download a playable copy: the compatible copy when the
+    /// original can't play (and that copy exists), else the original file. Shared
+    /// by `API.offlineDownloadRequest` and `OfflineStore.enqueue` so the request
+    /// and the stored item always agree.
+    static func sourcePath(jobId: String, position: Int, needsCompat: Bool, hasCompat: Bool) -> String {
+        (needsCompat && hasCompat)
+            ? "/stream/\(jobId)/\(position)?q=compat"
+            : "/files/\(jobId)/\(position)"
     }
 }
 

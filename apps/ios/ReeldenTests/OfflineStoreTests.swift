@@ -96,6 +96,7 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(reloaded.items.count, 1)
         XCTAssertEqual(reloaded.items.first?.id, OfflineItem.makeID(origin: origin, jobId: "j1", position: 0))
         XCTAssertEqual(reloaded.items.first?.expectedBytes, 123)
+        XCTAssertEqual(reloaded.items.first?.sourcePath, "/files/j1/0")
     }
 
     func testEnqueueRejectsDuplicate() throws {
@@ -166,6 +167,19 @@ final class OfflineStoreTests: XCTestCase {
             XCTAssertEqual($0 as? OfflineError, .insufficientSpace)
         }
         XCTAssertTrue(store.items.isEmpty)
+    }
+
+    // MARK: Finalize (Task 5)
+
+    func testFinalizeFailsOnSizeMismatch() {
+        XCTAssertEqual(OfflineFinalizer.finalize(received: 5, expected: 10), .failed(reason: "incomplete"))
+    }
+
+    func testFinalizeCompletesOnMatch() {
+        XCTAssertEqual(OfflineFinalizer.finalize(received: 10, expected: 10), .completed(bytes: 10))
+        // Unknown expected size: trust what we got.
+        XCTAssertEqual(OfflineFinalizer.finalize(received: 7, expected: nil), .completed(bytes: 7))
+        XCTAssertEqual(OfflineFinalizer.finalize(received: 7, expected: 0), .completed(bytes: 7))
     }
 }
 

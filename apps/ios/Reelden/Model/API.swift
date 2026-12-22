@@ -301,13 +301,8 @@ extension API {
     /// (and that copy exists); otherwise the original file. Both endpoints support
     /// HTTP Range / ETag resume (crates/engine/src/http.rs::media).
     func offlineDownloadRequest(_ video: Video) -> URLRequest {
-        let path: String
-        if video.needsCompat, video.variants.contains("compat") {
-            path = "/stream/\(video.job.id)/\(video.position)?q=compat"
-        } else {
-            path = "/files/\(video.job.id)/\(video.position)"
-        }
-        return request(path)
+        request(OfflineItem.sourcePath(jobId: video.job.id, position: video.position,
+                                       needsCompat: video.needsCompat, hasCompat: video.variants.contains("compat")))
     }
 }
 #endif
