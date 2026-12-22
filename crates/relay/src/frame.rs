@@ -14,8 +14,15 @@ pub const RESET: u8 = 4;
 /// Relay → host: the phone consumed this many response bytes (u32 payload).
 pub const WINDOW: u8 = 5;
 
-/// Response bytes a host may send ahead of the phone per stream.
-pub const WINDOW_SIZE: u32 = 1024 * 1024;
+/// Response bytes a host may send ahead of the phone per stream. The relay
+/// credits one byte per byte the phone consumes, so steady-state throughput is
+/// bounded by `WINDOW_SIZE / RTT`; a small window throttles playback on
+/// high-latency relay links. This also bounds buffering: the relay holds up to
+/// `WINDOW_SIZE` unconsumed bytes per stream, so the per-host worst case is
+/// `WINDOW_SIZE * MAX_STREAMS`. 4 MiB quadruples throughput over the original
+/// 1 MiB (measured: ~53→211 Mbps at 150 ms RTT; see examples/window_bench.rs)
+/// while keeping that worst case at ~1 GiB.
+pub const WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 /// Largest DATA payload.
 pub const CHUNK: usize = 64 * 1024;
 /// Largest request body forwarded to a host (the engine accepts 64 KB).

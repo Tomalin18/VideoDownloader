@@ -27,6 +27,9 @@ pub struct Config {
     pub license: Option<String>,
     /// Engine port on 127.0.0.1.
     pub local_port: u16,
+    /// Initial per-stream send budget in bytes; `None` uses [`frame::WINDOW_SIZE`].
+    /// Only the benchmark harness sets this, to sweep window sizes.
+    pub window: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -180,7 +183,7 @@ async fn session(config: &Config, status: &Mutex<Status>) -> Result<(), String> 
             }
             frame::END => {
                 if let Some(Local::Receiving(head, body)) = map.remove(&stream) {
-                    let credit = Arc::new(Semaphore::new(frame::WINDOW_SIZE as usize));
+                    let credit = Arc::new(Semaphore::new(config.window.unwrap_or(frame::WINDOW_SIZE as usize)));
                     let task = tokio::spawn(forward(client.clone(), config.local_port, stream, head, body,
                         credit.clone(), out.clone(), streams.clone()));
                     map.insert(stream, Local::Running(credit, task.abort_handle()));
