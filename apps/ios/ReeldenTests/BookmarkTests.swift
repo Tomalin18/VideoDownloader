@@ -33,6 +33,14 @@ final class BookmarkTests: XCTestCase {
         XCTAssertTrue(marks.isEmpty)
     }
 
+    func testTimecodeFormatting() {
+        XCTAssertEqual(timecode(0), "0:00")
+        XCTAssertEqual(timecode(5), "0:05")
+        XCTAssertEqual(timecode(65), "1:05")
+        XCTAssertEqual(timecode(3661), "1:01:01")
+        XCTAssertEqual(timecode(599), "9:59")
+    }
+
     func testDemoBookmarksAreSortedAndNoteCapped() async {
         let backend = DemoBackend()
         for s in [30.0, 5.0, 17.0] {
