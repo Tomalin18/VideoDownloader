@@ -74,8 +74,10 @@ fn download_cli(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
         let mut diag = video_engine::diagnostics::Diagnostics::new();
+        // The standalone CLI never marks segments (that is an engine-side,
+        // owner-controlled option); always pass `false`.
         let proxy_policy = std::sync::Arc::new(video_engine::proxy::Policy::production());
-        ok &= download::download(&tools, &url, None, &directory, audio, proxy_policy, &control, &mut diag, &mut |line| println!("{line}"));
+        ok &= download::download(&tools, &url, None, &directory, audio, false, proxy_policy, &control, &mut diag, &mut |line| println!("{line}"));
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

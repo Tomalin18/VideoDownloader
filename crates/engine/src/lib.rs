@@ -8,6 +8,7 @@ pub mod download;
 pub mod safelist;
 pub mod files;
 mod http;
+pub mod lan;
 mod manage;
 pub mod media;
 mod net;
@@ -63,6 +64,10 @@ pub struct Settings {
     /// Loopback address of the HTTPS proxy (e.g. Tailscale Serve).
     pub trusted_proxy: Option<IpAddr>,
     pub detector: Option<PathBuf>,
+    /// Serve the library directly over TLS on the home network (PR-2c #49).
+    pub lan: bool,
+    /// Port for the LAN HTTPS listener when `lan` is on.
+    pub lan_port: u16,
 }
 
 impl Settings {
@@ -83,6 +88,8 @@ impl Settings {
                 .unwrap_or_default(),
             trusted_proxy: var("VIDEO_TRUSTED_PROXY").map(|p| p.parse()).transpose().map_err(|_| "VIDEO_TRUSTED_PROXY")?,
             detector: var("VIDEO_DETECTOR").map(PathBuf::from),
+            lan: var("VIDEO_LAN").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            lan_port: var("VIDEO_LAN_PORT").unwrap_or_else(|| "8443".into()).parse().map_err(|_| "VIDEO_LAN_PORT")?,
         })
     }
 }
@@ -135,6 +142,37 @@ pub(crate) struct Engine {
     handoffs: Mutex<HashMap<String, (String, i64)>>,
     /// Per-client rate limiting for the unauthenticated pairing endpoints.
     pairing_limiter: Mutex<ratelimit::Limiter>,
+    /// LAN-first direct access (PR-2c #49); present when `settings.lan` is on.
+    lan: Option<LanState>,
+}
+
+/// LAN-first direct-access metadata a paired device reads over the authenticated
+/// channel to pin and reach the host on the home network (design points b, c).
+pub(crate) struct LanState {
+    /// Stable `.local` name advertised to devices and covered by the certificate.
+    name: String,
+    /// Port the LAN HTTPS listener binds on each private interface.
+    port: u16,
+    /// SHA-256 fingerprint of the LAN certificate a phone pins.
+    fingerprint: String,
+}
+
+/// A stable `reelden-<id>.local` name for this host, generated once and reused so
+/// a phone's pinned origin stays valid across restarts.
+fn lan_name(dir: &Path) -> String {
+    let path = dir.join("name");
+    if let Ok(name) = std::fs::read_to_string(&path) {
+        let name = name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos()).unwrap_or(0) ^ u128::from(std::process::id());
+    let name = format!("reelden-{:08x}.local", seed as u32);
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&path, &name);
+    name
 }
 
 /// A finished file that can be streamed.
@@ -296,6 +334,31 @@ impl Engine {
 
         video_core::config::ensure_state_dir(&settings.state).map_err(|e| e.code)?;
         let devices = DeviceStore::open(&settings.state).map_err(|e| e.code)?;
+        // LAN-first direct TLS (PR-2c #49): a host-local self-signed identity and
+        // the private addresses a paired phone reaches it on. Enabling it adds the
+        // LAN name/addresses to the Host and Origin allowlists and trusts the
+        // loopback reverse proxy that terminates LAN TLS — it never weakens the
+        // `admit` checks, which still require a device token and a matching Origin.
+        let mut trusted_proxy = settings.trusted_proxy;
+        let lan = if settings.lan {
+            let dir = settings.state.join("lan");
+            let name = lan_name(&dir);
+            let addresses = video_core::lan::private_interfaces();
+            let identity = lan::load_or_generate(&dir, &addresses, &name).map_err(|_| engine_error("lan_identity"))?;
+            let port = settings.lan_port;
+            hosts.push(name.clone());
+            origins.push(format!("https://{name}:{port}"));
+            for ip in &addresses {
+                hosts.push(ip.to_string());
+                origins.push(format!("https://{}", lan::authority(*ip, port)));
+            }
+            if trusted_proxy.is_none() {
+                trusted_proxy = Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            }
+            Some(LanState { name, port, fingerprint: identity.fingerprint })
+        } else {
+            None
+        };
         let library: Vec<(String, LibraryEntry)> = std::fs::read(settings.state.join("library.json")).ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes).ok())
             .map(|map| map.into_iter().filter_map(|(k, v)| serde_json::from_value(v).ok().map(|e| (k, e))).collect())
@@ -340,6 +403,16 @@ impl Engine {
                     job_id TEXT NOT NULL, position INTEGER NOT NULL, variant TEXT, startup_ms INTEGER,
                     stalls INTEGER NOT NULL, stall_ms INTEGER NOT NULL, network TEXT, created_at INTEGER NOT NULL
                  );
+                 CREATE TABLE IF NOT EXISTS chapters (
+                    job_id TEXT NOT NULL, position INTEGER NOT NULL, idx INTEGER NOT NULL,
+                    start_seconds REAL NOT NULL, end_seconds REAL NOT NULL,
+                    title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL,
+                    PRIMARY KEY(job_id, position, idx)
+                 );
+                 CREATE TABLE IF NOT EXISTS chapter_scans (
+                    job_id TEXT NOT NULL, position INTEGER NOT NULL, scanned_at INTEGER NOT NULL,
+                    PRIMARY KEY(job_id, position)
+                 );
                  CREATE TABLE IF NOT EXISTS bookmarks (
                     id TEXT PRIMARY KEY, job_id TEXT NOT NULL, position INTEGER NOT NULL,
                     seconds REAL NOT NULL, note TEXT NOT NULL DEFAULT '',
@@ -376,7 +449,7 @@ impl Engine {
             origins,
             hosts,
             networks,
-            trusted_proxy: settings.trusted_proxy,
+            trusted_proxy,
             tools,
             managed,
             retry_delays: retry::BASE_DELAYS.to_vec(),
@@ -388,11 +461,27 @@ impl Engine {
             handoffs: Mutex::new(HashMap::new()),
             pairing_limiter: Mutex::new(ratelimit::Limiter::pairing()),
             vapid: push::Vapid::open(&settings.state),
+            lan,
         })
     }
 
     fn unfiled(&self) -> String {
         self.layout.unfiled()
+    }
+
+    /// Whether the owner has turned on labelling known in-video segments as
+    /// skippable chapters (stored in `meta`; off by default). Read before each
+    /// download to decide whether the fixed marking flags are passed to yt-dlp.
+    pub(crate) fn sponsorblock_enabled(&self) -> bool {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM meta WHERE key='sponsorblock'", [], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
     }
 
     /// Plain-language failure text for a stored error code, from the bundled
@@ -479,6 +568,7 @@ impl Engine {
                         }
                     }
                     if !self.stopping.load(Ordering::SeqCst) {
+                        self.scan_chapters(&job_id, position, &found.path);
                         self.prepared.lock().unwrap().insert(key);
                     }
                 }
@@ -490,6 +580,44 @@ impl Engine {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
+    }
+
+    /// Reads a finished file's chapters once and stores them. The scan is gated by
+    /// a per-file row in `chapter_scans` (written even when a file has no chapters),
+    /// so it runs at most once per file and never blocks the loop by re-probing.
+    /// ffprobe runs without the database lock held.
+    fn scan_chapters(&self, job_id: &str, position: usize, path: &Path) {
+        {
+            let db = self.db.lock().unwrap();
+            let done = db
+                .prepare("SELECT 1 FROM chapter_scans WHERE job_id=?1 AND position=?2")
+                .and_then(|mut s| s.exists(params![job_id, position as i64]))
+                .unwrap_or(false);
+            if done {
+                return;
+            }
+        }
+        let chapters = self.media.chapters(path);
+        let db = self.db.lock().unwrap();
+        let _ = (|| -> rusqlite::Result<()> {
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            for (idx, c) in chapters.iter().enumerate() {
+                db.execute(
+                    "INSERT OR REPLACE INTO chapters(job_id,position,idx,start_seconds,end_seconds,title,kind) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![job_id, position as i64, idx as i64, c.start, c.end, c.title, c.kind],
+                )?;
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO chapter_scans(job_id,position,scanned_at) VALUES(?1,?2,?3)",
+                params![job_id, position as i64, video_core::devices::now()],
+            )?;
+            db.execute_batch("COMMIT")
+        })()
+        .map_err(|e| {
+            let _ = db.execute_batch("ROLLBACK");
+            e
+        });
     }
 
     fn status(&self, db: &Connection, job_id: &str) -> Option<String> {
@@ -598,8 +726,9 @@ impl Engine {
                 let mut stored = diagnostics::MessageLog::new();
                 let mut withheld: usize = 0;
                 let mut files: Vec<String> = Vec::new();
+                let sponsorblock = self.sponsorblock_enabled();
                 let proxy_policy = std::sync::Arc::new(proxy::Policy::production());
-                let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, proxy_policy, &control, &mut diag, &mut |line| {
+                let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, sponsorblock, proxy_policy, &control, &mut diag, &mut |line| {
                     if let Some(current) = read_progress(line) {
                         self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
                     } else if let Some(path) = line.strip_prefix("已下載：") {
@@ -904,9 +1033,34 @@ pub fn launch(settings: Settings) -> Result<Instance, String> {
     listener.set_nonblocking(true).map_err(|_| engine_error("port_in_use"))?;
     let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
     let router = http::router(engine.clone());
+    // LAN-first (PR-2c #49): terminate TLS on the private interfaces and reverse
+    // proxy to the loopback engine, reusing the hardened `admit` path. Best effort
+    // — a failed identity or a busy address skips LAN without failing startup. The
+    // proxy must forward to the port the engine actually bound: `settings.port` may
+    // be 0 (an ephemeral port, as in tests), so read it back from the listener
+    // rather than forwarding to 127.0.0.1:0, which nothing listens on.
+    let engine_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
+    let lan_tls = engine.lan.as_ref().and_then(|state| {
+        if engine_port == 0 {
+            eprintln!("video-engine: LAN direct access disabled — the engine port is not known");
+            return None;
+        }
+        lan::load_or_generate(&settings.state.join("lan"), &video_core::lan::private_interfaces(), &state.name)
+            .and_then(|id| lan::tls_config(&id))
+            .ok()
+            .map(|tls| (state.port, tls))
+    });
+    let lan_upstream = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), engine_port);
     let server = std::thread::Builder::new().name("video-http".into()).spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
         runtime.block_on(async move {
+            if let Some((port, tls)) = lan_tls {
+                for ip in video_core::lan::private_interfaces() {
+                    if let Ok(listener) = tokio::net::TcpListener::bind(SocketAddr::new(ip, port)).await {
+                        tokio::spawn(lan::serve(tls.clone(), listener, lan_upstream));
+                    }
+                }
+            }
             let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
             let service = router.into_make_service_with_connect_info::<SocketAddr>();
             let _ = axum::serve(listener, service).with_graceful_shutdown(async { let _ = receiver.await; }).await;
@@ -1265,6 +1419,8 @@ mod tests {
                 extra_origins: Vec::new(),
                 trusted_proxy: None,
                 detector: None,
+                lan: false,
+                lan_port: 8443,
             };
             let mut engine = Engine::open(&settings).unwrap();
             // The stub's shell needs cat/sleep/printf, so keep the system bins on

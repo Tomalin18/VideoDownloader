@@ -69,9 +69,13 @@ pub fn router(engine: Shared) -> Router {
         .route("/manifest.webmanifest", get(manifest))
         .route("/thumb/{job_id}/{position}", get(thumbnail))
         .route("/api/progress", post(save_progress))
+        .route("/api/settings", get(get_settings).post(set_settings))
+        .route("/api/chapters/{job_id}/{position}", get(list_chapters))
         .route("/api/bookmarks/{job_id}/{position}", get(list_bookmarks).post(add_bookmark))
         .route("/api/bookmark/{bookmark_id}/{action}", post(change_bookmark))
         .route("/api/origins", get(origins))
+        .route("/api/connection", get(connection))
+        .route("/api/lan", get(lan_descriptor))
         .route("/api/push", get(push_key).post(push_subscribe))
         .route("/api/push/unsubscribe", post(push_unsubscribe))
         .route("/sw.js", get(service_worker))
@@ -256,6 +260,20 @@ async fn index(State(engine): State<Shared>, Extension(context): Extension<Conte
 
 async fn labels(State(engine): State<Shared>) -> Response {
     Json(engine.locale.clone()).into_response()
+}
+
+/// LAN-first direct-access descriptor (PR-2c #49). Authenticated (not in the
+/// `public` allowlist), so only a paired device learns the pin, service type,
+/// port and the host's current private addresses — over the already-trusted
+/// (remote) channel, no re-pairing (design points b, c). Absent when LAN is off.
+async fn lan_descriptor(State(engine): State<Shared>) -> Response {
+    match &engine.lan {
+        Some(state) => {
+            let addresses = video_core::lan::private_interfaces();
+            Json(crate::lan::descriptor(&state.fingerprint, &state.name, state.port, &addresses)).into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "missing"),
+    }
 }
 
 async fn list_jobs(State(engine): State<Shared>) -> Response {
@@ -764,6 +782,47 @@ async fn save_progress(State(engine): State<Shared>, Payload(payload): Payload) 
     Json(json!({ "ok": true })).into_response()
 }
 
+/// Host-wide player settings readable by any paired device. Currently just
+/// whether downloads label skippable in-video segments as chapters.
+async fn get_settings(State(engine): State<Shared>) -> Response {
+    Json(json!({ "sponsorblock": engine.sponsorblock_enabled() })).into_response()
+}
+
+/// Updates host-wide settings (owner only). Only `sponsorblock` (a boolean) is
+/// accepted; it toggles whether new downloads mark skippable segments.
+async fn set_settings(State(engine): State<Shared>, Extension(context): Extension<Context>, Payload(payload): Payload) -> Response {
+    if let Err(response) = owner(&context) {
+        return response;
+    }
+    let Some(enabled) = payload["sponsorblock"].as_bool() else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let db = engine.db.lock().unwrap();
+    let _ = db.execute(
+        "INSERT INTO meta(key,value) VALUES('sponsorblock',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![if enabled { "1" } else { "0" }],
+    );
+    Json(json!({ "ok": true, "sponsorblock": enabled })).into_response()
+}
+
+/// Chapters of one finished file (native chapters and any skippable segments),
+/// earliest first. `kind` is "chapter" or "skip"; a skip chapter has no title.
+async fn list_chapters(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>) -> Response {
+    let Ok(position) = position.parse::<i64>() else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let db = engine.db.lock().unwrap();
+    let mut statement = db
+        .prepare("SELECT start_seconds,end_seconds,title,kind FROM chapters WHERE job_id=?1 AND position=?2 ORDER BY start_seconds")
+        .unwrap();
+    let rows = statement.query_map(params![job_id, position], |r| {
+        Ok(json!({ "start": r.get::<_, f64>(0)?, "end": r.get::<_, f64>(1)?,
+                   "title": r.get::<_, String>(2)?, "kind": r.get::<_, String>(3)? }))
+    });
+    let chapters: Vec<Value> = rows.into_iter().flatten().flatten().collect();
+    Json(json!({ "chapters": chapters })).into_response()
+}
+
 /// Longest note kept for a bookmark (Unicode scalar values); longer notes are
 /// truncated. Bounds the row size so the SQLite file can't be grown by huge notes.
 const MAX_NOTE: usize = 500;
@@ -1128,6 +1187,35 @@ mod tests {
     }
 
     #[test]
+    fn connection_via_classifies_each_path() {
+        // Tailscale host name wins outright, so a forged relay stamp over the
+        // tailnet cannot pass as the slow relay path.
+        assert_eq!(connection_via("mac.tail1234.ts.net", true, false), "tailscale");
+        assert_eq!(connection_via("mac.tail1234.ts.net", false, false), "tailscale");
+        // Relay: stamped (already gated on the trusted loopback proxy by the caller).
+        assert_eq!(connection_via("ab12cd34.relay.example.com", true, false), "relay");
+        // Same-network direct address.
+        assert_eq!(connection_via("192.168.1.50", false, true), "lan");
+        // Reachable, but none of the above.
+        assert_eq!(connection_via("example.com", false, false), "direct");
+    }
+
+    #[test]
+    fn relay_stamp_trusted_only() {
+        // Believed only from the trusted loopback proxy carrying "relay".
+        assert!(relay_stamped(true, Some("relay")));
+        // Forged by a non-loopback peer (trusted == false): ignored, even verbatim.
+        assert!(!relay_stamped(false, Some("relay")));
+        // Trusted proxy but not a relay stamp.
+        assert!(!relay_stamped(true, Some("lan")));
+        assert!(!relay_stamped(true, None));
+        // End to end: a forged stamp from a non-trusted peer never classifies as
+        // the relay path (falls through to lan/direct instead).
+        assert_eq!(connection_via("192.168.1.9", relay_stamped(false, Some("relay")), true), "lan");
+        assert_eq!(connection_via("example.com", relay_stamped(false, Some("relay")), false), "direct");
+    }
+
+    #[test]
     fn requested_kind_maps_audio_flag() {
         assert_eq!(requested_kind(&json!({ "audio": true })), Ok("audio"));
         assert_eq!(requested_kind(&json!({})), Ok("video"));
@@ -1239,6 +1327,8 @@ mod tests {
             extra_origins: Vec::new(),
             trusted_proxy: None,
             detector: None,
+            lan: false,
+            lan_port: 8443,
         };
         let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
         (engine, TempDirs { state, library })
@@ -1266,6 +1356,8 @@ mod tests {
             extra_origins: Vec::new(),
             trusted_proxy: Some("127.0.0.1".parse().unwrap()),
             detector: None,
+            lan: false,
+            lan_port: 8443,
         };
         let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
         let _dirs = TempDirs { state, library };
@@ -1299,6 +1391,88 @@ mod tests {
 
         // A non-pairing public endpoint is unaffected by the pairing limiter.
         assert!(admit(&engine, peer, &mut build("/api/labels")).is_ok(), "other endpoints are not pairing-rate-limited");
+    }
+
+    #[test]
+    fn lan_listener_host_and_origin_are_admitted_via_the_loopback_proxy() {
+        // Enabling LAN (PR-2c #49) must add the `.local` name and its origin to the
+        // allowlists and trust the loopback TLS-terminating reverse proxy, so a
+        // request it forwards (loopback peer, `x-forwarded-proto: https`) is
+        // admitted exactly like one through Tailscale Serve — without weakening the
+        // Host/Origin CSRF checks.
+        let tag = devices::token(8);
+        let state = std::env::temp_dir().join(format!("reelden-lan-admit-state-{tag}"));
+        let library = std::env::temp_dir().join(format!("reelden-lan-admit-lib-{tag}"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let settings = crate::Settings {
+            library: Some(library.clone()),
+            volume: library.clone(),
+            state: state.clone(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            peers: vec!["127.0.0.1".into()],
+            hosts: None,
+            public_url: None,
+            extra_origins: Vec::new(),
+            trusted_proxy: None, // LAN must supply the loopback trust itself.
+            detector: None,
+            lan: true,
+            lan_port: 8443,
+        };
+        let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
+        let _dirs = TempDirs { state, library };
+        let lan = engine.lan.as_ref().expect("lan enabled");
+        let authority = format!("{}:{}", lan.name, lan.port);
+        let origin = format!("https://{authority}");
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // A GET the proxy forwards for the LAN name is admitted.
+        let mut get = Request::builder()
+            .uri("/api/labels")
+            .header(header::HOST, &authority)
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        assert!(admit(&engine, proxy, &mut get).is_ok(), "a GET forwarded for the LAN name is admitted");
+
+        // A same-origin JSON POST passes the Host/Origin CSRF checks; a mismatched
+        // Origin is refused. A public pairing endpoint keeps this focused on the
+        // LAN allowlisting rather than device auth.
+        let post = |org: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/pairing/status")
+                .header(header::HOST, &authority)
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, org)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(admit(&engine, proxy, &mut post(&origin)).is_ok(), "a same-origin LAN POST is admitted");
+        let forged = admit(&engine, proxy, &mut post("https://evil.example")).unwrap_err();
+        assert_eq!(forged.status(), StatusCode::FORBIDDEN, "a cross-origin LAN POST is refused");
+
+        // An unknown Host is rejected even over the LAN proxy path.
+        let mut bad_host = Request::builder()
+            .uri("/api/labels")
+            .header(header::HOST, "192.0.2.1:8443")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(admit(&engine, proxy, &mut bad_host).unwrap_err().status(), StatusCode::BAD_REQUEST);
+
+        // The same request from a non-loopback peer is not "secure" and is refused,
+        // so a forged x-forwarded-proto off the LAN cannot impersonate the proxy.
+        let outsider: IpAddr = "203.0.113.5".parse().unwrap();
+        let mut forged_proto = Request::builder()
+            .uri("/api/labels")
+            .header(header::HOST, &authority)
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        assert!(admit(&engine, outsider, &mut forged_proto).is_err(), "a forged proto from off-box is refused");
     }
 
     /// Builds an engine over throwaway state/library dirs and plants one finished
@@ -1432,6 +1606,55 @@ mod tests {
             assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4", "{q}");
             assert_eq!(body_bytes(response).await, b"fake-m4a-bytes".to_vec(), "{q}");
         }
+    }
+
+    /// The sponsorblock setting defaults off, round-trips through the API, and
+    /// is reflected by the engine's own reader.
+    #[tokio::test]
+    async fn settings_roundtrip() {
+        let (engine, dirs) = fresh_engine();
+        let read = body_bytes(get_settings(State(engine.clone())).await).await;
+        let value: Value = serde_json::from_slice(&read).unwrap();
+        assert_eq!(value["sponsorblock"], json!(false), "default is off");
+
+        let set = set_settings(State(engine.clone()), context_with_device(&dirs.state),
+            Payload(json!({ "sponsorblock": true }))).await;
+        assert_eq!(set.status(), StatusCode::OK);
+        assert!(engine.sponsorblock_enabled(), "engine sees the setting after the write");
+        let read = body_bytes(get_settings(State(engine)).await).await;
+        let value: Value = serde_json::from_slice(&read).unwrap();
+        assert_eq!(value["sponsorblock"], json!(true));
+    }
+
+    /// Only an owner device may change host settings.
+    #[tokio::test]
+    async fn set_settings_requires_owner() {
+        let (engine, _dirs) = fresh_engine();
+        let response = set_settings(State(engine.clone()), context(),
+            Payload(json!({ "sponsorblock": true }))).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!engine.sponsorblock_enabled(), "a non-owner request changes nothing");
+    }
+
+    /// Chapters come back earliest-first; a skip chapter keeps its empty title.
+    #[tokio::test]
+    async fn list_chapters_sorted() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        {
+            let db = engine.db.lock().unwrap();
+            for (idx, start, end, title, kind) in [(1_i64, 10.0, 20.0, "", "skip"), (0, 0.0, 10.0, "Intro", "chapter")] {
+                db.execute("INSERT INTO chapters(job_id,position,idx,start_seconds,end_seconds,title,kind) VALUES(?1,0,?2,?3,?4,?5,?6)",
+                    params![id, idx, start, end, title, kind]).unwrap();
+            }
+        }
+        let body = body_bytes(list_chapters(State(engine), Params((id, "0".into()))).await).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let chapters = value["chapters"].as_array().unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0]["start"], json!(0.0));
+        assert_eq!(chapters[0]["kind"], json!("chapter"));
+        assert_eq!(chapters[1]["kind"], json!("skip"));
+        assert_eq!(chapters[1]["title"], json!(""));
     }
 
     /// A bookmark added to a finished file comes back from the list endpoint with
@@ -1577,6 +1800,50 @@ mod tests {
 /// Every address of this host, primary first (the phone app picks the fastest).
 async fn origins(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
     Json(json!({ "origins": engine.origins, "current": context.origin })).into_response()
+}
+
+/// Header the relay client stamps on requests it forwards to the engine, so the
+/// engine can tell a request arrived over the relay. Kept in sync with
+/// `crates/relay/src/frame.rs` `VIA_HEADER`.
+const VIA_HEADER: &str = "x-reelden-via";
+
+/// Which path a request reached the engine over, as the host sees it:
+/// `relay` (our relay, the slow path), `tailscale` (reached over the tailnet;
+/// the phone decides direct-vs-relayed from round-trip time, which the host can't
+/// see for this flow), `lan` (same network, fastest) or `direct` (some other
+/// reachable address). A phone-supplied relay stamp is ignored: a Tailscale host
+/// name wins, and the stamp is trusted only from the loopback proxy (and the
+/// relay strips any the phone sent), so a phone cannot force a false `relay`.
+fn connection_via(host_name: &str, relay: bool, in_lan: bool) -> &'static str {
+    if host_name.ends_with(".ts.net") {
+        "tailscale"
+    } else if relay {
+        "relay"
+    } else if in_lan {
+        "lan"
+    } else {
+        "direct"
+    }
+}
+
+/// Whether to believe a request's relay stamp: only from the trusted loopback
+/// proxy. A stamp from any other peer is a forgery and must be ignored, so the
+/// `trusted` gate here is load-bearing, not cosmetic.
+fn relay_stamped(trusted: bool, via: Option<&str>) -> bool {
+    trusted && via == Some("relay")
+}
+
+/// Tells a paired phone how it reached this host, so it can show the connection
+/// and drop to the 720p copy on the slow paths. Latency is measured by the phone
+/// (timing this request), not reported here.
+async fn connection(State(engine): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    let peer = canonical(peer.ip());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let name = net::host_name(host).to_lowercase();
+    let trusted = engine.trusted_proxy == Some(peer);
+    let relay = relay_stamped(trusted, headers.get(VIA_HEADER).and_then(|v| v.to_str().ok()));
+    let in_lan = engine.networks.iter().any(|network| network.contains(peer));
+    Json(json!({ "via": connection_via(&name, relay, in_lan) })).into_response()
 }
 
 #[derive(serde::Deserialize)]

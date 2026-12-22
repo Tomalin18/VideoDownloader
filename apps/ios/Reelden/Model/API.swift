@@ -105,6 +105,28 @@ struct Video: Identifiable, Hashable {
     var isPlayable: Bool { !needsCompat || variants.contains("compat") }
 }
 
+/// One chapter of a finished file. `kind` is "chapter" (a normal chapter, keeps
+/// its title) or "skip" (a segment the viewer may skip; title is empty so no
+/// third-party name is shown).
+struct Chapter: Decodable, Hashable {
+    let start: Double
+    let end: Double
+    let title: String
+    let kind: String
+
+    var isSkippable: Bool { kind == "skip" }
+}
+
+private struct ChapterList: Decodable {
+    let chapters: [Chapter]
+}
+
+/// Host-wide player settings. Named `AppSettings` (not `Settings`) so it does not
+/// shadow SwiftUI's `Settings` scene used by the Mac library app's `@main` body.
+struct AppSettings: Decodable {
+    let sponsorblock: Bool
+}
+
 /// One timestamp bookmark on a finished file, with an optional note. Stored on
 /// the computer and shared by every paired device (crates/engine bookmarks table).
 struct Bookmark: Decodable, Identifiable, Hashable {
@@ -265,6 +287,25 @@ struct API {
         }
         let body: [String: Any] = ["id": video.job.id, "position": video.position, "seconds": seconds, "duration": duration]
         _ = try? await send(request("/api/progress", method: "POST", body: body))
+    }
+
+    // MARK: Chapters and settings
+
+    func chapters(_ video: Video) async throws -> [Chapter] {
+        if host.isDemo { return await DemoBackend.shared.chapters(id: video.job.id, position: video.position) }
+        let data = try await send(request("/api/chapters/\(video.job.id)/\(video.position)"))
+        return try JSONDecoder().decode(ChapterList.self, from: data).chapters
+    }
+
+    func settings() async throws -> AppSettings {
+        if host.isDemo { return await DemoBackend.shared.settings() }
+        return try JSONDecoder().decode(AppSettings.self, from: try await send(request("/api/settings")))
+    }
+
+    /// Turns segment marking on or off (owner only; a non-owner request throws).
+    func setSponsorblock(_ enabled: Bool) async throws {
+        if host.isDemo { return await DemoBackend.shared.setSponsorblock(enabled) }
+        try await send(request("/api/settings", method: "POST", body: ["sponsorblock": enabled]))
     }
 
     // MARK: Bookmarks
