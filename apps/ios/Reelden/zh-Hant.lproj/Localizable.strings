@@ -200,7 +200,24 @@
 "settings.auto_skip" = "播放時自動略過這些片段";
 "settings.about" = "關於";
 
+/* Offline downloads */
+"settings.offline" = "離線下載";
+"settings.offline_hint" = "開啟後，可以把影片存到這支手機，沒有網路也看得了。";
+"settings.offline_manage" = "已下載";
+"offline.title" = "已下載";
+"offline.empty" = "還沒有存任何影片到這支手機。";
+"offline.space" = "已用 %@";
+"offline.download" = "存到這支手機";
+"offline.remove" = "刪除";
+"offline.cancel" = "取消";
+"offline.queued" = "等待中";
+"offline.downloading" = "下載中";
+"offline.ready" = "可離線觀看";
+"offline.paused" = "已暫停";
+"offline.failed" = "沒有成功，請再試一次";
+
 /* Errors (host error codes) */
+"error.offline_space" = "這支手機空間不足，請先清理後再試。";
 "error.pairing_expired" = "配對碼已失效，請在電腦重新產生。";
 "error.pairing_used" = "配對碼已被使用，請在電腦重新產生。";
 "error.pairing_changed" = "配對請求已更新，請重新掃描。";

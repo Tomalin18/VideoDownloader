@@ -41,6 +41,14 @@ enum SwitchAnnouncement {
 @Observable
 final class AppModel {
     let hosts = HostStore()
+
+    #if OFFLINE_DOWNLOADS
+    /// Offline downloads (behind the compile flag; surfaced only when the runtime
+    /// toggle is on). The store is observable so the downloads list updates live.
+    let offlineStore = OfflineStore.appStore()
+    @ObservationIgnored lazy var downloader = OfflineDownloader(store: offlineStore)
+    static let offlineEnabledKey = "offlineDownloadsEnabled"
+    #endif
     private(set) var connection: Connection = .connecting
     private(set) var jobs: [Job] = []
     private(set) var folders: [String] = []
@@ -278,6 +286,42 @@ final class AppModel {
         await api.saveProgress(video, seconds: watched ? duration : 0, duration: duration)
         await refresh()
     }
+
+    #if OFFLINE_DOWNLOADS
+    // MARK: Offline downloads (surfaced only when the runtime toggle is on)
+
+    /// Whether the offline-downloads feature is turned on in Settings.
+    var offlineEnabled: Bool { UserDefaults.standard.bool(forKey: Self.offlineEnabledKey) }
+
+    /// The offline state of a video on the current host (nil = not downloaded).
+    func offlineState(for video: Video) -> OfflineState? {
+        guard let origin = hosts.current?.origin else { return nil }
+        return offlineStore.state(for: video, origin: origin)
+    }
+
+    /// The local file for a completed offline download on the current host, or nil.
+    /// Honours the runtime kill switch: with the toggle off, playback streams even
+    /// if a downloaded file is still on disk.
+    func offlineFileURL(for video: Video) -> URL? {
+        guard let origin = hosts.current?.origin else { return nil }
+        return OfflinePolicy.playbackLocalURL(enabled: offlineEnabled,
+                                              completed: offlineStore.completedFileURL(for: video, origin: origin))
+    }
+
+    /// Starts downloading a video for offline playback on the current host.
+    @MainActor
+    func downloadOffline(_ video: Video) {
+        guard let origin = hosts.current?.origin, !(hosts.current?.isDemo ?? true) else { return }
+        downloader.start(video, origin: origin)
+    }
+
+    /// Cancels and removes an offline download of a video on the current host.
+    @MainActor
+    func removeOffline(_ video: Video) {
+        guard let origin = hosts.current?.origin else { return }
+        downloader.cancelAndRemove(OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position))
+    }
+    #endif
 }
 
 extension String {

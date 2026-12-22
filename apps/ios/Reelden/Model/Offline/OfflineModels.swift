@@ -43,6 +43,14 @@ struct OfflineItem: Codable, Identifiable, Hashable {
 
     var id: String { Self.makeID(origin: origin, jobId: jobId, position: position) }
 
+    /// Still working (queued or downloading), so the UI offers cancel not remove.
+    var isActive: Bool {
+        switch state {
+        case .queued, .downloading: return true
+        case .completed, .failed, .paused: return false
+        }
+    }
+
     /// Stable, host-scoped identity for an item (matches `Video.id` suffix).
     static func makeID(origin: String, jobId: String, position: Int) -> String {
         "\(origin)|\(jobId)/\(position)"
@@ -77,6 +85,22 @@ struct OfflineCatalog: Codable, Hashable {
     var items: [OfflineItem] = []
 }
 
+/// Tracks the ids of download tasks started this session but possibly not yet
+/// visible in the session's async task snapshot, so resume dedup (see
+/// `OfflinePolicy.activeResumeIDs`) never starts a second task for one. A plain
+/// value type, so its register/clear bookkeeping is unit-testable without a
+/// URLSession — the downloader owns one and mutates it only on the main queue.
+struct OfflineInFlight: Equatable {
+    private(set) var ids: Set<String> = []
+
+    /// Records a task just started for `id`.
+    mutating func register(_ id: String) { ids.insert(id) }
+    /// Drops `id` once its task is no longer live (finished, failed, cancelled, paused).
+    mutating func clear(_ id: String) { ids.remove(id) }
+    /// Whether a live task is already tracked for `id`.
+    func contains(_ id: String) -> Bool { ids.contains(id) }
+}
+
 /// Pure decisions, kept out of the store/session so they are unit-testable
 /// without any filesystem or network.
 enum OfflinePolicy {
@@ -95,6 +119,55 @@ enum OfflinePolicy {
     /// free. An unknown size still demands at least the margin.
     static func hasEnoughSpace(requiredBytes: Int64?, freeBytes: Int64, marginBytes: Int64 = defaultMargin) -> Bool {
         freeBytes >= (requiredBytes ?? 0) + marginBytes
+    }
+
+    /// The local file to play, honouring the runtime kill switch: when offline
+    /// downloads are turned off, playback always streams (nil) even if a file is
+    /// still on disk, so toggling off fully disables the feature. (Removing the
+    /// `enabled` gate here makes the kill-switch test red.)
+    static func playbackLocalURL(enabled: Bool, completed: URL?) -> URL? {
+        enabled ? completed : nil
+    }
+
+    /// Which items `resumeAll` should (re)start, given the ids of the download
+    /// tasks already live in the background session. Dedups against `activeIDs`
+    /// so returning to the foreground never starts a second task for an item that
+    /// is already downloading — a duplicate task's late finish can otherwise
+    /// regress a completed item and waste traffic. Also skips the already-
+    /// completed and terminal failures (e.g. an expired token), so a 401/403 never
+    /// becomes a retry storm. (Removing the `activeIDs` check makes the dedup test
+    /// red.)
+    static func itemsToResume(items: [OfflineItem], activeIDs: Set<String>) -> [OfflineItem] {
+        items.filter { item in
+            if activeIDs.contains(item.id) { return false }
+            switch item.state {
+            case .completed: return false
+            case .failed(let reason) where OfflineFinalizer.isTerminalFailure(reason): return false
+            default: return true
+            }
+        }
+    }
+
+    /// The ids that count as "already downloading" for resume dedup: the session's
+    /// live tasks (from the async getTasksWithCompletionHandler snapshot) plus the
+    /// in-flight ids we started this session. Unioning both closes the timing window
+    /// where a task started an instant ago is not yet in the snapshot and would be
+    /// started a second time. (Dropping `inFlightIDs` makes the in-flight dedup test
+    /// red.)
+    static func activeResumeIDs(sessionTaskIDs: Set<String>, inFlightIDs: Set<String>) -> Set<String> {
+        sessionTaskIDs.union(inFlightIDs)
+    }
+
+    /// The state to actually persist, enforcing that `completed` is terminal: once an
+    /// item has completed, no later transition may move it back to downloading,
+    /// paused or failed. A background session can deliver a late callback from a
+    /// duplicate or superseded task (a repeated resumeAll, a cancel race, a resume-
+    /// data error) after the item is already done; funnelling every state write
+    /// through here keeps that single rule in one place. (Removing the completed
+    /// short-circuit makes the nextState test red.)
+    static func nextState(current: OfflineState, proposed: OfflineState) -> OfflineState {
+        if case .completed = current { return current }
+        return proposed
     }
 }
 

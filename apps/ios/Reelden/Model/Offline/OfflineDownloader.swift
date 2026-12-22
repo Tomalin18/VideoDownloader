@@ -79,6 +79,92 @@ enum OfflineFinalizer {
         default: return .failed(reason: "incomplete")
         }
     }
+
+    /// Applies a finished transfer to disk and the store: a kept outcome moves the
+    /// staging file to its destination and marks the item completed; a rejected
+    /// outcome removes the staging file and marks it failed. This is the injectable
+    /// seam the background delegate calls — it is pure of URLSession, so a test can
+    /// drive the whole move/fail path with a temp store and a staging file, with no
+    /// background session (which a unit test can't run).
+    static func apply(id: String, staging: URL, moved: Bool, received: Int64,
+                      statusCode: Int, contentRange: String?, contentLength: Int64?, etag: String?,
+                      store: OfflineStore, clearResumeData: (String) -> Void,
+                      fileManager: FileManager = .default) {
+        let fm = fileManager
+        guard let item = store.items.first(where: { $0.id == id }) else {
+            try? fm.removeItem(at: staging)
+            return
+        }
+        // A completed item's file is already in place; a redundant/late task (a
+        // duplicate from a repeated resumeAll, a superseded retry) must not move its
+        // own staging bytes over the good destination file. Drop the staging leftover
+        // and keep the completed download. (store.update enforces the same no-regress
+        // rule for the state; this guard additionally protects the destination file.
+        // Removing it lets the duplicate overwrite the destination — the apply test
+        // goes red.)
+        if case .completed = item.state {
+            try? fm.removeItem(at: staging)
+            return
+        }
+        guard moved else {
+            store.update(id, .failed(reason: "write_failed"))
+            return
+        }
+        switch outcome(statusCode: statusCode, contentRange: contentRange, contentLength: contentLength,
+                       storedExpected: item.expectedBytes, receivedBytes: received) {
+        case .failed(let reason):
+            // Error page or truncated body: never keep it. Clear resume data; a
+            // terminal reason (401/403) also keeps resumeAll from retrying.
+            try? fm.removeItem(at: staging)
+            clearResumeData(id)
+            store.update(id, .failed(reason: reason))
+        case .completed(let bytes):
+            let destination = store.fileURL(for: item)
+            try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: destination)
+            guard (try? fm.moveItem(at: staging, to: destination)) != nil else {
+                store.update(id, .failed(reason: "write_failed"))
+                return
+            }
+            clearResumeData(id)
+            store.setETag(etag, for: id)
+            store.update(id, .completed(bytes: bytes))
+        }
+    }
+
+    /// Adapter the background delegate calls: pulls the status and length headers
+    /// from the response, then applies. Separated and testable with a constructed
+    /// HTTPURLResponse, since the delegate itself can't run in a unit test.
+    static func apply(response: HTTPURLResponse?, id: String, staging: URL, moved: Bool, received: Int64,
+                      store: OfflineStore, clearResumeData: (String) -> Void, fileManager: FileManager = .default) {
+        apply(id: id, staging: staging, moved: moved, received: received,
+              statusCode: response?.statusCode ?? 0,
+              contentRange: response?.value(forHTTPHeaderField: "Content-Range"),
+              contentLength: response?.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) },
+              etag: response?.value(forHTTPHeaderField: "ETag"),
+              store: store, clearResumeData: clearResumeData, fileManager: fileManager)
+    }
+
+    /// What the delegate should do when a transfer *fails* (didCompleteWithError).
+    enum ErrorOutcome: Equatable {
+        case ignore                       // item gone, or already completed (terminal)
+        case pause(writeResumeData: Data) // retryable; keep the resume data
+        case fail(reason: String)
+    }
+
+    /// The decision for a failed transfer, from the item's current state and whether
+    /// the error carried resume data. Pure/session-free so the completed-is-terminal
+    /// and no-stale-resume-file rules are unit-testable with mutation, rather than
+    /// living untested inside the background delegate. A completed item is terminal:
+    /// a late error from a duplicate/superseded task is ignored (no regress to paused
+    /// or failed, and no stale resume-data file written). (Changing the completed
+    /// case to `.fail` makes testApplyErrorIgnoresCompleted red.)
+    static func applyError(currentState: OfflineState?, resumeData: Data?) -> ErrorOutcome {
+        guard let currentState else { return .ignore }
+        if case .completed = currentState { return .ignore }
+        if let resumeData { return .pause(writeResumeData: resumeData) }
+        return .fail(reason: "network")
+    }
 }
 
 final class OfflineDownloader: NSObject {
@@ -86,6 +172,11 @@ final class OfflineDownloader: NSObject {
 
     private let store: OfflineStore
     private let tokens: TokenStoring
+    /// Ids of tasks started this session that may not yet appear in the session's
+    /// async task snapshot. Unioned with that snapshot in `resumeAll` so a task
+    /// started an instant earlier is not started again. Touched only on the main
+    /// queue (every mutation is in a main-queue body), matching the store convention.
+    private var inFlight = OfflineInFlight()
     /// Set from the app's background-events hook; called once the session finishes
     /// delivering events after a relaunch.
     var backgroundCompletionHandler: (() -> Void)?
@@ -122,6 +213,7 @@ final class OfflineDownloader: NSObject {
             for task in downloads where task.taskDescription == id {
                 task.cancel(byProducingResumeData: { data in
                     DispatchQueue.main.async {
+                        self.inFlight.clear(id)
                         if let data { self.writeResumeData(data, for: id) }
                         self.store.update(id, .paused)
                     }
@@ -135,19 +227,27 @@ final class OfflineDownloader: NSObject {
         session.getTasksWithCompletionHandler { _, _, downloads in
             for task in downloads where task.taskDescription == id { task.cancel() }
         }
+        inFlight.clear(id)
         clearResumeData(for: id)
         try? store.remove(id)
     }
 
-    /// Resumes items worth continuing (on launch or when back online): skips the
-    /// already-completed and terminal failures (e.g. an expired token), so a 401/403
-    /// never becomes a retry storm. A still-retryable failure (network) is picked up.
+    /// Resumes items worth continuing (on launch or when back online). Called on
+    /// every scene-active transition, so it first asks the session which tasks are
+    /// already live and dedups against them (`OfflinePolicy.itemsToResume`): without
+    /// this, each return to the foreground would start a second task for an in-flight
+    /// item, and the later duplicate (finishing with no moved file) could overwrite a
+    /// completed item and waste traffic. It also skips the already-completed and
+    /// terminal failures (e.g. an expired token), so a 401/403 never becomes a retry
+    /// storm. A still-retryable failure (network) is picked up.
     func resumeAll() {
-        for item in store.items {
-            switch item.state {
-            case .completed: continue
-            case .failed(let reason) where OfflineFinalizer.isTerminalFailure(reason): continue
-            default: startTask(for: item, resumeData: readResumeData(for: item.id))
+        session.getTasksWithCompletionHandler { _, _, downloads in
+            let sessionIDs = Set(downloads.compactMap { $0.taskDescription })
+            DispatchQueue.main.async {
+                let activeIDs = OfflinePolicy.activeResumeIDs(sessionTaskIDs: sessionIDs, inFlightIDs: self.inFlight.ids)
+                for item in OfflinePolicy.itemsToResume(items: self.store.items, activeIDs: activeIDs) {
+                    self.startTask(for: item, resumeData: self.readResumeData(for: item.id))
+                }
             }
         }
     }
@@ -163,6 +263,7 @@ final class OfflineDownloader: NSObject {
             return
         }
         task.taskDescription = item.id
+        inFlight.register(item.id)  // visible to resumeAll before the session snapshot catches up
         store.update(item.id, .downloading(received: 0, total: item.expectedBytes ?? 0))
         task.resume()
     }
@@ -196,63 +297,22 @@ extension OfflineDownloader: URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // The temp file is deleted when this returns, so move it out now. The
-        // staging path is derived from the id alone (no mutable store state), so
-        // this is safe off the main queue; finalize runs on main.
+        // The temp file is deleted when this returns, so move it to the staging path
+        // (derived from the id alone, so this is safe off the main queue) now; the
+        // outcome (status/length checks, move or delete) is applied on main. A
+        // download task calls this even for a 4xx/5xx — the error page is the body —
+        // so the response's status gates whether the body is kept.
         guard let id = downloadTask.taskDescription else { return }
         let staging = store.stagingURL(for: id)
         let fm = FileManager.default
         try? fm.removeItem(at: staging)
         let moved = (try? fm.moveItem(at: location, to: staging)) != nil
-        let attrs = try? fm.attributesOfItem(atPath: staging.path)
-        let received = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        // The HTTP status and length headers decide the outcome. A download task
-        // calls this even for a 4xx/5xx — the error page is at `location` — so the
-        // status must gate whether the body is kept. On a 206 resume, the full
-        // length is in Content-Range, not Content-Length (which is the slice).
-        let http = downloadTask.response as? HTTPURLResponse
-        let statusCode = http?.statusCode ?? 0
-        let contentRange = http?.value(forHTTPHeaderField: "Content-Range")
-        let contentLength = http?.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) }
-        let etag = http?.value(forHTTPHeaderField: "ETag")
+        let received = ((try? fm.attributesOfItem(atPath: staging.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        let response = downloadTask.response as? HTTPURLResponse
         DispatchQueue.main.async {
-            self.finish(id: id, staging: staging, moved: moved, received: received,
-                        statusCode: statusCode, contentRange: contentRange,
-                        contentLength: contentLength, etag: etag)
-        }
-    }
-
-    private func finish(id: String, staging: URL, moved: Bool, received: Int64,
-                        statusCode: Int, contentRange: String?, contentLength: Int64?, etag: String?) {
-        let fm = FileManager.default
-        guard let item = store.items.first(where: { $0.id == id }) else {
-            try? fm.removeItem(at: staging)
-            return
-        }
-        guard moved else {
-            store.update(id, .failed(reason: "write_failed"))
-            return
-        }
-        switch OfflineFinalizer.outcome(statusCode: statusCode, contentRange: contentRange,
-                                        contentLength: contentLength, storedExpected: item.expectedBytes,
-                                        receivedBytes: received) {
-        case .failed(let reason):
-            // Error page or truncated body: never keep it. Clear resume data; a
-            // terminal reason (401/403) also keeps resumeAll from retrying.
-            try? fm.removeItem(at: staging)
-            clearResumeData(for: id)
-            store.update(id, .failed(reason: reason))
-        case .completed(let bytes):
-            let destination = store.fileURL(for: item)
-            try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.removeItem(at: destination)
-            guard (try? fm.moveItem(at: staging, to: destination)) != nil else {
-                store.update(id, .failed(reason: "write_failed"))
-                return
-            }
-            clearResumeData(for: id)
-            store.setETag(etag, for: id)
-            store.update(id, .completed(bytes: bytes))
+            self.inFlight.clear(id)
+            OfflineFinalizer.apply(response: response, id: id, staging: staging, moved: moved, received: received,
+                                   store: self.store, clearResumeData: { self.clearResumeData(for: $0) })
         }
     }
 
@@ -260,12 +320,16 @@ extension OfflineDownloader: URLSessionDownloadDelegate {
         guard let id = task.taskDescription, let error else { return }  // success handled above
         let resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         DispatchQueue.main.async {
-            if let resumeData {
-                self.writeResumeData(resumeData, for: id)
+            self.inFlight.clear(id)
+            switch OfflineFinalizer.applyError(currentState: self.store.items.first(where: { $0.id == id })?.state,
+                                               resumeData: resumeData) {
+            case .ignore:
+                break
+            case .pause(let data):
+                self.writeResumeData(data, for: id)
                 self.store.update(id, .paused)
-            } else if let item = self.store.items.first(where: { $0.id == id }) {
-                if case .completed = item.state { return }
-                self.store.update(id, .failed(reason: "network"))
+            case .fail(let reason):
+                self.store.update(id, .failed(reason: reason))
             }
         }
     }

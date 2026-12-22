@@ -5,6 +5,7 @@
 // injected providers — never the real sandbox, the user's library, or a network.
 #if OFFLINE_DOWNLOADS
 
+import AVFoundation
 import XCTest
 @testable import Reelden
 
@@ -258,6 +259,323 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertTrue(OfflineFinalizer.isTerminalFailure("unauthorized"))
         XCTAssertFalse(OfflineFinalizer.isTerminalFailure("incomplete"))
         XCTAssertFalse(OfflineFinalizer.isTerminalFailure("server_500"))
+    }
+
+    // MARK: apply() disk+store seam (QA P3 — drives the delegate's finish logic
+    // without a background URLSession)
+
+    private func stage(_ store: OfflineStore, _ id: String, bytes: Int) throws -> URL {
+        let url = store.stagingURL(for: id)
+        try Data(repeating: 1, count: bytes).write(to: url)
+        return url
+    }
+
+    func testApplyCompletesAndMovesFileOn200() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let staging = try stage(store, item.id, bytes: 4)
+        var cleared: [String] = []
+        OfflineFinalizer.apply(id: item.id, staging: staging, moved: true, received: 4,
+                               statusCode: 200, contentRange: nil, contentLength: 4, etag: "\"e\"",
+                               store: store, clearResumeData: { cleared.append($0) })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 4))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertEqual(store.items.first?.etag, "\"e\"")
+        XCTAssertEqual(cleared, [item.id])
+    }
+
+    /// An error-status body must be deleted and the item failed — not saved as the
+    /// video. (If apply skipped removing the staging file, or marked it completed,
+    /// this turns red.)
+    func testApplyFailsAndRemovesStagingOnErrorStatus() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let staging = try stage(store, item.id, bytes: 20)  // an error page
+        var cleared: [String] = []
+        OfflineFinalizer.apply(id: item.id, staging: staging, moved: true, received: 20,
+                               statusCode: 401, contentRange: nil, contentLength: 20, etag: nil,
+                               store: store, clearResumeData: { cleared.append($0) })
+        XCTAssertEqual(store.items.first?.state, .failed(reason: "unauthorized"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+        XCTAssertEqual(cleared, [item.id])
+    }
+
+    func testApplyResumeCompletesViaContentRange() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 500)
+        let staging = try stage(store, item.id, bytes: 500)  // URLSession reassembled the full file
+        OfflineFinalizer.apply(id: item.id, staging: staging, moved: true, received: 500,
+                               statusCode: 206, contentRange: "bytes 200-499/500", contentLength: 300, etag: nil,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 500))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+    }
+
+    func testApplyRemovesStagingForUnknownItem() throws {
+        let store = OfflineStore(root: tempRoot())
+        let staging = try stage(store, "ghost", bytes: 3)
+        OfflineFinalizer.apply(id: "ghost", staging: staging, moved: true, received: 3,
+                               statusCode: 200, contentRange: nil, contentLength: 3, etag: nil,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertTrue(store.items.isEmpty)
+    }
+
+    func testApplyFailsWhenNotMoved() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        OfflineFinalizer.apply(id: item.id, staging: store.stagingURL(for: item.id), moved: false, received: 0,
+                               statusCode: 200, contentRange: nil, contentLength: 4, etag: nil,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .failed(reason: "write_failed"))
+    }
+
+    // MARK: Offline playback (Task 7)
+
+    func testCompletedFileURLNilWhenNotCompleted() throws {
+        let store = OfflineStore(root: tempRoot())
+        let video = sampleVideo()
+        _ = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: nil)  // queued
+        XCTAssertNil(store.completedFileURL(for: video, origin: "https://a.example"))
+    }
+
+    func testCompletedFileURLNilWhenFileMissing() throws {
+        let store = OfflineStore(root: tempRoot())
+        let video = sampleVideo()
+        let item = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: nil)
+        store.update(item.id, .completed(bytes: 4))  // marked done but no file on disk
+        XCTAssertNil(store.completedFileURL(for: video, origin: "https://a.example"))
+    }
+
+    func testCompletedFileURLReturnsURLWhenCompleted() throws {
+        let store = OfflineStore(root: tempRoot())
+        let video = sampleVideo()
+        let item = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: 4)
+        try Data(repeating: 1, count: 4).write(to: store.fileURL(for: item))
+        store.update(item.id, .completed(bytes: 4))
+        XCTAssertEqual(store.completedFileURL(for: video, origin: "https://a.example"), store.fileURL(for: item))
+    }
+
+    func testPlaybackAssetPrefersLocalFile() {
+        let local = URL(fileURLWithPath: "/tmp/offline-clip.mp4")
+        let streamed = AVURLAsset(url: URL(string: "https://a.example/stream/j1/0")!)
+        XCTAssertEqual(Player.playbackAsset(localFile: local, streamed: streamed).url, local)
+        XCTAssertEqual(Player.playbackAsset(localFile: nil, streamed: streamed).url, streamed.url)
+    }
+
+    // MARK: QA 4b fixes (P2 kill switch, P3 size check & response adapter)
+
+    /// The runtime kill switch must fully disable playback-from-disk: with the
+    /// toggle off, a downloaded file is ignored and playback streams. (Removing the
+    /// `enabled` gate turns this red.)
+    func testPlaybackLocalURLRespectsEnabled() {
+        let url = URL(fileURLWithPath: "/tmp/x.mp4")
+        XCTAssertEqual(OfflinePolicy.playbackLocalURL(enabled: true, completed: url), url)
+        XCTAssertNil(OfflinePolicy.playbackLocalURL(enabled: false, completed: url))
+        XCTAssertNil(OfflinePolicy.playbackLocalURL(enabled: true, completed: nil))
+    }
+
+    func testCompletedFileURLNilWhenSizeMismatch() throws {
+        let store = OfflineStore(root: tempRoot())
+        let video = sampleVideo()
+        let item = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: 4)
+        try Data(repeating: 1, count: 2).write(to: store.fileURL(for: item))  // truncated: 2 of 4
+        store.update(item.id, .completed(bytes: 4))
+        XCTAssertNil(store.completedFileURL(for: video, origin: "https://a.example"))
+    }
+
+    private func httpResponse(_ status: Int, _ headers: [String: String]) -> HTTPURLResponse {
+        HTTPURLResponse(url: URL(string: "https://a.example/files/j1/0")!, statusCode: status,
+                        httpVersion: "HTTP/1.1", headerFields: headers)!
+    }
+
+    func testApplyFromResponseCompletesOn200() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let staging = try stage(store, item.id, bytes: 4)
+        OfflineFinalizer.apply(response: httpResponse(200, ["Content-Length": "4", "ETag": "\"e\""]),
+                               id: item.id, staging: staging, moved: true, received: 4,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 4))
+        XCTAssertEqual(store.items.first?.etag, "\"e\"")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+    }
+
+    /// The adapter must read the real status (not assume success). (Hardcoding a
+    /// 2xx status turns this red.)
+    func testApplyFromResponseRejectsErrorStatus() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let staging = try stage(store, item.id, bytes: 20)
+        OfflineFinalizer.apply(response: httpResponse(403, ["Content-Length": "20"]),
+                               id: item.id, staging: staging, moved: true, received: 20,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .failed(reason: "unauthorized"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+    }
+
+    func testApplyFromResponseResumeUsesContentRange() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 500)
+        let staging = try stage(store, item.id, bytes: 500)
+        OfflineFinalizer.apply(response: httpResponse(206, ["Content-Range": "bytes 200-499/500", "Content-Length": "300"]),
+                               id: item.id, staging: staging, moved: true, received: 500,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 500))
+    }
+
+    /// resumeAll runs on every scene-active transition, so it must not start a second
+    /// task for an item already downloading. An id already live in the session is
+    /// dropped; the rest resume. (Removing the `activeIDs` check makes the first
+    /// assertion match the second, turning this red.)
+    func testItemsToResumeDedupsActiveTasks() throws {
+        let store = OfflineStore(root: tempRoot())
+        let downloading = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 10)
+        store.update(downloading.id, .downloading(received: 5, total: 10))
+        let paused = try store.enqueue(sampleVideo(id: "j2"), origin: "https://a.example", etag: nil, expectedBytes: 10)
+        store.update(paused.id, .paused)
+
+        let resumed = Set(OfflinePolicy.itemsToResume(items: store.items, activeIDs: [downloading.id]).map(\.id))
+        XCTAssertEqual(resumed, [paused.id])
+
+        let all = Set(OfflinePolicy.itemsToResume(items: store.items, activeIDs: []).map(\.id))
+        XCTAssertEqual(all, [downloading.id, paused.id])
+    }
+
+    /// Dedup aside, resumeAll skips the already-completed and terminal failures
+    /// (expired/forbidden token) so a 401/403 never becomes a retry storm; a
+    /// retryable network failure is still picked up.
+    func testItemsToResumeSkipsCompletedAndTerminalFailures() throws {
+        let store = OfflineStore(root: tempRoot())
+        let done = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        store.update(done.id, .completed(bytes: 4))
+        let forbidden = try store.enqueue(sampleVideo(id: "j2"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        store.update(forbidden.id, .failed(reason: "unauthorized"))
+        let retryable = try store.enqueue(sampleVideo(id: "j3"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        store.update(retryable.id, .failed(reason: "network"))
+
+        let resumed = Set(OfflinePolicy.itemsToResume(items: store.items, activeIDs: []).map(\.id))
+        XCTAssertEqual(resumed, [retryable.id])
+    }
+
+    /// A duplicate/late task can finish after an item is already completed. apply
+    /// must not move the duplicate's staging bytes over the good destination file:
+    /// the destination keeps its original content, the staging leftover is dropped,
+    /// and the state stays completed. (Removing the completed guard in apply lets the
+    /// completed branch overwrite the destination, turning the content check red.)
+    func testApplyDoesNotRegressCompletedItem() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let original = Data(repeating: 0xAA, count: 4)
+        try original.write(to: store.fileURL(for: item))
+        store.update(item.id, .completed(bytes: 4))
+        // The duplicate finished successfully with different bytes (moved == true, a
+        // valid 200 of the right length) — exactly the case that would otherwise
+        // clobber the destination.
+        let staging = store.stagingURL(for: item.id)
+        try Data(repeating: 0xBB, count: 4).write(to: staging)
+        OfflineFinalizer.apply(id: item.id, staging: staging, moved: true, received: 4,
+                               statusCode: 200, contentRange: nil, contentLength: 4, etag: nil,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 4))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertEqual(try Data(contentsOf: store.fileURL(for: item)), original)
+    }
+
+    /// nextState enforces that completed is terminal: any proposed transition from a
+    /// completed item is ignored; from any other state the proposal passes through.
+    /// (Removing the completed short-circuit turns the first assertion red.)
+    func testNextStateCompletedIsTerminal() {
+        XCTAssertEqual(OfflinePolicy.nextState(current: .completed(bytes: 4), proposed: .paused), .completed(bytes: 4))
+        XCTAssertEqual(OfflinePolicy.nextState(current: .completed(bytes: 4), proposed: .failed(reason: "network")), .completed(bytes: 4))
+        XCTAssertEqual(OfflinePolicy.nextState(current: .downloading(received: 1, total: 4), proposed: .completed(bytes: 4)), .completed(bytes: 4))
+        XCTAssertEqual(OfflinePolicy.nextState(current: .paused, proposed: .failed(reason: "network")), .failed(reason: "network"))
+    }
+
+    /// The store is the single choke point: every state write funnels through
+    /// nextState, so a completed item cannot be regressed to paused or failed.
+    func testStoreUpdateKeepsCompletedTerminal() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        store.update(item.id, .completed(bytes: 4))
+        store.update(item.id, .paused)
+        store.update(item.id, .failed(reason: "network"))
+        store.update(item.id, .downloading(received: 1, total: 4))
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 4))
+    }
+
+    /// Resume dedup treats both the session's live task ids and the in-flight ids as
+    /// active, so a task started an instant before the async snapshot is not started
+    /// again. (Dropping inFlightIDs from the union turns this red.)
+    func testActiveResumeIDsCombinesSessionAndInFlight() {
+        XCTAssertEqual(OfflinePolicy.activeResumeIDs(sessionTaskIDs: ["a"], inFlightIDs: ["b"]), ["a", "b"])
+        XCTAssertEqual(OfflinePolicy.activeResumeIDs(sessionTaskIDs: [], inFlightIDs: ["b"]), ["b"])
+        XCTAssertEqual(OfflinePolicy.activeResumeIDs(sessionTaskIDs: ["a"], inFlightIDs: []), ["a"])
+    }
+
+    /// An id known only through the in-flight set (not yet in the session snapshot)
+    /// still dedups its item out of the resume list, via the combined active set.
+    func testItemsToResumeSkipsInFlightOnlyID() throws {
+        let store = OfflineStore(root: tempRoot())
+        let justStarted = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 10)
+        store.update(justStarted.id, .downloading(received: 0, total: 10))
+        let active = OfflinePolicy.activeResumeIDs(sessionTaskIDs: [], inFlightIDs: [justStarted.id])
+        XCTAssertTrue(OfflinePolicy.itemsToResume(items: store.items, activeIDs: active).isEmpty)
+    }
+
+    // MARK: In-flight registry component
+
+    /// The in-flight registry records started tasks and drops them when no longer
+    /// live; its ids feed resume dedup via activeResumeIDs.
+    func testInFlightRegisterAndClear() {
+        var inFlight = OfflineInFlight()
+        XCTAssertFalse(inFlight.contains("a"))
+        inFlight.register("a")
+        inFlight.register("b")
+        XCTAssertTrue(inFlight.contains("a"))
+        XCTAssertEqual(inFlight.ids, ["a", "b"])
+        inFlight.clear("a")
+        XCTAssertFalse(inFlight.contains("a"))
+        XCTAssertEqual(inFlight.ids, ["b"])
+    }
+
+    /// A just-started id in the registry dedups its item out of the resume plan even
+    /// before the session's async snapshot sees the task.
+    func testInFlightIDsDedupResume() throws {
+        let store = OfflineStore(root: tempRoot())
+        let started = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 10)
+        store.update(started.id, .downloading(received: 0, total: 10))
+        var inFlight = OfflineInFlight()
+        inFlight.register(started.id)
+        let active = OfflinePolicy.activeResumeIDs(sessionTaskIDs: [], inFlightIDs: inFlight.ids)
+        XCTAssertTrue(OfflinePolicy.itemsToResume(items: store.items, activeIDs: active).isEmpty)
+    }
+
+    // MARK: didCompleteWithError seam
+
+    func testApplyErrorPausesWithResumeData() {
+        let data = Data([1, 2, 3])
+        XCTAssertEqual(OfflineFinalizer.applyError(currentState: .downloading(received: 1, total: 4), resumeData: data),
+                       .pause(writeResumeData: data))
+    }
+
+    func testApplyErrorFailsWithoutResumeData() {
+        XCTAssertEqual(OfflineFinalizer.applyError(currentState: .downloading(received: 1, total: 4), resumeData: nil),
+                       .fail(reason: "network"))
+    }
+
+    /// completed is terminal: a late error from a duplicate task is ignored — no
+    /// regress to paused/failed, no stale resume-data write. (Changing the completed
+    /// case to .fail turns this red.)
+    func testApplyErrorIgnoresCompleted() {
+        XCTAssertEqual(OfflineFinalizer.applyError(currentState: .completed(bytes: 4), resumeData: Data([1])),
+                       .ignore)
+    }
+
+    func testApplyErrorIgnoresMissingItem() {
+        XCTAssertEqual(OfflineFinalizer.applyError(currentState: nil, resumeData: Data([1])), .ignore)
     }
 }
 
