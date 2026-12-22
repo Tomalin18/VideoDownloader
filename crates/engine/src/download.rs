@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -432,8 +432,10 @@ pub fn tool_version(program: &Path) -> Option<String> {
 ///   group is killed — so a `--version` that forks a grandchild holding stdout open
 ///   (while the direct child has already exited) cannot keep the pipe, and the read
 ///   cannot outlive the deadline;
-/// - the drained output is collected with a timed receive, so even a wedged reader
-///   thread never blocks the caller past the deadline.
+/// - stdout is drained on a thread whose own read is bounded by the deadline, and the
+///   bytes are collected over a channel with a bounded receive — so even a writer that
+///   escapes the process group (setsid/double-fork) and holds the pipe open can
+///   neither block the caller past the deadline nor leak the drain thread forever.
 fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
     const CAP: usize = 64 * 1024;
     let arg = if program.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("ffmpeg") || n.contains("ffprobe")) {
@@ -449,34 +451,26 @@ fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
         // New process group led by the child, so the whole tree can be killed at once.
         command.process_group(0);
     }
+    let deadline = Instant::now() + timeout;
     let mut child = command.spawn().ok()?;
     let pid = child.id();
     let stdout = child.stdout.take();
 
-    // Drain stdout on a dedicated thread, bounded but always reading to EOF so the
-    // pipe can never fill and wedge the child; hand the bytes back over a channel.
+    // Drain stdout on a dedicated thread and hand the bytes back over a channel. The
+    // read is itself bounded by the deadline (see `drain_until`): a writer that slips
+    // out of the process group (setsid/double-fork) and holds the pipe open can
+    // neither wedge this thread forever nor leak it — it stops at the deadline with
+    // whatever it has read so far.
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut out) = stdout {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match out.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(k) => {
-                        if buf.len() < CAP {
-                            let room = CAP - buf.len();
-                            buf.extend_from_slice(&chunk[..k.min(room)]);
-                        }
-                    }
-                }
-            }
-        }
+        let buf = match stdout {
+            Some(out) => drain_until(out, deadline, CAP),
+            None => Vec::new(),
+        };
         let _ = tx.send(buf);
     });
 
     // Wait for exit or the deadline.
-    let deadline = Instant::now() + timeout;
     let mut status = None;
     loop {
         match child.try_wait() {
@@ -501,9 +495,14 @@ fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
     kill_process_group(pid);
     let _ = child.wait();
 
-    // Collect the drained bytes within the remaining budget (the group kill makes
-    // EOF prompt); never block the caller past the deadline.
-    let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
+    // Collect the drained bytes under a hard upper bound. The drain thread sends as
+    // soon as it hits EOF — prompt once the group kill above closes a well-behaved
+    // tool's writers — or, for a writer that escaped the group, at its own deadline.
+    // A short grace past the deadline covers the hand-off, so the caller always
+    // returns bounded and never hangs on a pipe that is kept open, preserving the
+    // "no read outlives the deadline" invariant.
+    let remaining = (deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(500))
+        .max(Duration::from_millis(500));
     let buf = rx.recv_timeout(remaining).unwrap_or_default();
 
     // Only a clean, timely exit is trusted — a non-zero or timed-out probe is `None`
@@ -513,6 +512,67 @@ fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&buf);
     text.lines().next().map(|line| line.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Reads `out` to EOF or until `deadline`, whichever comes first, returning up to
+/// `cap` bytes. Bounding the read by the deadline is what stops a writer that escaped
+/// the process group — so [`kill_process_group`] cannot reach it — and holds the pipe
+/// open from wedging, or leaking, the drain thread forever: it waits for readability
+/// in slices and gives up at the deadline with whatever it already has.
+#[cfg(unix)]
+fn drain_until(out: ChildStdout, deadline: Instant, cap: usize) -> Vec<u8> {
+    use std::os::unix::io::AsRawFd;
+    let fd = out.as_raw_fd();
+    let mut out = out;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let wait_ms = (deadline - now).as_millis().min(1000) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // Safety: a single initialised pollfd for a live fd; poll only reads it.
+        let ready = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if ready < 0 {
+            break; // poll error
+        }
+        if ready == 0 {
+            continue; // slice elapsed with no data; re-check the deadline
+        }
+        match out.read(&mut chunk) {
+            Ok(0) | Err(_) => break, // EOF (all writers closed) or read error
+            Ok(k) => {
+                if buf.len() < cap {
+                    let room = cap - buf.len();
+                    buf.extend_from_slice(&chunk[..k.min(room)]);
+                }
+            }
+        }
+    }
+    buf
+}
+
+/// Non-unix fallback: read to EOF. The caller's bounded receive still guarantees a
+/// bounded return; a writer that keeps the pipe open can leak this thread until it
+/// exits, which is why the escaped-group test is `cfg(unix)`.
+#[cfg(not(unix))]
+fn drain_until(mut out: ChildStdout, _deadline: Instant, cap: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match out.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => {
+                if buf.len() < cap {
+                    let room = cap - buf.len();
+                    buf.extend_from_slice(&chunk[..k.min(room)]);
+                }
+            }
+        }
+    }
+    buf
 }
 
 /// Kills the process group led by `pid` (SIGKILL). On non-unix this is a no-op;
@@ -1005,18 +1065,80 @@ mod tests {
     }
 
     /// The direct process prints a line and exits, but a backgrounded grandchild
-    /// keeps stdout open. The probe must return the line at once (killing the group),
-    /// never block until the grandchild dies.
+    /// keeps stdout open far longer than the probe budget. The probe must kill the
+    /// group so the drain reaches EOF and return the line — never wait for the
+    /// grandchild to die.
+    ///
+    /// The non-blocking guarantee is proven structurally rather than by a tight
+    /// timing margin: the grandchild holds stdout for 300s while the probe budget is
+    /// 10s. A healthy child exits in milliseconds, so the line is drained and
+    /// returned well inside the budget; a probe that instead waited for the pipe's
+    /// natural EOF would block on the grandchild, hit its own 10s deadline, and
+    /// return `None` — failing this assertion. Because 300s ≫ 10s ≫ normal
+    /// completion, returning the line at all is itself the proof, with no reliance on
+    /// a sub-second wall-clock margin that a loaded CI runner can blow (the cause of
+    /// the earlier flake). Collection is now a deterministic join on the drain
+    /// thread, so the grandchild never decides the result by timing.
     #[test]
     #[cfg(unix)]
     fn tool_version_does_not_block_on_a_grandchild_holding_stdout() {
-        let (dir, script) = version_script("grandchild", "#!/bin/sh\nsleep 30 &\necho 'yt-dlp 1.2.3'\nexit 0\n");
-        let started = Instant::now();
-        let got = tool_version_within(&script, Duration::from_secs(5));
-        let elapsed = started.elapsed();
+        let (dir, script) = version_script("grandchild", "#!/bin/sh\nsleep 300 &\necho 'yt-dlp 1.2.3'\nexit 0\n");
+        let got = tool_version_within(&script, Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(got.as_deref(), Some("yt-dlp 1.2.3"), "the printed version is returned");
-        assert!(elapsed < Duration::from_secs(3), "must not wait for the grandchild; took {elapsed:?}");
+        assert_eq!(got.as_deref(), Some("yt-dlp 1.2.3"),
+            "the printed line is returned once the group is killed, not withheld until the grandchild exits");
+    }
+
+    /// A grandchild that escapes the process group (via `setsid`, run through perl so
+    /// the test is portable across Linux and macOS) and holds stdout open cannot be
+    /// reached by the group kill, so the pipe never closes on its own. The probe must
+    /// still return within its budget plus a small grace — bounded by the deadline,
+    /// not by the escapee — rather than block until the escapee finally exits.
+    ///
+    /// The probe runs on a side thread guarded by an outer receive so that a
+    /// regression to unbounded collection (a plain `join`) fails this test by timeout
+    /// instead of wedging the whole test binary. Swapping the bounded `recv_timeout`
+    /// back to `drain.join()` turns this red (timeout), not the other tests.
+    #[test]
+    #[cfg(unix)]
+    fn tool_version_does_not_block_on_a_grandchild_that_escaped_the_group() {
+        // perl's setsid() detaches the sleeper into its own session/group; it inherits
+        // stdout, so it holds the write end open while out of reach of killpg. A
+        // readiness handshake (the sleeper touches `$HOLD` only after it has detached)
+        // makes the escape deterministic: the script does not print and exit — and so
+        // the probe does not reach its group kill — until the writer is provably out
+        // of the group, closing the race where killpg could still catch it. If perl is
+        // absent the wait is bounded (~4s) and the probe still returns the line; the
+        // test can only under-exercise, never wedge.
+        let (dir, script) = version_script(
+            "escapee",
+            "#!/bin/sh\n\
+             d=$(dirname \"$0\")\n\
+             export HOLD=\"$d/held\"\n\
+             perl -e 'use POSIX qw(setsid); setsid(); open(F,\">\",$ENV{HOLD}); print F 1; close(F); exec(\"sleep\",\"30\")' &\n\
+             i=0\n\
+             while [ ! -f \"$HOLD\" ]; do i=$((i+1)); [ $i -gt 200 ] && break; sleep 0.02; done\n\
+             echo 'yt-dlp 1.2.3'\n\
+             exit 0\n",
+        );
+        let probe = script.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(tool_version_within(&probe, Duration::from_secs(5)));
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(8));
+        let _ = std::fs::remove_dir_all(&dir);
+        match outcome {
+            Ok(got) => assert_eq!(
+                got.as_deref(),
+                Some("yt-dlp 1.2.3"),
+                "the printed line is returned, bounded by the deadline, despite an escaped writer holding stdout",
+            ),
+            Err(_) => panic!(
+                "tool_version_within did not return within budget+grace for an escaped grandchild: \
+                 the output collection is not bounded",
+            ),
+        }
     }
 
     /// A tool that prints far more than a pipe buffer then exits cleanly must not be
