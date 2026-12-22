@@ -349,6 +349,11 @@ impl Engine {
                  CREATE TABLE IF NOT EXISTS chapter_scans (
                     job_id TEXT NOT NULL, position INTEGER NOT NULL, scanned_at INTEGER NOT NULL,
                     PRIMARY KEY(job_id, position)
+                 );
+                 CREATE TABLE IF NOT EXISTS bookmarks (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL, position INTEGER NOT NULL,
+                    seconds REAL NOT NULL, note TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
                  );",
             )?;
             let taxonomy = load_taxonomy(&db)?;

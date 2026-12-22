@@ -232,6 +232,39 @@ actor DemoBackend {
 
     func setSponsorblock(_ enabled: Bool) { sponsorblockOn = enabled }
 
+    // MARK: Bookmarks (in-memory, keyed by "jobId/position")
+
+    private var bookmarkStore: [String: [Bookmark]] = [:]
+
+    func bookmarks(id: String, position: Int) -> [Bookmark] {
+        bookmarkStore["\(id)/\(position)", default: []].sorted { $0.seconds < $1.seconds }
+    }
+
+    func addBookmark(id: String, position: Int, seconds: Double, note: String) -> Bookmark {
+        counter += 1
+        let mark = Bookmark(id: "demo-bm-\(counter)", seconds: seconds,
+                            note: String(note.prefix(500)), updated_at: Int64(Date().timeIntervalSince1970))
+        bookmarkStore["\(id)/\(position)", default: []].append(mark)
+        return mark
+    }
+
+    func editBookmark(_ id: String, note: String?, seconds: Double?) {
+        for (key, marks) in bookmarkStore {
+            bookmarkStore[key] = marks.map { mark in
+                guard mark.id == id else { return mark }
+                return Bookmark(id: mark.id, seconds: seconds ?? mark.seconds,
+                                note: note.map { String($0.prefix(500)) } ?? mark.note,
+                                updated_at: Int64(Date().timeIntervalSince1970))
+            }
+        }
+    }
+
+    func deleteBookmark(_ id: String) {
+        for key in bookmarkStore.keys {
+            bookmarkStore[key]?.removeAll { $0.id == id }
+        }
+    }
+
     func addFolder(_ name: String, category: String) -> String {
         let full = "\(category)/\(name)"
         if !categories.contains(category) { categories.append(category) }

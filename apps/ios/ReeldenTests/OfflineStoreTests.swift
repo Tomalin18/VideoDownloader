@@ -1,0 +1,264 @@
+// Offline downloads live behind the OFFLINE_DOWNLOADS compile flag (default off),
+// so the whole suite is gated: in the default build it compiles to nothing and
+// the submitted binary carries no offline-download code. These tests drive the
+// pure model, policy, and store logic against a throwaway temp directory and
+// injected providers — never the real sandbox, the user's library, or a network.
+#if OFFLINE_DOWNLOADS
+
+import XCTest
+@testable import Reelden
+
+final class OfflineStoreTests: XCTestCase {
+
+    // MARK: Models & policy (Task 2)
+
+    func testCatalogRoundTripsThroughJSON() throws {
+        let items = [
+            OfflineItem(origin: "https://a.example", jobId: "j1", position: 0, title: "一", folder: "f",
+                        etag: "\"abc\"", expectedBytes: 10, state: .queued, fileName: "j1_0.mp4"),
+            OfflineItem(origin: "https://a.example", jobId: "j2", position: 1, title: "二", folder: "f",
+                        etag: nil, expectedBytes: nil, state: .downloading(received: 3, total: 10), fileName: "j2_1.m4a"),
+            OfflineItem(origin: "https://a.example", jobId: "j3", position: 0, title: "三", folder: "",
+                        etag: "\"x\"", expectedBytes: 99, state: .completed(bytes: 99), fileName: "j3_0.mp4"),
+            OfflineItem(origin: "https://a.example", jobId: "j4", position: 0, title: "四", folder: "",
+                        etag: nil, expectedBytes: nil, state: .failed(reason: "bad"), fileName: "j4_0.mp4"),
+            OfflineItem(origin: "https://a.example", jobId: "j5", position: 0, title: "五", folder: "",
+                        etag: nil, expectedBytes: nil, state: .paused, fileName: "j5_0.mp4"),
+        ]
+        let catalog = OfflineCatalog(items: items)
+        let data = try JSONEncoder().encode(catalog)
+        let decoded = try JSONDecoder().decode(OfflineCatalog.self, from: data)
+        XCTAssertEqual(decoded, catalog)
+    }
+
+    func testShouldRedownloadWhenETagChanged() {
+        XCTAssertTrue(OfflinePolicy.shouldRedownload(stored: "\"A\"", current: "\"B\""))
+        XCTAssertFalse(OfflinePolicy.shouldRedownload(stored: "\"A\"", current: "\"A\""))
+        // Unknown validator on either side ⇒ re-download to be safe.
+        XCTAssertTrue(OfflinePolicy.shouldRedownload(stored: "\"A\"", current: nil))
+        XCTAssertTrue(OfflinePolicy.shouldRedownload(stored: nil, current: "\"A\""))
+        XCTAssertTrue(OfflinePolicy.shouldRedownload(stored: nil, current: nil))
+    }
+
+    func testHasEnoughSpaceLeavesMargin() {
+        let margin: Int64 = 200 * 1024 * 1024
+        XCTAssertTrue(OfflinePolicy.hasEnoughSpace(requiredBytes: 1_000, freeBytes: 1_000 + margin, marginBytes: margin))
+        XCTAssertFalse(OfflinePolicy.hasEnoughSpace(requiredBytes: 1_000, freeBytes: 1_000 + margin - 1, marginBytes: margin))
+        // Unknown required size still needs at least the margin free.
+        XCTAssertTrue(OfflinePolicy.hasEnoughSpace(requiredBytes: nil, freeBytes: margin, marginBytes: margin))
+        XCTAssertFalse(OfflinePolicy.hasEnoughSpace(requiredBytes: nil, freeBytes: margin - 1, marginBytes: margin))
+    }
+
+    func testStableIdAndFileNameDerivation() {
+        let id = OfflineItem.makeID(origin: "https://a.example", jobId: "abc123", position: 2)
+        XCTAssertEqual(id, "https://a.example|abc123/2")
+        let name = OfflineItem.fileName(jobId: "abc123", position: 2, ext: "mp4")
+        XCTAssertEqual(name, "abc123_2.mp4")
+        // A job id with path-unsafe characters cannot escape the download directory.
+        let safe = OfflineItem.fileName(jobId: "../../etc", position: 0, ext: "")
+        XCTAssertFalse(safe.contains("/"))
+        XCTAssertFalse(safe.contains(".."))
+        XCTAssertTrue(safe.hasSuffix(".mp4"))  // empty ext falls back to mp4
+    }
+
+    // MARK: Store persistence & mutations (Task 3)
+
+    /// A throwaway directory, deleted in tearDown; never the real sandbox.
+    private var roots: [URL] = []
+    private func tempRoot() -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reelden-offline-test-\(UUID().uuidString)", isDirectory: true)
+        roots.append(url)
+        return url
+    }
+
+    override func tearDown() {
+        for root in roots { try? FileManager.default.removeItem(at: root) }
+        roots = []
+        super.tearDown()
+    }
+
+    /// A finished single-file video for a given host.
+    private func sampleVideo(id: String = "j1", file: String = "clip.mp4", folder: String = "f") -> Video {
+        let job = Job(id: id, title: "片名", host: "h", status: "done", error: nil,
+                      files: [file], folder: folder, progress: nil, variants: nil, watched: nil)
+        return Video(job: job, position: 0)
+    }
+
+    func testEnqueuePersistsAndReloads() throws {
+        let root = tempRoot()
+        let origin = "https://a.example"
+        let store = OfflineStore(root: root)
+        let item = try store.enqueue(sampleVideo(), origin: origin, etag: "\"e\"", expectedBytes: 123)
+        XCTAssertEqual(item.state, .queued)
+
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.items.count, 1)
+        XCTAssertEqual(reloaded.items.first?.id, OfflineItem.makeID(origin: origin, jobId: "j1", position: 0))
+        XCTAssertEqual(reloaded.items.first?.expectedBytes, 123)
+        XCTAssertEqual(reloaded.items.first?.sourcePath, "/files/j1/0")
+    }
+
+    func testEnqueueRejectsDuplicate() throws {
+        let store = OfflineStore(root: tempRoot())
+        _ = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        XCTAssertThrowsError(try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: nil)) {
+            XCTAssertEqual($0 as? OfflineError, .alreadyExists)
+        }
+        XCTAssertEqual(store.items.count, 1)
+    }
+
+    func testRemoveDeletesFileAndEntry() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        let fileURL = store.fileURL(for: item)
+        try "data".data(using: .utf8)!.write(to: fileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        try store.remove(item.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertTrue(store.items.isEmpty)
+    }
+
+    func testUpdateStateTransitionsPersist() throws {
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        store.update(item.id, .downloading(received: 5, total: 10))
+        store.update(item.id, .completed(bytes: 10))
+
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.items.first?.state, .completed(bytes: 10))
+    }
+
+    func testRootIsExcludedFromBackup() throws {
+        let root = tempRoot()
+        _ = OfflineStore(root: root)
+        let values = try root.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+    }
+
+    // MARK: Source URL & space guard (Task 4)
+
+    func testOfflineRequestUsesFilesForPlayableOriginal() {
+        let api = API(host: Host(origin: "https://a.example", token: "tok"))
+        let req = api.offlineDownloadRequest(sampleVideo(file: "clip.mp4"))
+        XCTAssertEqual(req.url?.path, "/files/j1/0")
+        XCTAssertNil(req.url?.query)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Cookie"), "__Host-video-device=tok")
+        XCTAssertEqual(req.httpMethod, "GET")
+    }
+
+    func testOfflineRequestUsesCompatForNonPlayable() {
+        let api = API(host: Host(origin: "https://a.example", token: "tok"))
+        let job = Job(id: "j9", title: "t", host: "h", status: "done", error: nil,
+                      files: ["movie.mkv"], folder: "f", progress: nil, variants: [["compat"]], watched: nil)
+        let video = Video(job: job, position: 0)
+        XCTAssertTrue(video.needsCompat)
+        let req = api.offlineDownloadRequest(video)
+        XCTAssertEqual(req.url?.path, "/stream/j9/0")
+        XCTAssertEqual(req.url?.query, "q=compat")
+    }
+
+    func testEnqueueRefusesWhenSpaceLow() {
+        let store = OfflineStore(root: tempRoot(), freeSpaceProvider: { 100 })
+        XCTAssertThrowsError(try store.enqueue(sampleVideo(), origin: "https://a.example",
+                                               etag: nil, expectedBytes: 1_000_000)) {
+            XCTAssertEqual($0 as? OfflineError, .insufficientSpace)
+        }
+        XCTAssertTrue(store.items.isEmpty)
+    }
+
+    // MARK: Finalize (Task 5)
+
+    func testFinalizeFailsOnSizeMismatch() {
+        XCTAssertEqual(OfflineFinalizer.finalize(received: 5, expected: 10), .failed(reason: "incomplete"))
+    }
+
+    func testFinalizeCompletesOnMatch() {
+        XCTAssertEqual(OfflineFinalizer.finalize(received: 10, expected: 10), .completed(bytes: 10))
+        // Unknown expected size: trust what we got.
+        XCTAssertEqual(OfflineFinalizer.finalize(received: 7, expected: nil), .completed(bytes: 7))
+        XCTAssertEqual(OfflineFinalizer.finalize(received: 7, expected: 0), .completed(bytes: 7))
+    }
+
+    // MARK: HTTP status & resume-length decisions (QA P2-1 / P2-2)
+
+    /// A download task calls didFinishDownloadingTo even for 4xx/5xx, with the
+    /// error page as the body. The outcome must reject it, not save it as the
+    /// video. (Removing the status guard in `outcome` turns this test red.)
+    func testOutcomeRejectsErrorStatusPages() {
+        // 401/403: a matching Content-Length must NOT make it "complete".
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 401, contentRange: nil, contentLength: 500,
+                                                storedExpected: 500, receivedBytes: 500),
+                       .failed(reason: "unauthorized"))
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 403, contentRange: nil, contentLength: 500,
+                                                storedExpected: 500, receivedBytes: 500),
+                       .failed(reason: "unauthorized"))
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 500, contentRange: nil, contentLength: nil,
+                                                storedExpected: nil, receivedBytes: 123),
+                       .failed(reason: "server_500"))
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 404, contentRange: nil, contentLength: nil,
+                                                storedExpected: nil, receivedBytes: 1),
+                       .failed(reason: "server_404"))
+    }
+
+    func testOutcomeAcceptsFull200() {
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 200, contentRange: nil, contentLength: 500,
+                                                storedExpected: nil, receivedBytes: 500),
+                       .completed(bytes: 500))
+        // 200 whose body is truncated relative to Content-Length ⇒ incomplete.
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 200, contentRange: nil, contentLength: 500,
+                                                storedExpected: nil, receivedBytes: 480),
+                       .failed(reason: "incomplete"))
+    }
+
+    /// A 206 resume: URLSession reassembles the full file, so received is the full
+    /// length; Content-Length is only the remaining slice. The outcome must use the
+    /// Content-Range total, not Content-Length, or a good file is wrongly deleted.
+    /// (Making `outcome` trust Content-Length on 206 turns this test red.)
+    func testOutcomeResumeUsesContentRangeTotal() {
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 206, contentRange: "bytes 200-499/500",
+                                                contentLength: 300, storedExpected: 500, receivedBytes: 500),
+                       .completed(bytes: 500))
+    }
+
+    func testOutcome206WithoutContentRangeFallsBackToStored() {
+        // No Content-Range: Content-Length (remaining slice) must be ignored; the
+        // stored full size is the yardstick.
+        XCTAssertEqual(OfflineFinalizer.outcome(statusCode: 206, contentRange: nil, contentLength: 300,
+                                                storedExpected: 500, receivedBytes: 500),
+                       .completed(bytes: 500))
+    }
+
+    func testTotalFromContentRangeParsing() {
+        XCTAssertEqual(OfflineFinalizer.totalFromContentRange("bytes 0-99/500"), 500)
+        XCTAssertEqual(OfflineFinalizer.totalFromContentRange("bytes 200-499/500"), 500)
+        XCTAssertNil(OfflineFinalizer.totalFromContentRange("bytes 0-99/*"))
+        XCTAssertNil(OfflineFinalizer.totalFromContentRange("garbage"))
+        XCTAssertNil(OfflineFinalizer.totalFromContentRange(nil))
+    }
+
+    func testExpectedTotalPrecedence() {
+        // Content-Range total wins over everything.
+        XCTAssertEqual(OfflineFinalizer.expectedTotal(statusCode: 206, contentRange: "bytes 0-9/42",
+                                                      contentLength: 10, storedExpected: 999), 42)
+        // 200: Content-Length is the full length.
+        XCTAssertEqual(OfflineFinalizer.expectedTotal(statusCode: 200, contentRange: nil,
+                                                      contentLength: 42, storedExpected: 999), 42)
+        // 206 without range: ignore Content-Length, fall back to stored.
+        XCTAssertEqual(OfflineFinalizer.expectedTotal(statusCode: 206, contentRange: nil,
+                                                      contentLength: 10, storedExpected: 42), 42)
+    }
+
+    func testTerminalFailureAndReasonMapping() {
+        XCTAssertEqual(OfflineFinalizer.failureReason(forStatus: 401), "unauthorized")
+        XCTAssertEqual(OfflineFinalizer.failureReason(forStatus: 403), "unauthorized")
+        XCTAssertEqual(OfflineFinalizer.failureReason(forStatus: 503), "server_503")
+        XCTAssertTrue(OfflineFinalizer.isTerminalFailure("unauthorized"))
+        XCTAssertFalse(OfflineFinalizer.isTerminalFailure("incomplete"))
+        XCTAssertFalse(OfflineFinalizer.isTerminalFailure("server_500"))
+    }
+}
+
+#endif
