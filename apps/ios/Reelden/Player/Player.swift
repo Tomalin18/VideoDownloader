@@ -75,6 +75,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         guard let api = model?.api else { return }
         saveNow()
         self.api = api
+        // Back online (or just launched): drain any progress saved while offline.
+        Task { await api.flushProgress() }
         self.video = video
         upNext = nil
         countdown = 0
