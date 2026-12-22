@@ -768,6 +768,17 @@ async fn save_progress(State(engine): State<Shared>, Payload(payload): Payload) 
 /// truncated. Bounds the row size so the SQLite file can't be grown by huge notes.
 const MAX_NOTE: usize = 500;
 
+/// Most bookmarks kept per file (one `(job_id, position)`). Bounds how much a
+/// single video's bookmarks can grow the SQLite file; adding past this is refused.
+const MAX_BOOKMARKS: i64 = 500;
+
+/// Strips control characters from a bookmark note so stored labels stay a single
+/// clean line: drops C0/C1 controls (including newlines and tabs) and caps the
+/// result at [`MAX_NOTE`] scalar values.
+fn clean_note(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(MAX_NOTE).collect()
+}
+
 /// One bookmark row as returned to clients.
 fn bookmark_json(id: String, seconds: f64, note: String, updated_at: i64) -> Value {
     json!({ "id": id, "seconds": seconds, "note": note, "updated_at": updated_at })
@@ -799,10 +810,20 @@ async fn add_bookmark(State(engine): State<Shared>, Params((job_id, position)): 
     if !(seconds.is_finite() && seconds >= 0.0) || engine.locate(&job_id, position).is_none() {
         return error(StatusCode::BAD_REQUEST, "invalid");
     }
-    let note: String = payload["note"].as_str().unwrap_or("").chars().take(MAX_NOTE).collect();
+    let note: String = clean_note(payload["note"].as_str().unwrap_or(""));
     let id = devices::token(16);
     let now = devices::now();
     let db = engine.db.lock().unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM bookmarks WHERE job_id=?1 AND position=?2",
+            params![job_id, position as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if count >= MAX_BOOKMARKS {
+        return error(StatusCode::CONFLICT, "too_many_bookmarks");
+    }
     if db
         .execute(
             "INSERT INTO bookmarks(id,job_id,position,seconds,note,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
@@ -822,7 +843,7 @@ async fn change_bookmark(State(engine): State<Shared>, Params((bookmark_id, acti
     let changed = match action.as_str() {
         "delete" => db.execute("DELETE FROM bookmarks WHERE id=?1", params![bookmark_id]).unwrap_or(0),
         "edit" => {
-            let note: Option<String> = payload["note"].as_str().map(|n| n.chars().take(MAX_NOTE).collect());
+            let note: Option<String> = payload["note"].as_str().map(clean_note);
             let seconds = payload["seconds"].as_f64().filter(|s| s.is_finite() && *s >= 0.0);
             if note.is_none() && seconds.is_none() {
                 return error(StatusCode::BAD_REQUEST, "invalid");
@@ -1509,6 +1530,47 @@ mod tests {
 
         let del_miss = change_bookmark(State(engine), Params(("nope".into(), "delete".into())), Payload(json!({}))).await;
         assert_eq!(del_miss.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Control characters in a note (newlines, tabs, NUL, C1) are stripped on both
+    /// add and edit so a stored label stays a single clean line.
+    #[tokio::test]
+    async fn bookmark_note_strips_control_characters() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        let created: Value = serde_json::from_slice(&body_bytes(add_bookmark(
+            State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": "a\nb\tc\u{0}d\u{85}e" })),
+        ).await).await).unwrap();
+        assert_eq!(created["note"].as_str(), Some("abcde"), "controls stripped on add");
+        let bid = created["id"].as_str().unwrap().to_string();
+
+        change_bookmark(State(engine.clone()), Params((bid.clone(), "edit".into())),
+            Payload(json!({ "note": "x\r\ny" }))).await;
+        let stored: String = engine.db.lock().unwrap()
+            .query_row("SELECT note FROM bookmarks WHERE id=?1", params![bid], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "xy", "controls stripped on edit");
+    }
+
+    /// A file can hold at most [`MAX_BOOKMARKS`]; adding past the cap is refused
+    /// with 409 and stores no extra row, so one video can't grow the DB unbounded.
+    #[tokio::test]
+    async fn add_bookmark_enforces_per_file_cap() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        {
+            let db = engine.db.lock().unwrap();
+            for i in 0..MAX_BOOKMARKS {
+                db.execute(
+                    "INSERT INTO bookmarks(id,job_id,position,seconds,note,created_at,updated_at) VALUES(?1,?2,0,?3,'',0,0)",
+                    params![format!("b{i}"), id, i as f64],
+                ).unwrap();
+            }
+        }
+        let response = add_bookmark(State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": "over" }))).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "adding past the cap is refused");
+        let count: i64 = engine.db.lock().unwrap()
+            .query_row("SELECT count(*) FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, MAX_BOOKMARKS, "no extra row is stored");
     }
 }
 
