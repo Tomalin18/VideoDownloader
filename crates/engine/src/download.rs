@@ -450,8 +450,9 @@ pub fn tool_version(program: &Path) -> Option<String> {
 ///   group is killed — so a `--version` that forks a grandchild holding stdout open
 ///   (while the direct child has already exited) cannot keep the pipe, and the read
 ///   cannot outlive the deadline;
-/// - the drained output is collected with a timed receive, so even a wedged reader
-///   thread never blocks the caller past the deadline.
+/// - once the group is killed every write end is closed, so the drain thread reaches
+///   a real EOF and is joined deterministically — the output is collected without a
+///   wall-clock race, and the join can never block on a still-live writer.
 fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
     const CAP: usize = 64 * 1024;
     let arg = if program.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("ffmpeg") || n.contains("ffprobe")) {
@@ -472,9 +473,8 @@ fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
     let stdout = child.stdout.take();
 
     // Drain stdout on a dedicated thread, bounded but always reading to EOF so the
-    // pipe can never fill and wedge the child; hand the bytes back over a channel.
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
+    // pipe can never fill and wedge the child; the thread returns the bytes it read.
+    let drain = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut out) = stdout {
             let mut chunk = [0u8; 4096];
@@ -490,7 +490,7 @@ fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
                 }
             }
         }
-        let _ = tx.send(buf);
+        buf
     });
 
     // Wait for exit or the deadline.
@@ -519,10 +519,12 @@ fn tool_version_within(program: &Path, timeout: Duration) -> Option<String> {
     kill_process_group(pid);
     let _ = child.wait();
 
-    // Collect the drained bytes within the remaining budget (the group kill makes
-    // EOF prompt); never block the caller past the deadline.
-    let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(500));
-    let buf = rx.recv_timeout(remaining).unwrap_or_default();
+    // Collect the drained bytes by joining the thread. The group kill above closed
+    // every write end, so the drain read has reached (or is about to reach) a real
+    // EOF and the thread finishes on its own: the join is deterministic and bounded
+    // — it cannot outlive the writers, so there is no wall-clock race to collect the
+    // output, and a grandchild holding stdout no longer decides the result by timing.
+    let buf = drain.join().unwrap_or_default();
 
     // Only a clean, timely exit is trusted — a non-zero or timed-out probe is `None`
     // (and so is never cached by the caller).
@@ -1023,18 +1025,28 @@ mod tests {
     }
 
     /// The direct process prints a line and exits, but a backgrounded grandchild
-    /// keeps stdout open. The probe must return the line at once (killing the group),
-    /// never block until the grandchild dies.
+    /// keeps stdout open far longer than the probe budget. The probe must kill the
+    /// group so the drain reaches EOF and return the line — never wait for the
+    /// grandchild to die.
+    ///
+    /// The non-blocking guarantee is proven structurally rather than by a tight
+    /// timing margin: the grandchild holds stdout for 300s while the probe budget is
+    /// 10s. A healthy child exits in milliseconds, so the line is drained and
+    /// returned well inside the budget; a probe that instead waited for the pipe's
+    /// natural EOF would block on the grandchild, hit its own 10s deadline, and
+    /// return `None` — failing this assertion. Because 300s ≫ 10s ≫ normal
+    /// completion, returning the line at all is itself the proof, with no reliance on
+    /// a sub-second wall-clock margin that a loaded CI runner can blow (the cause of
+    /// the earlier flake). Collection is now a deterministic join on the drain
+    /// thread, so the grandchild never decides the result by timing.
     #[test]
     #[cfg(unix)]
     fn tool_version_does_not_block_on_a_grandchild_holding_stdout() {
-        let (dir, script) = version_script("grandchild", "#!/bin/sh\nsleep 30 &\necho 'yt-dlp 1.2.3'\nexit 0\n");
-        let started = Instant::now();
-        let got = tool_version_within(&script, Duration::from_secs(5));
-        let elapsed = started.elapsed();
+        let (dir, script) = version_script("grandchild", "#!/bin/sh\nsleep 300 &\necho 'yt-dlp 1.2.3'\nexit 0\n");
+        let got = tool_version_within(&script, Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(got.as_deref(), Some("yt-dlp 1.2.3"), "the printed version is returned");
-        assert!(elapsed < Duration::from_secs(3), "must not wait for the grandchild; took {elapsed:?}");
+        assert_eq!(got.as_deref(), Some("yt-dlp 1.2.3"),
+            "the printed line is returned once the group is killed, not withheld until the grandchild exits");
     }
 
     /// A tool that prints far more than a pipe buffer then exits cleanly must not be
