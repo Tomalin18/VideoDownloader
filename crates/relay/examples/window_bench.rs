@@ -148,10 +148,11 @@ async fn main() {
     };
 
     if streams_n > 1 {
-        // Cap demo: open STREAMS concurrent streams and sample the reserved
-        // window budget (every window, full and minimum) while they are in flight.
-        // We care about the peak reservation, not that every stream completes, so
-        // per-stream read errors under heavy concurrency are tolerated and counted.
+        // Cap demo: open STREAMS concurrent streams and sample the reserved window
+        // budget (every stream's floor plus its upgrade) while they are in flight.
+        // No stream is ever refused — each gets at least its floor — so every one
+        // completes; each returns its own throughput, and we also report the
+        // per-stream window distribution the allocator produces at this concurrency.
         let relay_port_c = relay_port;
         let id_c = id.clone();
         let domain_c = domain.clone();
@@ -159,33 +160,60 @@ async fn main() {
             let (id, domain) = (id_c.clone(), domain_c.clone());
             tokio::spawn(async move {
                 let client = reqwest::Client::builder().build().unwrap();
+                let start = Instant::now();
                 let resp = client.get(format!("http://127.0.0.1:{relay_port_c}/stream/x/{i}"))
                     .header(reqwest::header::HOST, format!("{id}.{domain}")).send().await;
-                let Ok(mut resp) = resp else { return false };
-                if !resp.status().is_success() { return false }
-                while let Ok(Some(_)) = resp.chunk().await { }
-                true
+                let Ok(mut resp) = resp else { return None };
+                if !resp.status().is_success() { return None }
+                let mut got = 0usize;
+                while let Ok(Some(chunk)) = resp.chunk().await { got += chunk.len(); }
+                let secs = start.elapsed().as_secs_f64();
+                Some((got as f64 * 8.0 / (secs * 1_000_000.0), got))
             })
         }).collect();
         let mut peak = 0usize;
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !tasks.iter().all(|t| t.is_finished()) && Instant::now() < deadline {
             peak = peak.max(handle.reserved_window());
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let mut ok = 0;
+        let mut mbps: Vec<f64> = Vec::new();
         for task in tasks {
-            if task.await.unwrap_or(false) { ok += 1; }
+            if let Some((rate, _)) = task.await.unwrap_or(None) { mbps.push(rate); }
         }
+        let ok = mbps.len();
+        mbps.sort_by(|a, b| a.total_cmp(b));
+        let median = if mbps.is_empty() { 0.0 } else { mbps[mbps.len() / 2] };
+        let (min_mbps, max_mbps) = (mbps.first().copied().unwrap_or(0.0), mbps.last().copied().unwrap_or(0.0));
+        let agg: f64 = mbps.iter().sum();
         let mib = 1024 * 1024;
         let budget = video_relay::frame::WINDOW_BUDGET;
         let full = video_relay::frame::WINDOW_SIZE as usize;
+        let min_w = video_relay::frame::MIN_WINDOW as usize;
+        // Worst-case per-stream window distribution: all STREAMS streams open at
+        // once (none finished), each granted greedily by frame::window_for. This is
+        // what the allocator hands out at peak concurrency; live grants are never
+        // smaller (finished streams free budget for later ones).
+        let mut reserved_upgrade = 0usize;
+        let (mut n_full, mut n_mid, mut n_floor, mut dist_total) = (0usize, 0usize, 0usize, 0usize);
+        for _ in 0..streams_n {
+            let w = video_relay::frame::window_for(reserved_upgrade);
+            reserved_upgrade += w - min_w;
+            dist_total += w;
+            if w == full { n_full += 1; } else if w == min_w { n_floor += 1; } else { n_mid += 1; }
+        }
         println!("streams={streams_n} ok={ok} rtt_ms={rtt_ms} size_mib={size_mib} \
-            peak_reserved_mib={} budget_mib={} full_windows={} cap_ok={}",
-            peak / mib, budget / mib, peak / full, peak <= budget);
+            peak_reserved_mib={} budget_mib={} cap_ok={}",
+            peak / mib, budget / mib, peak <= budget);
+        println!("window_dist (worst case, all concurrent): full_4mib={n_full} mid={n_mid} \
+            floor_64kib={n_floor} dist_total_mib={} <= budget_mib={}",
+            dist_total / mib, budget / mib);
+        println!("throughput: agg_mbps={agg:.1} per_stream_min={min_mbps:.2} \
+            median={median:.2} max={max_mbps:.2} (mbps ~= window/RTT)");
         // The whole point of the cap: the reserved total never exceeds the budget,
         // no matter how many streams are open at once.
         assert!(peak <= budget, "reserved window {peak} exceeded the budget {budget}");
+        assert!(dist_total <= budget, "worst-case window distribution {dist_total} exceeded the budget {budget}");
         drop(handle);
         return;
     }
