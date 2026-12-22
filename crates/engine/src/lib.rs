@@ -338,6 +338,16 @@ impl Engine {
                  CREATE TABLE IF NOT EXISTS playback (
                     job_id TEXT NOT NULL, position INTEGER NOT NULL, variant TEXT, startup_ms INTEGER,
                     stalls INTEGER NOT NULL, stall_ms INTEGER NOT NULL, network TEXT, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS chapters (
+                    job_id TEXT NOT NULL, position INTEGER NOT NULL, idx INTEGER NOT NULL,
+                    start_seconds REAL NOT NULL, end_seconds REAL NOT NULL,
+                    title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL,
+                    PRIMARY KEY(job_id, position, idx)
+                 );
+                 CREATE TABLE IF NOT EXISTS chapter_scans (
+                    job_id TEXT NOT NULL, position INTEGER NOT NULL, scanned_at INTEGER NOT NULL,
+                    PRIMARY KEY(job_id, position)
                  );",
             )?;
             let taxonomy = load_taxonomy(&db)?;
@@ -488,6 +498,7 @@ impl Engine {
                         }
                     }
                     if !self.stopping.load(Ordering::SeqCst) {
+                        self.scan_chapters(&job_id, position, &found.path);
                         self.prepared.lock().unwrap().insert(key);
                     }
                 }
@@ -499,6 +510,44 @@ impl Engine {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
+    }
+
+    /// Reads a finished file's chapters once and stores them. The scan is gated by
+    /// a per-file row in `chapter_scans` (written even when a file has no chapters),
+    /// so it runs at most once per file and never blocks the loop by re-probing.
+    /// ffprobe runs without the database lock held.
+    fn scan_chapters(&self, job_id: &str, position: usize, path: &Path) {
+        {
+            let db = self.db.lock().unwrap();
+            let done = db
+                .prepare("SELECT 1 FROM chapter_scans WHERE job_id=?1 AND position=?2")
+                .and_then(|mut s| s.exists(params![job_id, position as i64]))
+                .unwrap_or(false);
+            if done {
+                return;
+            }
+        }
+        let chapters = self.media.chapters(path);
+        let db = self.db.lock().unwrap();
+        let _ = (|| -> rusqlite::Result<()> {
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            for (idx, c) in chapters.iter().enumerate() {
+                db.execute(
+                    "INSERT OR REPLACE INTO chapters(job_id,position,idx,start_seconds,end_seconds,title,kind) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![job_id, position as i64, idx as i64, c.start, c.end, c.title, c.kind],
+                )?;
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO chapter_scans(job_id,position,scanned_at) VALUES(?1,?2,?3)",
+                params![job_id, position as i64, video_core::devices::now()],
+            )?;
+            db.execute_batch("COMMIT")
+        })()
+        .map_err(|e| {
+            let _ = db.execute_batch("ROLLBACK");
+            e
+        });
     }
 
     fn status(&self, db: &Connection, job_id: &str) -> Option<String> {

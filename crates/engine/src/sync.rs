@@ -228,6 +228,8 @@ impl Engine {
             if gone && confirmed(&format!("job:{id}"), &mut now_missing) {
                 let _ = db.execute("DELETE FROM progress WHERE job_id=?1", params![id]);
                 let _ = db.execute("DELETE FROM playback WHERE job_id=?1", params![id]);
+                let _ = db.execute("DELETE FROM chapters WHERE job_id=?1", params![id]);
+                let _ = db.execute("DELETE FROM chapter_scans WHERE job_id=?1", params![id]);
                 let _ = db.execute("DELETE FROM jobs WHERE id=?1", params![id]);
             }
         }
@@ -379,6 +381,32 @@ mod tests {
         engine.sync_library(&mut pending);
         engine.sync_library(&mut pending);
         assert_eq!(count(), 1, "an already-imported file is not adopted a second time");
+    }
+
+    /// When a finished file disappears, its chapters and scan marker are cleared.
+    #[test]
+    fn removing_job_clears_chapters() {
+        let (engine, _dirs) = test_engine();
+        let mut pending = Pending::default();
+        engine.sync_library(&mut pending);
+        let dir = engine.layout.safe_folder(&engine.unfiled()).unwrap();
+        fs::write(dir.join("clip.mp4"), b"some-video-bytes").unwrap();
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        let id: String = engine.db.lock().unwrap()
+            .query_row("SELECT id FROM jobs WHERE files LIKE '%clip.mp4%'", [], |r| r.get(0)).unwrap();
+        {
+            let db = engine.db.lock().unwrap();
+            db.execute("INSERT INTO chapters(job_id,position,idx,start_seconds,end_seconds,title,kind) VALUES(?1,0,0,0.0,5.0,'Intro','chapter')", params![id]).unwrap();
+            db.execute("INSERT INTO chapter_scans(job_id,position,scanned_at) VALUES(?1,0,0)", params![id]).unwrap();
+        }
+        fs::remove_file(dir.join("clip.mp4")).unwrap();
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        let db = engine.db.lock().unwrap();
+        let chapters: i64 = db.query_row("SELECT count(*) FROM chapters WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
+        let scans: i64 = db.query_row("SELECT count(*) FROM chapter_scans WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
+        assert_eq!((chapters, scans), (0, 0), "chapters and scan marker must be cleared");
     }
 
     /// A zero-length file is adopted the same way a zero-length video would be
