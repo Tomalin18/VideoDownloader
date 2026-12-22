@@ -85,6 +85,22 @@ struct OfflineCatalog: Codable, Hashable {
     var items: [OfflineItem] = []
 }
 
+/// Tracks the ids of download tasks started this session but possibly not yet
+/// visible in the session's async task snapshot, so resume dedup (see
+/// `OfflinePolicy.activeResumeIDs`) never starts a second task for one. A plain
+/// value type, so its register/clear bookkeeping is unit-testable without a
+/// URLSession — the downloader owns one and mutates it only on the main queue.
+struct OfflineInFlight: Equatable {
+    private(set) var ids: Set<String> = []
+
+    /// Records a task just started for `id`.
+    mutating func register(_ id: String) { ids.insert(id) }
+    /// Drops `id` once its task is no longer live (finished, failed, cancelled, paused).
+    mutating func clear(_ id: String) { ids.remove(id) }
+    /// Whether a live task is already tracked for `id`.
+    func contains(_ id: String) -> Bool { ids.contains(id) }
+}
+
 /// Pure decisions, kept out of the store/session so they are unit-testable
 /// without any filesystem or network.
 enum OfflinePolicy {

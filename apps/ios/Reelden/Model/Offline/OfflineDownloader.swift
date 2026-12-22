@@ -102,13 +102,6 @@ enum OfflineFinalizer {
         // rule for the state; this guard additionally protects the destination file.
         // Removing it lets the duplicate overwrite the destination — the apply test
         // goes red.)
-        // A completed item's file is already in place; a redundant/late task (a
-        // duplicate from a repeated resumeAll, a superseded retry) must not move its
-        // own staging bytes over the good destination file. Drop the staging leftover
-        // and keep the completed download. (store.update enforces the same no-regress
-        // rule for the state; this guard additionally protects the destination file.
-        // Removing it lets the duplicate overwrite the destination — the apply test
-        // goes red.)
         if case .completed = item.state {
             try? fm.removeItem(at: staging)
             return
@@ -151,6 +144,27 @@ enum OfflineFinalizer {
               etag: response?.value(forHTTPHeaderField: "ETag"),
               store: store, clearResumeData: clearResumeData, fileManager: fileManager)
     }
+
+    /// What the delegate should do when a transfer *fails* (didCompleteWithError).
+    enum ErrorOutcome: Equatable {
+        case ignore                       // item gone, or already completed (terminal)
+        case pause(writeResumeData: Data) // retryable; keep the resume data
+        case fail(reason: String)
+    }
+
+    /// The decision for a failed transfer, from the item's current state and whether
+    /// the error carried resume data. Pure/session-free so the completed-is-terminal
+    /// and no-stale-resume-file rules are unit-testable with mutation, rather than
+    /// living untested inside the background delegate. A completed item is terminal:
+    /// a late error from a duplicate/superseded task is ignored (no regress to paused
+    /// or failed, and no stale resume-data file written). (Changing the completed
+    /// case to `.fail` makes testApplyErrorIgnoresCompleted red.)
+    static func applyError(currentState: OfflineState?, resumeData: Data?) -> ErrorOutcome {
+        guard let currentState else { return .ignore }
+        if case .completed = currentState { return .ignore }
+        if let resumeData { return .pause(writeResumeData: resumeData) }
+        return .fail(reason: "network")
+    }
 }
 
 final class OfflineDownloader: NSObject {
@@ -162,7 +176,7 @@ final class OfflineDownloader: NSObject {
     /// async task snapshot. Unioned with that snapshot in `resumeAll` so a task
     /// started an instant earlier is not started again. Touched only on the main
     /// queue (every mutation is in a main-queue body), matching the store convention.
-    private var inFlightIDs: Set<String> = []
+    private var inFlight = OfflineInFlight()
     /// Set from the app's background-events hook; called once the session finishes
     /// delivering events after a relaunch.
     var backgroundCompletionHandler: (() -> Void)?
@@ -199,7 +213,7 @@ final class OfflineDownloader: NSObject {
             for task in downloads where task.taskDescription == id {
                 task.cancel(byProducingResumeData: { data in
                     DispatchQueue.main.async {
-                        self.inFlightIDs.remove(id)
+                        self.inFlight.clear(id)
                         if let data { self.writeResumeData(data, for: id) }
                         self.store.update(id, .paused)
                     }
@@ -213,7 +227,7 @@ final class OfflineDownloader: NSObject {
         session.getTasksWithCompletionHandler { _, _, downloads in
             for task in downloads where task.taskDescription == id { task.cancel() }
         }
-        inFlightIDs.remove(id)
+        inFlight.clear(id)
         clearResumeData(for: id)
         try? store.remove(id)
     }
@@ -230,7 +244,7 @@ final class OfflineDownloader: NSObject {
         session.getTasksWithCompletionHandler { _, _, downloads in
             let sessionIDs = Set(downloads.compactMap { $0.taskDescription })
             DispatchQueue.main.async {
-                let activeIDs = OfflinePolicy.activeResumeIDs(sessionTaskIDs: sessionIDs, inFlightIDs: self.inFlightIDs)
+                let activeIDs = OfflinePolicy.activeResumeIDs(sessionTaskIDs: sessionIDs, inFlightIDs: self.inFlight.ids)
                 for item in OfflinePolicy.itemsToResume(items: self.store.items, activeIDs: activeIDs) {
                     self.startTask(for: item, resumeData: self.readResumeData(for: item.id))
                 }
@@ -249,7 +263,7 @@ final class OfflineDownloader: NSObject {
             return
         }
         task.taskDescription = item.id
-        inFlightIDs.insert(item.id)  // visible to resumeAll before the session snapshot catches up
+        inFlight.register(item.id)  // visible to resumeAll before the session snapshot catches up
         store.update(item.id, .downloading(received: 0, total: item.expectedBytes ?? 0))
         task.resume()
     }
@@ -296,7 +310,7 @@ extension OfflineDownloader: URLSessionDownloadDelegate {
         let received = ((try? fm.attributesOfItem(atPath: staging.path))?[.size] as? NSNumber)?.int64Value ?? 0
         let response = downloadTask.response as? HTTPURLResponse
         DispatchQueue.main.async {
-            self.inFlightIDs.remove(id)
+            self.inFlight.clear(id)
             OfflineFinalizer.apply(response: response, id: id, staging: staging, moved: moved, received: received,
                                    store: self.store, clearResumeData: { self.clearResumeData(for: $0) })
         }
@@ -306,18 +320,16 @@ extension OfflineDownloader: URLSessionDownloadDelegate {
         guard let id = task.taskDescription, let error else { return }  // success handled above
         let resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         DispatchQueue.main.async {
-            self.inFlightIDs.remove(id)
-            guard let item = self.store.items.first(where: { $0.id == id }) else { return }
-            // completed is terminal: a late error from a duplicate/superseded task
-            // must regress neither to .paused (resume-data error) nor to .failed, and
-            // must not drop a stale resume-data file. (store.update enforces the same
-            // rule as a backstop; this early return also skips the resume-data write.)
-            if case .completed = item.state { return }
-            if let resumeData {
-                self.writeResumeData(resumeData, for: id)
+            self.inFlight.clear(id)
+            switch OfflineFinalizer.applyError(currentState: self.store.items.first(where: { $0.id == id })?.state,
+                                               resumeData: resumeData) {
+            case .ignore:
+                break
+            case .pause(let data):
+                self.writeResumeData(data, for: id)
                 self.store.update(id, .paused)
-            } else {
-                self.store.update(id, .failed(reason: "network"))
+            case .fail(let reason):
+                self.store.update(id, .failed(reason: reason))
             }
         }
     }

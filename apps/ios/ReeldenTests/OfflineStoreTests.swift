@@ -524,6 +524,59 @@ final class OfflineStoreTests: XCTestCase {
         let active = OfflinePolicy.activeResumeIDs(sessionTaskIDs: [], inFlightIDs: [justStarted.id])
         XCTAssertTrue(OfflinePolicy.itemsToResume(items: store.items, activeIDs: active).isEmpty)
     }
+
+    // MARK: In-flight registry component
+
+    /// The in-flight registry records started tasks and drops them when no longer
+    /// live; its ids feed resume dedup via activeResumeIDs.
+    func testInFlightRegisterAndClear() {
+        var inFlight = OfflineInFlight()
+        XCTAssertFalse(inFlight.contains("a"))
+        inFlight.register("a")
+        inFlight.register("b")
+        XCTAssertTrue(inFlight.contains("a"))
+        XCTAssertEqual(inFlight.ids, ["a", "b"])
+        inFlight.clear("a")
+        XCTAssertFalse(inFlight.contains("a"))
+        XCTAssertEqual(inFlight.ids, ["b"])
+    }
+
+    /// A just-started id in the registry dedups its item out of the resume plan even
+    /// before the session's async snapshot sees the task.
+    func testInFlightIDsDedupResume() throws {
+        let store = OfflineStore(root: tempRoot())
+        let started = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 10)
+        store.update(started.id, .downloading(received: 0, total: 10))
+        var inFlight = OfflineInFlight()
+        inFlight.register(started.id)
+        let active = OfflinePolicy.activeResumeIDs(sessionTaskIDs: [], inFlightIDs: inFlight.ids)
+        XCTAssertTrue(OfflinePolicy.itemsToResume(items: store.items, activeIDs: active).isEmpty)
+    }
+
+    // MARK: didCompleteWithError seam
+
+    func testApplyErrorPausesWithResumeData() {
+        let data = Data([1, 2, 3])
+        XCTAssertEqual(OfflineFinalizer.applyError(currentState: .downloading(received: 1, total: 4), resumeData: data),
+                       .pause(writeResumeData: data))
+    }
+
+    func testApplyErrorFailsWithoutResumeData() {
+        XCTAssertEqual(OfflineFinalizer.applyError(currentState: .downloading(received: 1, total: 4), resumeData: nil),
+                       .fail(reason: "network"))
+    }
+
+    /// completed is terminal: a late error from a duplicate task is ignored — no
+    /// regress to paused/failed, no stale resume-data write. (Changing the completed
+    /// case to .fail turns this red.)
+    func testApplyErrorIgnoresCompleted() {
+        XCTAssertEqual(OfflineFinalizer.applyError(currentState: .completed(bytes: 4), resumeData: Data([1])),
+                       .ignore)
+    }
+
+    func testApplyErrorIgnoresMissingItem() {
+        XCTAssertEqual(OfflineFinalizer.applyError(currentState: nil, resumeData: Data([1])), .ignore)
+    }
 }
 
 #endif
