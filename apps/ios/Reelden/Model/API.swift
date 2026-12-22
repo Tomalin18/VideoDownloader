@@ -337,3 +337,16 @@ struct FolderList: Decodable {
 extension Array {
     subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
+
+#if OFFLINE_DOWNLOADS
+extension API {
+    /// The request to download `video` for offline playback, carrying the device
+    /// sign-in cookie. Uses the host's compatible copy when the original can't play
+    /// (and that copy exists); otherwise the original file. Both endpoints support
+    /// HTTP Range / ETag resume (crates/engine/src/http.rs::media).
+    func offlineDownloadRequest(_ video: Video) -> URLRequest {
+        request(OfflineItem.sourcePath(jobId: video.job.id, position: video.position,
+                                       needsCompat: video.needsCompat, hasCompat: video.variants.contains("compat")))
+    }
+}
+#endif
