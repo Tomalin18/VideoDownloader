@@ -36,8 +36,14 @@
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_reelden._tcp</string>
+	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>掃描電腦上的配對 QR Code。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>在同一個區域網路上直接連到你的電腦，播放速度更快；拒絕時會改用原本的遠端連線。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

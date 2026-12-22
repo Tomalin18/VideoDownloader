@@ -17,6 +17,9 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     private(set) var upNext: Video?
     private(set) var countdown = 0
     private(set) var failed = false
+    /// End time of the skippable segment the viewer is currently inside, when
+    /// auto-skip is off; nil otherwise. Drives the manual "skip" button.
+    private(set) var skipTarget: Double?
 
     let controller = PlayerController()
     private var pictureInPicture = false
@@ -30,6 +33,12 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     private var lastSaved: Double = 0
 
     private var overlay: UIView?
+    private var skipButton: UIView?
+    private var chapters: [Chapter] = []
+    private var skipObserver: Any?
+    /// Auto-skip skippable segments during playback (Settings; default off).
+    static let autoSkipKey = "autoSkipSegments"
+    private var bookmarkButton: UIView?
     /// Artwork shown behind the controls for an audio item (the player is otherwise black).
     private var audioArtwork: UIHostingController<AudioStage>?
     private let network = NWPathMonitor()
@@ -37,6 +46,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
 
     /// Use the 720p copy on cellular data (Settings).
     static let compactKey = "compactOnCellular"
+    /// Use the 720p copy on a slow connection, e.g. a relayed one (Settings).
+    static let autoCompactKey = "autoCompactOnSlow"
 
     override init() {
         super.init()
@@ -51,7 +62,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         }
         network.pathUpdateHandler = { [weak self] path in self?.cellular = path.isExpensive }
         network.start(queue: .global(qos: .utility))
-        UserDefaults.standard.register(defaults: [Self.compactKey: true])
+        UserDefaults.standard.register(defaults: [Self.compactKey: true, Self.autoCompactKey: true])
         // Play audio in the background and over the silent switch (UIBackgroundModes
         // includes audio); needed for audio-only items to keep playing on the lock screen.
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -72,8 +83,21 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         failed = false
         countdownTask?.cancel()
 
-        let compact = cellular && UserDefaults.standard.bool(forKey: Self.compactKey)
-        let item = AVPlayerItem(asset: api.asset(video, quality: compact ? .compact : .original))
+        // Connection-aware compact decision (#48): compact on cellular and,
+        // optionally, on any slow connection.
+        let compact = PlaybackPolicy.shouldUseCompact(
+            cellular: cellular,
+            compactOnCellular: UserDefaults.standard.bool(forKey: Self.compactKey),
+            connectionSlow: model?.connectionKind.isSlow ?? false,
+            autoOnSlow: UserDefaults.standard.bool(forKey: Self.autoCompactKey))
+        let streamed = api.asset(video, quality: compact ? .compact : .original)
+        #if OFFLINE_DOWNLOADS
+        // Play the downloaded copy when present (works with no network); otherwise stream.
+        let asset = Player.playbackAsset(localFile: model?.offlineFileURL(for: video), streamed: streamed)
+        #else
+        let asset = streamed
+        #endif
+        let item = AVPlayerItem(asset: asset)
         let title = AVMutableMetadataItem()
         title.identifier = .commonIdentifierTitle
         title.value = video.title as NSString
@@ -83,6 +107,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         item.externalMetadata = [title, album]
         player.replaceCurrentItem(with: item)
         observe(item)
+        chapters = []
+        loadChapters(for: video, into: item)
         // Audio has no picture and no PiP; show artwork behind the controls instead.
         controller.allowsPictureInPicturePlayback = !video.isAudio
         setAudioArtwork(video)
@@ -122,7 +148,44 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         guard controller.presentingViewController == nil, let top = Self.topController() else { return }
         controller.modalPresentationStyle = .fullScreen
         if overlay == nil { addOverlay() }
+        if skipButton == nil { addSkipButton() }
+        if bookmarkButton == nil { addBookmarkButton() }
         top.present(controller, animated: true)
+    }
+
+    /// Adds the manual skip prompt, pinned above the control bar. It shows itself
+    /// only while inside a skippable segment (it observes `player.skipTarget`).
+    @MainActor
+    private func addSkipButton() {
+        let host = UIHostingController(rootView: SkipButton(player: self))
+        host.view.backgroundColor = .clear
+        host.sizingOptions = .intrinsicContentSize
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        controller.addChild(host)
+        controller.view.addSubview(host.view)
+        host.didMove(toParent: controller)
+        NSLayoutConstraint.activate([
+            host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            host.view.bottomAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.bottomAnchor, constant: -110),
+        ])
+        skipButton = host.view
+    }
+
+    /// A small always-visible button (top-leading) that opens the bookmarks list.
+    @MainActor
+    private func addBookmarkButton() {
+        let host = UIHostingController(rootView: BookmarkButton(player: self))
+        host.view.backgroundColor = .clear
+        host.sizingOptions = .intrinsicContentSize
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        controller.addChild(host)
+        controller.view.addSubview(host.view)
+        host.didMove(toParent: controller)
+        NSLayoutConstraint.activate([
+            host.view.leadingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            host.view.topAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.topAnchor, constant: 8),
+        ])
+        bookmarkButton = host.view
     }
 
     @MainActor
@@ -131,6 +194,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         player.pause()
         countdownTask?.cancel()
         upNext = nil
+        skipTarget = nil
         showOverlay(false)
         Task { await model?.refresh() }
     }
@@ -167,6 +231,28 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         if visible, let overlay { overlay.superview?.bringSubviewToFront(overlay) }
     }
 
+    // MARK: Bookmarks
+
+    /// The current playback position in seconds (0 when nothing is loaded yet).
+    var positionSeconds: Double {
+        let seconds = player.currentItem?.currentTime().seconds ?? 0
+        return seconds.isFinite ? max(0, seconds) : 0
+    }
+
+    /// Jumps to `seconds` (used when a bookmark is tapped).
+    @MainActor
+    func seek(to seconds: Double) {
+        player.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600))
+    }
+
+    /// Presents the bookmarks list over the player.
+    @MainActor
+    func presentBookmarks() {
+        guard let video, let api = model?.api else { return }
+        let sheet = UIHostingController(rootView: BookmarksSheet(player: self, api: api, video: video))
+        controller.present(sheet, animated: true)
+    }
+
     @MainActor
     func playNext() {
         guard let next = upNext else { return }
@@ -200,6 +286,51 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
                 }
             }
         }
+    }
+
+    // MARK: Chapters
+
+    /// Loads the video's chapters and starts the skip observer. Failures are
+    /// ignored (no skip prompt shown). Skippable segments drive both the optional
+    /// auto-skip and the manual "skip" button; their titles are never shown.
+    @MainActor
+    private func loadChapters(for video: Video, into item: AVPlayerItem) {
+        guard let api = model?.api else { return }
+        Task { @MainActor in
+            let loaded = (try? await api.chapters(video)) ?? []
+            // Still the same item? (The viewer may have moved on already.)
+            guard player.currentItem === item else { return }
+            chapters = loaded
+            observeSkips()
+        }
+    }
+
+    /// Watches playback: with auto-skip on, jumps past a skippable segment; with it
+    /// off, publishes `skipTarget` so the manual skip button can appear and hide.
+    @MainActor
+    private func observeSkips() {
+        if let skipObserver { player.removeTimeObserver(skipObserver) }
+        skipObserver = nil
+        skipTarget = nil
+        guard chapters.contains(where: { $0.isSkippable }) else { return }
+        skipObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 2), queue: .main) { [weak self] time in
+            guard let self else { return }
+            let target = autoSkipTarget(self.chapters, at: time.seconds)
+            if UserDefaults.standard.bool(forKey: Self.autoSkipKey) {
+                if let target { self.player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) }
+                self.skipTarget = nil
+            } else {
+                self.skipTarget = target
+            }
+        }
+    }
+
+    /// Skips the current skippable segment (manual "skip" button).
+    @MainActor
+    func skipCurrentSegment() {
+        guard let target = skipTarget else { return }
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        skipTarget = nil
     }
 
     private func saveNow() {
@@ -264,6 +395,18 @@ final class PlayerController: AVPlayerViewController {
         if isBeingDismissed || presentingViewController == nil { disappeared?() }
     }
 }
+
+#if OFFLINE_DOWNLOADS
+extension Player {
+    /// The asset to play: a downloaded local file when present, otherwise the
+    /// streamed asset. Pure, so the "prefer local when offline" choice is
+    /// unit-testable without a live player or network.
+    static func playbackAsset(localFile: URL?, streamed: @autoclosure () -> AVURLAsset) -> AVURLAsset {
+        if let localFile { return AVURLAsset(url: localFile) }
+        return streamed()
+    }
+}
+#endif
 
 /// "Next episode" countdown and playback errors, over the system controls.
 struct UpNextCard: View {

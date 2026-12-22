@@ -229,6 +229,9 @@ impl Engine {
                 let _ = db.execute("DELETE FROM progress WHERE job_id=?1", params![id]);
                 let _ = db.execute("DELETE FROM device_progress WHERE job_id=?1", params![id]);
                 let _ = db.execute("DELETE FROM playback WHERE job_id=?1", params![id]);
+                let _ = db.execute("DELETE FROM chapters WHERE job_id=?1", params![id]);
+                let _ = db.execute("DELETE FROM chapter_scans WHERE job_id=?1", params![id]);
+                let _ = db.execute("DELETE FROM bookmarks WHERE job_id=?1", params![id]);
                 let _ = db.execute("DELETE FROM jobs WHERE id=?1", params![id]);
             }
         }
@@ -333,6 +336,8 @@ mod tests {
             extra_origins: Vec::new(),
             trusted_proxy: None,
             detector: None,
+            lan: false,
+            lan_port: 8443,
         };
         (Arc::new(Engine::open(&settings).unwrap()), TempDirs { state, library })
     }
@@ -404,6 +409,57 @@ mod tests {
         let count: i64 = engine.db.lock().unwrap()
             .query_row("SELECT count(*) FROM device_progress WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
         assert_eq!(count, 0, "device progress of a removed video must be cleared");
+    }
+
+    /// When a finished file disappears, its chapters and scan marker are cleared.
+    #[test]
+    fn removing_job_clears_chapters() {
+        let (engine, _dirs) = test_engine();
+        let mut pending = Pending::default();
+        engine.sync_library(&mut pending);
+        let dir = engine.layout.safe_folder(&engine.unfiled()).unwrap();
+        fs::write(dir.join("clip.mp4"), b"some-video-bytes").unwrap();
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        let id: String = engine.db.lock().unwrap()
+            .query_row("SELECT id FROM jobs WHERE files LIKE '%clip.mp4%'", [], |r| r.get(0)).unwrap();
+        {
+            let db = engine.db.lock().unwrap();
+            db.execute("INSERT INTO chapters(job_id,position,idx,start_seconds,end_seconds,title,kind) VALUES(?1,0,0,0.0,5.0,'Intro','chapter')", params![id]).unwrap();
+            db.execute("INSERT INTO chapter_scans(job_id,position,scanned_at) VALUES(?1,0,0)", params![id]).unwrap();
+        }
+        fs::remove_file(dir.join("clip.mp4")).unwrap();
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        let db = engine.db.lock().unwrap();
+        let chapters: i64 = db.query_row("SELECT count(*) FROM chapters WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
+        let scans: i64 = db.query_row("SELECT count(*) FROM chapter_scans WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
+        assert_eq!((chapters, scans), (0, 0), "chapters and scan marker must be cleared");
+    }
+
+    /// When a finished file disappears from disk, its job is removed and its
+    /// bookmarks go with it (no orphan rows left behind).
+    #[test]
+    fn removing_job_clears_bookmarks() {
+        let (engine, _dirs) = test_engine();
+        let mut pending = Pending::default();
+        engine.sync_library(&mut pending); // create folders
+        let dir = engine.layout.safe_folder(&engine.unfiled()).unwrap();
+        fs::write(dir.join("clip.mp4"), b"some-video-bytes").unwrap();
+        engine.sync_library(&mut pending); // size seen
+        engine.sync_library(&mut pending); // adopted
+        let id: String = engine.db.lock().unwrap()
+            .query_row("SELECT id FROM jobs WHERE files LIKE '%clip.mp4%'", [], |r| r.get(0)).unwrap();
+        engine.db.lock().unwrap().execute(
+            "INSERT INTO bookmarks(id,job_id,position,seconds,note,created_at,updated_at) VALUES(?1,?2,0,1.0,'n',0,0)",
+            params![devices::token(16), id],
+        ).unwrap();
+        fs::remove_file(dir.join("clip.mp4")).unwrap();
+        engine.sync_library(&mut pending); // seen missing once
+        engine.sync_library(&mut pending); // confirmed gone, removed
+        let count: i64 = engine.db.lock().unwrap()
+            .query_row("SELECT count(*) FROM bookmarks WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "bookmarks of a removed video must be cleared");
     }
 
     /// A zero-length file is adopted the same way a zero-length video would be

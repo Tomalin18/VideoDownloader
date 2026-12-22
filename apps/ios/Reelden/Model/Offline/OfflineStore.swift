@@ -1,0 +1,192 @@
+// Offline downloads — the catalog store.
+//
+// Owns the on-disk index (a JSON catalog) and the saved files, plus all
+// add/remove/update/space bookkeeping. Pure of any URLSession so it is fully
+// unit-testable against a throwaway directory. Gated by OFFLINE_DOWNLOADS, so it
+// is absent from the default build.
+#if OFFLINE_DOWNLOADS
+
+import Foundation
+import Observation
+
+enum OfflineError: Error, Equatable {
+    /// Not enough free space (after leaving the safety margin) to start.
+    case insufficientSpace
+    /// This video is already downloaded or downloading.
+    case alreadyExists
+}
+
+/// The offline catalog and files. Files live under a per-host subdirectory so two
+/// paired computers with the same job id never collide on disk. Observable so the
+/// downloads UI updates as states change.
+@Observable
+final class OfflineStore {
+    private(set) var items: [OfflineItem] = []
+    private let root: URL
+    private let fileManager: FileManager
+    /// Free space (bytes) on the volume, injectable so the space guard is testable
+    /// without depending on the real disk.
+    @ObservationIgnored var freeSpaceProvider: () -> Int64
+
+    init(root: URL, fileManager: FileManager = .default, freeSpaceProvider: (() -> Int64)? = nil) {
+        self.root = root
+        self.fileManager = fileManager
+        self.freeSpaceProvider = freeSpaceProvider ?? { .max }
+        ensureRoot()
+        load()
+    }
+
+    func catalogURL() -> URL { root.appendingPathComponent("catalog.json") }
+
+    func fileURL(for item: OfflineItem) -> URL {
+        root.appendingPathComponent(Self.originDir(item.origin), isDirectory: true)
+            .appendingPathComponent(item.fileName)
+    }
+
+    /// Deterministic from the id alone (no mutable state), so a background delegate
+    /// can move a finished temp file here synchronously, off the main actor.
+    func stagingURL(for id: String) -> URL { root.appendingPathComponent("staging-\(Self.originDir(id)).part") }
+    /// Where a paused download's resume data is kept, so it survives relaunch.
+    func resumeDataURL(for id: String) -> URL { root.appendingPathComponent("resume-\(Self.originDir(id)).dat") }
+
+    func load() {
+        guard let data = try? Data(contentsOf: catalogURL()),
+              let catalog = try? JSONDecoder().decode(OfflineCatalog.self, from: data) else {
+            items = []
+            return
+        }
+        items = catalog.items
+    }
+
+    /// Adds a queued item. Throws `.alreadyExists` for a duplicate and
+    /// `.insufficientSpace` when the expected size won't fit (Task 4 feeds a real
+    /// free-space provider; the default provider never blocks).
+    @discardableResult
+    func enqueue(_ video: Video, origin: String, etag: String?, expectedBytes: Int64?) throws -> OfflineItem {
+        let id = OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position)
+        if items.contains(where: { $0.id == id }) { throw OfflineError.alreadyExists }
+        guard OfflinePolicy.hasEnoughSpace(requiredBytes: expectedBytes, freeBytes: freeSpaceProvider()) else {
+            throw OfflineError.insufficientSpace
+        }
+        let ext = (video.file as NSString).pathExtension
+        let item = OfflineItem(
+            origin: origin, jobId: video.job.id, position: video.position,
+            title: video.title, folder: video.folder, etag: etag, expectedBytes: expectedBytes,
+            state: .queued, fileName: OfflineItem.fileName(jobId: video.job.id, position: video.position, ext: ext),
+            sourcePath: OfflineItem.sourcePath(jobId: video.job.id, position: video.position,
+                                               needsCompat: video.needsCompat, hasCompat: video.variants.contains("compat")))
+        try? fileManager.createDirectory(at: fileURL(for: item).deletingLastPathComponent(), withIntermediateDirectories: true)
+        items.append(item)
+        persist()
+        return item
+    }
+
+    /// Writes a new state for `id`, but never regresses a completed item: all state
+    /// writes funnel through `OfflinePolicy.nextState`, so a late callback from a
+    /// duplicate/superseded background task cannot turn a finished download back into
+    /// downloading/paused/failed. Re-downloading requires removing the item first.
+    func update(_ id: String, _ state: OfflineState) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let resolved = OfflinePolicy.nextState(current: items[index].state, proposed: state)
+        guard resolved != items[index].state else { return }
+        items[index].state = resolved
+        persist()
+    }
+
+    /// Records the host ETag seen for an item (for later change detection).
+    func setETag(_ etag: String?, for id: String) {
+        guard let etag, let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].etag = etag
+        persist()
+    }
+
+    func remove(_ id: String) throws {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let url = fileURL(for: items[index])
+        if fileManager.fileExists(atPath: url.path) {
+            try fileManager.removeItem(at: url)
+        }
+        items.remove(at: index)
+        persist()
+    }
+
+    /// The local file for a completed offline download of `video` on `origin`, or
+    /// nil when it isn't downloaded (or the file has gone missing). Used to play
+    /// offline and to show the "downloaded" state in the library.
+    func completedFileURL(for video: Video, origin: String) -> URL? {
+        let id = OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position)
+        guard let item = items.first(where: { $0.id == id }), case let .completed(bytes) = item.state else { return nil }
+        let url = fileURL(for: item)
+        // Verify the file on disk still matches the size we recorded (and the host's
+        // expected total when known): a truncated/altered file is not a valid copy.
+        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value, size == bytes else { return nil }
+        if let expected = item.expectedBytes, expected > 0, size != expected { return nil }
+        return url
+    }
+
+    /// The offline state of `video` on `origin`, or nil when it has no offline item.
+    func state(for video: Video, origin: String) -> OfflineState? {
+        let id = OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position)
+        return items.first(where: { $0.id == id })?.state
+    }
+
+    /// Bytes currently occupied by the saved files (not the catalog).
+    func totalBytesOnDisk() -> Int64 {
+        items.reduce(0) { sum, item in
+            let attrs = try? fileManager.attributesOfItem(atPath: fileURL(for: item).path)
+            return sum + ((attrs?[.size] as? NSNumber)?.int64Value ?? 0)
+        }
+    }
+
+    private func persist() {
+        guard let data = try? JSONEncoder().encode(OfflineCatalog(items: items)) else { return }
+        try? data.write(to: catalogURL(), options: .atomic)
+    }
+
+    private func ensureRoot() {
+        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        var url = root
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
+    /// Free space (bytes) on the volume holding `url`, for the real provider. Uses
+    /// the "important usage" figure, which reflects what iOS will actually free for
+    /// a non-purgeable write. Not unit-tested (depends on the real disk).
+    static func volumeFreeBytes(at url: URL) -> Int64 {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return Int64(values?.volumeAvailableCapacityForImportantUsage ?? 0)
+    }
+
+    /// The app's offline directory: an Application Support subfolder (excluded from
+    /// backup by `ensureRoot`). Falls back to a temp dir if Application Support is
+    /// somehow unavailable.
+    static func defaultRoot() -> URL {
+        let base = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                 appropriateFor: nil, create: true)) ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("OfflineDownloads", isDirectory: true)
+    }
+
+    /// The real store the app uses, with the real volume free-space provider.
+    static func appStore() -> OfflineStore {
+        let root = defaultRoot()
+        let store = OfflineStore(root: root)
+        store.freeSpaceProvider = { volumeFreeBytes(at: root) }
+        return store
+    }
+
+    /// A stable, path-safe directory name for a host origin (FNV-1a, so it is the
+    /// same across launches — unlike Swift's randomized `hashValue`).
+    static func originDir(_ origin: String) -> String {
+        var hash: UInt64 = 1469598103934665603  // FNV-1a 64-bit offset basis
+        for byte in origin.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return String(hash, radix: 16)
+    }
+}
+
+#endif

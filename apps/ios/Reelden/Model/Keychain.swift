@@ -84,3 +84,73 @@ struct KeychainTokenStore: TokenStoring {
         SecItemDelete(query(origin) as CFDictionary)
     }
 }
+
+/// Reads and writes a paired host's pinned LAN certificate fingerprint (PR-2c
+/// #49). A protocol so callers can be unit-tested with an in-memory fake.
+protocol PinStoring {
+    func pin(forOrigin origin: String) -> String?
+    func setPin(_ pin: String, forOrigin origin: String)
+    func removePin(forOrigin origin: String)
+}
+
+/// Keychain-backed `PinStoring`, kept separate from the sign-in token (its own
+/// service) but sharing the token store's access-group and protection rules: the
+/// fingerprint is not secret, but it lives beside the token so the share
+/// extension sees the same pin and it is cleared with the device on unpairing.
+struct KeychainPinStore: PinStoring {
+    private static let service = "app.reelden.lan-pin"
+
+    #if os(iOS)
+    private static let accessGroup: String? = "group.app.reelden.mobile"
+    #else
+    private static let accessGroup: String? = nil
+    #endif
+
+    private func query(_ origin: String) -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.service,
+            kSecAttrAccount as String: origin,
+        ]
+        if let group = Self.accessGroup {
+            query[kSecAttrAccessGroup as String] = group
+        }
+        #if os(macOS)
+        query[kSecUseDataProtectionKeychain as String] = true
+        #endif
+        return query
+    }
+
+    func pin(forOrigin origin: String) -> String? {
+        var query = query(origin)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let pin = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return pin
+    }
+
+    func setPin(_ pin: String, forOrigin origin: String) {
+        let data = Data(pin.utf8)
+        let query = query(origin)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, update as CFDictionary)
+        if status == errSecItemNotFound {
+            var insert = query
+            insert[kSecValueData as String] = data
+            insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(insert as CFDictionary, nil)
+        }
+    }
+
+    func removePin(forOrigin origin: String) {
+        SecItemDelete(query(origin) as CFDictionary)
+    }
+}

@@ -7,8 +7,10 @@ rust-version.workspace = true
 [dependencies]
 dirs = "6"
 hex = "0.4"
+if-addrs = "0.13"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.8"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

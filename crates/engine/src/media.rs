@@ -51,6 +51,29 @@ impl Variant {
     }
 }
 
+/// One chapter of a finished file, as stored and shown to clients.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChapterRow {
+    pub start: f64,
+    pub end: f64,
+    /// Display title (empty for a skippable segment, so no third-party name shows).
+    pub title: String,
+    /// "chapter" for a native chapter; "skip" for a segment the user may skip.
+    pub kind: &'static str,
+}
+
+/// Classifies a chapter title read from a downloaded file. A segment yt-dlp
+/// marked as skippable arrives with its title prefixed `[SponsorBlock]`; it
+/// becomes a `skip` chapter with the title cleared (the UI shows plain wording,
+/// never a third-party name). Every other chapter keeps its title as `chapter`.
+pub fn classify_chapter(title: &str) -> (&'static str, String) {
+    if title.starts_with("[SponsorBlock]") {
+        ("skip", String::new())
+    } else {
+        ("chapter", title.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Probe {
     pub web_friendly: bool,
@@ -174,6 +197,29 @@ impl Media {
             height: video.and_then(|v| v["height"].as_u64()),
             duration: number(&info["format"]["duration"]),
         })
+    }
+
+    /// Chapters read from a finished file (native chapters plus any segments a
+    /// download marked as skippable). Empty when ffprobe is unavailable, the file
+    /// has no chapters, or probing fails.
+    pub fn chapters(&self, path: &Path) -> Vec<ChapterRow> {
+        let Some(ffprobe) = self.ffprobe() else { return Vec::new() };
+        let mut command = Command::new(ffprobe);
+        command.args(["-v", "error", "-print_format", "json", "-show_chapters"]).arg(path);
+        let Some(stdout) = run_for(&mut command, PROBE_LIMIT) else { return Vec::new() };
+        let Ok(info) = serde_json::from_slice::<Value>(&stdout) else { return Vec::new() };
+        info["chapters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let start = number(&c["start_time"])?;
+                let end = number(&c["end_time"])?;
+                let title = c["tags"]["title"].as_str().unwrap_or("");
+                let (kind, display) = classify_chapter(title);
+                (end > start).then_some(ChapterRow { start, end, title: display, kind })
+            })
+            .collect()
     }
 
     /// Which variants this file should get.
@@ -337,6 +383,52 @@ mod tests {
         let probe = media.probe(&source).unwrap();
         assert!(!probe.has_video, "audio-only file has no video stream");
         assert!(media.wanted(&probe).is_empty(), "audio-only file must not be queued for transcode");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn classify_chapter_splits_skippable_from_native() {
+        assert_eq!(classify_chapter("Intro"), ("chapter", "Intro".to_string()));
+        assert_eq!(classify_chapter(""), ("chapter", String::new()));
+        // A marked segment is a skip chapter with no title (no third-party name shown).
+        assert_eq!(classify_chapter("[SponsorBlock]: Sponsor"), ("skip", String::new()));
+    }
+
+    /// Needs ffmpeg/ffprobe on PATH (Homebrew); skipped otherwise. Embeds two
+    /// chapters into a clip and reads them back, checking a skippable-segment
+    /// title is cleared and classified as `skip`.
+    #[test]
+    fn ffprobe_reads_embedded_chapters() {
+        let tools = crate::download::Tools::detect(None, None);
+        let (Some(ffmpeg), Some(ffprobe)) = (tools.find("ffmpeg"), tools.find("ffprobe")) else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("video-chap-{}", video_core::devices::token(6)));
+        fs::create_dir_all(&dir).unwrap();
+        // A clip with a chapter metadata sidecar muxed in.
+        let plain = dir.join("plain.mp4");
+        Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15:duration=4", "-c:v", "libx264"])
+            .arg(&plain).status().unwrap();
+        let meta = dir.join("chapters.txt");
+        fs::write(&meta,
+            ";FFMETADATA1\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=Intro\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=4000\ntitle=[SponsorBlock]: Sponsor\n").unwrap();
+        let source = dir.join("chaptered.mp4");
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"]).arg(&plain).arg("-i").arg(&meta)
+            .args(["-map_metadata", "1", "-map_chapters", "1", "-c", "copy"])
+            .arg(&source).status().unwrap();
+        assert!(made.success());
+        let media = Media::new(Some(ffmpeg), Some(ffprobe), &dir);
+        let chapters = media.chapters(&source);
+        assert_eq!(chapters.len(), 2, "both chapters are read: {chapters:?}");
+        assert_eq!(chapters[0].kind, "chapter");
+        assert_eq!(chapters[0].title, "Intro");
+        assert_eq!(chapters[1].kind, "skip");
+        assert_eq!(chapters[1].title, "", "a skippable segment's title is cleared");
         let _ = fs::remove_dir_all(dir);
     }
 }

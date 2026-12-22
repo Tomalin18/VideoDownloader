@@ -69,7 +69,13 @@ pub fn router(engine: Shared) -> Router {
         .route("/manifest.webmanifest", get(manifest))
         .route("/thumb/{job_id}/{position}", get(thumbnail))
         .route("/api/progress", post(save_progress))
+        .route("/api/settings", get(get_settings).post(set_settings))
+        .route("/api/chapters/{job_id}/{position}", get(list_chapters))
+        .route("/api/bookmarks/{job_id}/{position}", get(list_bookmarks).post(add_bookmark))
+        .route("/api/bookmark/{bookmark_id}/{action}", post(change_bookmark))
         .route("/api/origins", get(origins))
+        .route("/api/connection", get(connection))
+        .route("/api/lan", get(lan_descriptor))
         .route("/api/push", get(push_key).post(push_subscribe))
         .route("/api/push/unsubscribe", post(push_unsubscribe))
         .route("/sw.js", get(service_worker))
@@ -254,6 +260,20 @@ async fn index(State(engine): State<Shared>, Extension(context): Extension<Conte
 
 async fn labels(State(engine): State<Shared>) -> Response {
     Json(engine.locale.clone()).into_response()
+}
+
+/// LAN-first direct-access descriptor (PR-2c #49). Authenticated (not in the
+/// `public` allowlist), so only a paired device learns the pin, service type,
+/// port and the host's current private addresses — over the already-trusted
+/// (remote) channel, no re-pairing (design points b, c). Absent when LAN is off.
+async fn lan_descriptor(State(engine): State<Shared>) -> Response {
+    match &engine.lan {
+        Some(state) => {
+            let addresses = video_core::lan::private_interfaces();
+            Json(crate::lan::descriptor(&state.fingerprint, &state.name, state.port, &addresses)).into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "missing"),
+    }
 }
 
 async fn list_jobs(State(engine): State<Shared>) -> Response {
@@ -786,6 +806,145 @@ async fn save_progress(State(engine): State<Shared>, Extension(context): Extensi
     Json(json!({ "ok": true })).into_response()
 }
 
+/// Host-wide player settings readable by any paired device. Currently just
+/// whether downloads label skippable in-video segments as chapters.
+async fn get_settings(State(engine): State<Shared>) -> Response {
+    Json(json!({ "sponsorblock": engine.sponsorblock_enabled() })).into_response()
+}
+
+/// Updates host-wide settings (owner only). Only `sponsorblock` (a boolean) is
+/// accepted; it toggles whether new downloads mark skippable segments.
+async fn set_settings(State(engine): State<Shared>, Extension(context): Extension<Context>, Payload(payload): Payload) -> Response {
+    if let Err(response) = owner(&context) {
+        return response;
+    }
+    let Some(enabled) = payload["sponsorblock"].as_bool() else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let db = engine.db.lock().unwrap();
+    let _ = db.execute(
+        "INSERT INTO meta(key,value) VALUES('sponsorblock',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![if enabled { "1" } else { "0" }],
+    );
+    Json(json!({ "ok": true, "sponsorblock": enabled })).into_response()
+}
+
+/// Chapters of one finished file (native chapters and any skippable segments),
+/// earliest first. `kind` is "chapter" or "skip"; a skip chapter has no title.
+async fn list_chapters(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>) -> Response {
+    let Ok(position) = position.parse::<i64>() else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let db = engine.db.lock().unwrap();
+    let mut statement = db
+        .prepare("SELECT start_seconds,end_seconds,title,kind FROM chapters WHERE job_id=?1 AND position=?2 ORDER BY start_seconds")
+        .unwrap();
+    let rows = statement.query_map(params![job_id, position], |r| {
+        Ok(json!({ "start": r.get::<_, f64>(0)?, "end": r.get::<_, f64>(1)?,
+                   "title": r.get::<_, String>(2)?, "kind": r.get::<_, String>(3)? }))
+    });
+    let chapters: Vec<Value> = rows.into_iter().flatten().flatten().collect();
+    Json(json!({ "chapters": chapters })).into_response()
+}
+
+/// Longest note kept for a bookmark (Unicode scalar values); longer notes are
+/// truncated. Bounds the row size so the SQLite file can't be grown by huge notes.
+const MAX_NOTE: usize = 500;
+
+/// Most bookmarks kept per file (one `(job_id, position)`). Bounds how much a
+/// single video's bookmarks can grow the SQLite file; adding past this is refused.
+const MAX_BOOKMARKS: i64 = 500;
+
+/// Strips control characters from a bookmark note so stored labels stay a single
+/// clean line: drops C0/C1 controls (including newlines and tabs) and caps the
+/// result at [`MAX_NOTE`] scalar values.
+fn clean_note(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(MAX_NOTE).collect()
+}
+
+/// One bookmark row as returned to clients.
+fn bookmark_json(id: String, seconds: f64, note: String, updated_at: i64) -> Value {
+    json!({ "id": id, "seconds": seconds, "note": note, "updated_at": updated_at })
+}
+
+/// Bookmarks of one finished file, earliest timestamp first. Listing does not
+/// require the file to still exist (a just-removed file's bookmarks are cleared
+/// by the library sync); it simply returns whatever rows are stored.
+async fn list_bookmarks(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>) -> Response {
+    let Ok(position) = position.parse::<i64>() else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let db = engine.db.lock().unwrap();
+    let mut statement = db
+        .prepare("SELECT id,seconds,note,updated_at FROM bookmarks WHERE job_id=?1 AND position=?2 ORDER BY seconds")
+        .unwrap();
+    let rows = statement.query_map(params![job_id, position], |r| {
+        Ok(bookmark_json(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    });
+    let bookmarks: Vec<Value> = rows.into_iter().flatten().flatten().collect();
+    Json(json!({ "bookmarks": bookmarks })).into_response()
+}
+
+/// Adds a bookmark at `seconds` with an optional `note` to a finished file.
+async fn add_bookmark(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>, Payload(payload): Payload) -> Response {
+    let (Ok(position), Some(seconds)) = (position.parse::<usize>(), payload["seconds"].as_f64()) else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    if !(seconds.is_finite() && seconds >= 0.0) || engine.locate(&job_id, position).is_none() {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    }
+    let note: String = clean_note(payload["note"].as_str().unwrap_or(""));
+    let id = devices::token(16);
+    let now = devices::now();
+    let db = engine.db.lock().unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM bookmarks WHERE job_id=?1 AND position=?2",
+            params![job_id, position as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if count >= MAX_BOOKMARKS {
+        return error(StatusCode::CONFLICT, "too_many_bookmarks");
+    }
+    if db
+        .execute(
+            "INSERT INTO bookmarks(id,job_id,position,seconds,note,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+            params![id, job_id, position as i64, seconds, note, now],
+        )
+        .is_err()
+    {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "state_unwritable");
+    }
+    Json(bookmark_json(id, seconds, note, now)).into_response()
+}
+
+/// Edits (`edit`: new `note` and/or `seconds`) or removes (`delete`) one bookmark
+/// by its id. A bookmark that does not exist yields 404.
+async fn change_bookmark(State(engine): State<Shared>, Params((bookmark_id, action)): Params<(String, String)>, Payload(payload): Payload) -> Response {
+    let db = engine.db.lock().unwrap();
+    let changed = match action.as_str() {
+        "delete" => db.execute("DELETE FROM bookmarks WHERE id=?1", params![bookmark_id]).unwrap_or(0),
+        "edit" => {
+            let note: Option<String> = payload["note"].as_str().map(clean_note);
+            let seconds = payload["seconds"].as_f64().filter(|s| s.is_finite() && *s >= 0.0);
+            if note.is_none() && seconds.is_none() {
+                return error(StatusCode::BAD_REQUEST, "invalid");
+            }
+            db.execute(
+                "UPDATE bookmarks SET note=COALESCE(?2,note), seconds=COALESCE(?3,seconds), updated_at=?4 WHERE id=?1",
+                params![bookmark_id, note, seconds, devices::now()],
+            )
+            .unwrap_or(0)
+        }
+        _ => return error(StatusCode::BAD_REQUEST, "invalid"),
+    };
+    if changed == 0 {
+        return error(StatusCode::NOT_FOUND, "missing");
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
 async fn manifest(State(engine): State<Shared>) -> Response {
     let name = engine.locale["app"].as_str().unwrap_or("Reelden");
     let body = json!({
@@ -1052,6 +1211,35 @@ mod tests {
     }
 
     #[test]
+    fn connection_via_classifies_each_path() {
+        // Tailscale host name wins outright, so a forged relay stamp over the
+        // tailnet cannot pass as the slow relay path.
+        assert_eq!(connection_via("mac.tail1234.ts.net", true, false), "tailscale");
+        assert_eq!(connection_via("mac.tail1234.ts.net", false, false), "tailscale");
+        // Relay: stamped (already gated on the trusted loopback proxy by the caller).
+        assert_eq!(connection_via("ab12cd34.relay.example.com", true, false), "relay");
+        // Same-network direct address.
+        assert_eq!(connection_via("192.168.1.50", false, true), "lan");
+        // Reachable, but none of the above.
+        assert_eq!(connection_via("example.com", false, false), "direct");
+    }
+
+    #[test]
+    fn relay_stamp_trusted_only() {
+        // Believed only from the trusted loopback proxy carrying "relay".
+        assert!(relay_stamped(true, Some("relay")));
+        // Forged by a non-loopback peer (trusted == false): ignored, even verbatim.
+        assert!(!relay_stamped(false, Some("relay")));
+        // Trusted proxy but not a relay stamp.
+        assert!(!relay_stamped(true, Some("lan")));
+        assert!(!relay_stamped(true, None));
+        // End to end: a forged stamp from a non-trusted peer never classifies as
+        // the relay path (falls through to lan/direct instead).
+        assert_eq!(connection_via("192.168.1.9", relay_stamped(false, Some("relay")), true), "lan");
+        assert_eq!(connection_via("example.com", relay_stamped(false, Some("relay")), false), "direct");
+    }
+
+    #[test]
     fn requested_kind_maps_audio_flag() {
         assert_eq!(requested_kind(&json!({ "audio": true })), Ok("audio"));
         assert_eq!(requested_kind(&json!({})), Ok("video"));
@@ -1163,6 +1351,8 @@ mod tests {
             extra_origins: Vec::new(),
             trusted_proxy: None,
             detector: None,
+            lan: false,
+            lan_port: 8443,
         };
         let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
         (engine, TempDirs { state, library })
@@ -1190,6 +1380,8 @@ mod tests {
             extra_origins: Vec::new(),
             trusted_proxy: Some("127.0.0.1".parse().unwrap()),
             detector: None,
+            lan: false,
+            lan_port: 8443,
         };
         let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
         let _dirs = TempDirs { state, library };
@@ -1223,6 +1415,88 @@ mod tests {
 
         // A non-pairing public endpoint is unaffected by the pairing limiter.
         assert!(admit(&engine, peer, &mut build("/api/labels")).is_ok(), "other endpoints are not pairing-rate-limited");
+    }
+
+    #[test]
+    fn lan_listener_host_and_origin_are_admitted_via_the_loopback_proxy() {
+        // Enabling LAN (PR-2c #49) must add the `.local` name and its origin to the
+        // allowlists and trust the loopback TLS-terminating reverse proxy, so a
+        // request it forwards (loopback peer, `x-forwarded-proto: https`) is
+        // admitted exactly like one through Tailscale Serve — without weakening the
+        // Host/Origin CSRF checks.
+        let tag = devices::token(8);
+        let state = std::env::temp_dir().join(format!("reelden-lan-admit-state-{tag}"));
+        let library = std::env::temp_dir().join(format!("reelden-lan-admit-lib-{tag}"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let settings = crate::Settings {
+            library: Some(library.clone()),
+            volume: library.clone(),
+            state: state.clone(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            peers: vec!["127.0.0.1".into()],
+            hosts: None,
+            public_url: None,
+            extra_origins: Vec::new(),
+            trusted_proxy: None, // LAN must supply the loopback trust itself.
+            detector: None,
+            lan: true,
+            lan_port: 8443,
+        };
+        let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
+        let _dirs = TempDirs { state, library };
+        let lan = engine.lan.as_ref().expect("lan enabled");
+        let authority = format!("{}:{}", lan.name, lan.port);
+        let origin = format!("https://{authority}");
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // A GET the proxy forwards for the LAN name is admitted.
+        let mut get = Request::builder()
+            .uri("/api/labels")
+            .header(header::HOST, &authority)
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        assert!(admit(&engine, proxy, &mut get).is_ok(), "a GET forwarded for the LAN name is admitted");
+
+        // A same-origin JSON POST passes the Host/Origin CSRF checks; a mismatched
+        // Origin is refused. A public pairing endpoint keeps this focused on the
+        // LAN allowlisting rather than device auth.
+        let post = |org: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/pairing/status")
+                .header(header::HOST, &authority)
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, org)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(admit(&engine, proxy, &mut post(&origin)).is_ok(), "a same-origin LAN POST is admitted");
+        let forged = admit(&engine, proxy, &mut post("https://evil.example")).unwrap_err();
+        assert_eq!(forged.status(), StatusCode::FORBIDDEN, "a cross-origin LAN POST is refused");
+
+        // An unknown Host is rejected even over the LAN proxy path.
+        let mut bad_host = Request::builder()
+            .uri("/api/labels")
+            .header(header::HOST, "192.0.2.1:8443")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(admit(&engine, proxy, &mut bad_host).unwrap_err().status(), StatusCode::BAD_REQUEST);
+
+        // The same request from a non-loopback peer is not "secure" and is refused,
+        // so a forged x-forwarded-proto off the LAN cannot impersonate the proxy.
+        let outsider: IpAddr = "203.0.113.5".parse().unwrap();
+        let mut forged_proto = Request::builder()
+            .uri("/api/labels")
+            .header(header::HOST, &authority)
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        assert!(admit(&engine, outsider, &mut forged_proto).is_err(), "a forged proto from off-box is refused");
     }
 
     /// Builds an engine over throwaway state/library dirs and plants one finished
@@ -1425,11 +1699,243 @@ mod tests {
             Payload(json!({ "id": id, "position": 0, "seconds": 600.0, "duration": 1000.0, "updated_at": now + 1 }))).await;
         assert_eq!(watched_seconds(&engine, &id).await, Some(600.0), "a later normal update beats the clamped future one");
     }
+
+    /// The sponsorblock setting defaults off, round-trips through the API, and
+    /// is reflected by the engine's own reader.
+    #[tokio::test]
+    async fn settings_roundtrip() {
+        let (engine, dirs) = fresh_engine();
+        let read = body_bytes(get_settings(State(engine.clone())).await).await;
+        let value: Value = serde_json::from_slice(&read).unwrap();
+        assert_eq!(value["sponsorblock"], json!(false), "default is off");
+
+        let set = set_settings(State(engine.clone()), context_with_device(&dirs.state),
+            Payload(json!({ "sponsorblock": true }))).await;
+        assert_eq!(set.status(), StatusCode::OK);
+        assert!(engine.sponsorblock_enabled(), "engine sees the setting after the write");
+        let read = body_bytes(get_settings(State(engine)).await).await;
+        let value: Value = serde_json::from_slice(&read).unwrap();
+        assert_eq!(value["sponsorblock"], json!(true));
+    }
+
+    /// Only an owner device may change host settings.
+    #[tokio::test]
+    async fn set_settings_requires_owner() {
+        let (engine, _dirs) = fresh_engine();
+        let response = set_settings(State(engine.clone()), context(),
+            Payload(json!({ "sponsorblock": true }))).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!engine.sponsorblock_enabled(), "a non-owner request changes nothing");
+    }
+
+    /// Chapters come back earliest-first; a skip chapter keeps its empty title.
+    #[tokio::test]
+    async fn list_chapters_sorted() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        {
+            let db = engine.db.lock().unwrap();
+            for (idx, start, end, title, kind) in [(1_i64, 10.0, 20.0, "", "skip"), (0, 0.0, 10.0, "Intro", "chapter")] {
+                db.execute("INSERT INTO chapters(job_id,position,idx,start_seconds,end_seconds,title,kind) VALUES(?1,0,?2,?3,?4,?5,?6)",
+                    params![id, idx, start, end, title, kind]).unwrap();
+            }
+        }
+        let body = body_bytes(list_chapters(State(engine), Params((id, "0".into()))).await).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let chapters = value["chapters"].as_array().unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0]["start"], json!(0.0));
+        assert_eq!(chapters[0]["kind"], json!("chapter"));
+        assert_eq!(chapters[1]["kind"], json!("skip"));
+        assert_eq!(chapters[1]["title"], json!(""));
+    }
+
+    /// A bookmark added to a finished file comes back from the list endpoint with
+    /// the same seconds and note.
+    #[tokio::test]
+    async fn add_then_list_bookmark_round_trips() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        let response = add_bookmark(
+            State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 12.5, "note": "開場" })),
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let created: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_eq!(created["seconds"], json!(12.5));
+        assert_eq!(created["note"], json!("開場"));
+        assert!(created["id"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let list = body_bytes(list_bookmarks(State(engine), Params((id, "0".into()))).await).await;
+        let value: Value = serde_json::from_slice(&list).unwrap();
+        let marks = value["bookmarks"].as_array().unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0]["seconds"], json!(12.5));
+        assert_eq!(marks[0]["note"], json!("開場"));
+    }
+
+    /// Bookmarks list earliest-first regardless of insertion order.
+    #[tokio::test]
+    async fn bookmarks_list_sorted_by_seconds() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        for s in [30.0, 5.0, 17.0] {
+            add_bookmark(State(engine.clone()), Params((id.clone(), "0".into())),
+                Payload(json!({ "seconds": s, "note": "" }))).await;
+        }
+        let list = body_bytes(list_bookmarks(State(engine), Params((id, "0".into()))).await).await;
+        let value: Value = serde_json::from_slice(&list).unwrap();
+        let seconds: Vec<f64> = value["bookmarks"].as_array().unwrap().iter().map(|b| b["seconds"].as_f64().unwrap()).collect();
+        assert_eq!(seconds, vec![5.0, 17.0, 30.0]);
+    }
+
+    /// A bookmark on a non-existent video is refused, leaving no orphan row.
+    #[tokio::test]
+    async fn add_bookmark_rejects_unknown_video() {
+        let (engine, _dirs) = fresh_engine();
+        let response = add_bookmark(
+            State(engine.clone()), Params(("no-such-job".into(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": "x" })),
+        ).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let count: i64 = engine.db.lock().unwrap().query_row("SELECT count(*) FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    /// Non-finite or negative seconds are refused; an over-long note is truncated.
+    #[tokio::test]
+    async fn add_bookmark_rejects_bad_seconds_and_caps_note() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        for bad in [json!(-1.0), json!("nope"), Value::Null] {
+            let response = add_bookmark(State(engine.clone()), Params((id.clone(), "0".into())),
+                Payload(json!({ "seconds": bad, "note": "" }))).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "seconds {bad:?} must be refused");
+        }
+        let long: String = std::iter::repeat('あ').take(MAX_NOTE + 50).collect();
+        add_bookmark(State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": long }))).await;
+        let stored: String = engine.db.lock().unwrap()
+            .query_row("SELECT note FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored.chars().count(), MAX_NOTE, "note is truncated to the cap");
+    }
+
+    /// Editing changes the note and/or seconds; deleting removes the row; an
+    /// unknown bookmark id yields 404 for both.
+    #[tokio::test]
+    async fn edit_and_delete_bookmark() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        let created: Value = serde_json::from_slice(&body_bytes(add_bookmark(
+            State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 3.0, "note": "a" })),
+        ).await).await).unwrap();
+        let bid = created["id"].as_str().unwrap().to_string();
+
+        let edit = change_bookmark(State(engine.clone()), Params((bid.clone(), "edit".into())),
+            Payload(json!({ "note": "b", "seconds": 9.0 }))).await;
+        assert_eq!(edit.status(), StatusCode::OK);
+        let (note, secs): (String, f64) = engine.db.lock().unwrap()
+            .query_row("SELECT note,seconds FROM bookmarks WHERE id=?1", params![bid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((note.as_str(), secs), ("b", 9.0));
+
+        let miss = change_bookmark(State(engine.clone()), Params(("nope".into(), "edit".into())),
+            Payload(json!({ "note": "x" }))).await;
+        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+
+        let del = change_bookmark(State(engine.clone()), Params((bid, "delete".into())), Payload(json!({}))).await;
+        assert_eq!(del.status(), StatusCode::OK);
+        let count: i64 = engine.db.lock().unwrap().query_row("SELECT count(*) FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+
+        let del_miss = change_bookmark(State(engine), Params(("nope".into(), "delete".into())), Payload(json!({}))).await;
+        assert_eq!(del_miss.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Control characters in a note (newlines, tabs, NUL, C1) are stripped on both
+    /// add and edit so a stored label stays a single clean line.
+    #[tokio::test]
+    async fn bookmark_note_strips_control_characters() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        let created: Value = serde_json::from_slice(&body_bytes(add_bookmark(
+            State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": "a\nb\tc\u{0}d\u{85}e" })),
+        ).await).await).unwrap();
+        assert_eq!(created["note"].as_str(), Some("abcde"), "controls stripped on add");
+        let bid = created["id"].as_str().unwrap().to_string();
+
+        change_bookmark(State(engine.clone()), Params((bid.clone(), "edit".into())),
+            Payload(json!({ "note": "x\r\ny" }))).await;
+        let stored: String = engine.db.lock().unwrap()
+            .query_row("SELECT note FROM bookmarks WHERE id=?1", params![bid], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "xy", "controls stripped on edit");
+    }
+
+    /// A file can hold at most [`MAX_BOOKMARKS`]; adding past the cap is refused
+    /// with 409 and stores no extra row, so one video can't grow the DB unbounded.
+    #[tokio::test]
+    async fn add_bookmark_enforces_per_file_cap() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        {
+            let db = engine.db.lock().unwrap();
+            for i in 0..MAX_BOOKMARKS {
+                db.execute(
+                    "INSERT INTO bookmarks(id,job_id,position,seconds,note,created_at,updated_at) VALUES(?1,?2,0,?3,'',0,0)",
+                    params![format!("b{i}"), id, i as f64],
+                ).unwrap();
+            }
+        }
+        let response = add_bookmark(State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": "over" }))).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "adding past the cap is refused");
+        let count: i64 = engine.db.lock().unwrap()
+            .query_row("SELECT count(*) FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, MAX_BOOKMARKS, "no extra row is stored");
+    }
 }
 
 /// Every address of this host, primary first (the phone app picks the fastest).
 async fn origins(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
     Json(json!({ "origins": engine.origins, "current": context.origin })).into_response()
+}
+
+/// Header the relay client stamps on requests it forwards to the engine, so the
+/// engine can tell a request arrived over the relay. Kept in sync with
+/// `crates/relay/src/frame.rs` `VIA_HEADER`.
+const VIA_HEADER: &str = "x-reelden-via";
+
+/// Which path a request reached the engine over, as the host sees it:
+/// `relay` (our relay, the slow path), `tailscale` (reached over the tailnet;
+/// the phone decides direct-vs-relayed from round-trip time, which the host can't
+/// see for this flow), `lan` (same network, fastest) or `direct` (some other
+/// reachable address). A phone-supplied relay stamp is ignored: a Tailscale host
+/// name wins, and the stamp is trusted only from the loopback proxy (and the
+/// relay strips any the phone sent), so a phone cannot force a false `relay`.
+fn connection_via(host_name: &str, relay: bool, in_lan: bool) -> &'static str {
+    if host_name.ends_with(".ts.net") {
+        "tailscale"
+    } else if relay {
+        "relay"
+    } else if in_lan {
+        "lan"
+    } else {
+        "direct"
+    }
+}
+
+/// Whether to believe a request's relay stamp: only from the trusted loopback
+/// proxy. A stamp from any other peer is a forgery and must be ignored, so the
+/// `trusted` gate here is load-bearing, not cosmetic.
+fn relay_stamped(trusted: bool, via: Option<&str>) -> bool {
+    trusted && via == Some("relay")
+}
+
+/// Tells a paired phone how it reached this host, so it can show the connection
+/// and drop to the 720p copy on the slow paths. Latency is measured by the phone
+/// (timing this request), not reported here.
+async fn connection(State(engine): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    let peer = canonical(peer.ip());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let name = net::host_name(host).to_lowercase();
+    let trusted = engine.trusted_proxy == Some(peer);
+    let relay = relay_stamped(trusted, headers.get(VIA_HEADER).and_then(|v| v.to_str().ok()));
+    let in_lan = engine.networks.iter().any(|network| network.contains(peer));
+    Json(json!({ "via": connection_via(&name, relay, in_lan) })).into_response()
 }
 
 #[derive(serde::Deserialize)]

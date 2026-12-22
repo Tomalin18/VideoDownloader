@@ -105,6 +105,41 @@ struct Video: Identifiable, Hashable {
     var isPlayable: Bool { !needsCompat || variants.contains("compat") }
 }
 
+/// One chapter of a finished file. `kind` is "chapter" (a normal chapter, keeps
+/// its title) or "skip" (a segment the viewer may skip; title is empty so no
+/// third-party name is shown).
+struct Chapter: Decodable, Hashable {
+    let start: Double
+    let end: Double
+    let title: String
+    let kind: String
+
+    var isSkippable: Bool { kind == "skip" }
+}
+
+private struct ChapterList: Decodable {
+    let chapters: [Chapter]
+}
+
+/// Host-wide player settings. Named `AppSettings` (not `Settings`) so it does not
+/// shadow SwiftUI's `Settings` scene used by the Mac library app's `@main` body.
+struct AppSettings: Decodable {
+    let sponsorblock: Bool
+}
+
+/// One timestamp bookmark on a finished file, with an optional note. Stored on
+/// the computer and shared by every paired device (crates/engine bookmarks table).
+struct Bookmark: Decodable, Identifiable, Hashable {
+    let id: String
+    let seconds: Double
+    let note: String
+    let updated_at: Int64
+}
+
+private struct BookmarkList: Decodable {
+    let bookmarks: [Bookmark]
+}
+
 enum Quality: String, CaseIterable, Identifiable {
     /// Original file (or the compatible copy when the original can't play).
     case original
@@ -279,6 +314,56 @@ struct API {
         await ProgressQueue.shared.flush(self)
     }
 
+    // MARK: Chapters and settings
+
+    func chapters(_ video: Video) async throws -> [Chapter] {
+        if host.isDemo { return await DemoBackend.shared.chapters(id: video.job.id, position: video.position) }
+        let data = try await send(request("/api/chapters/\(video.job.id)/\(video.position)"))
+        return try JSONDecoder().decode(ChapterList.self, from: data).chapters
+    }
+
+    func settings() async throws -> AppSettings {
+        if host.isDemo { return await DemoBackend.shared.settings() }
+        return try JSONDecoder().decode(AppSettings.self, from: try await send(request("/api/settings")))
+    }
+
+    /// Turns segment marking on or off (owner only; a non-owner request throws).
+    func setSponsorblock(_ enabled: Bool) async throws {
+        if host.isDemo { return await DemoBackend.shared.setSponsorblock(enabled) }
+        try await send(request("/api/settings", method: "POST", body: ["sponsorblock": enabled]))
+    }
+
+    // MARK: Bookmarks
+
+    func bookmarks(_ video: Video) async throws -> [Bookmark] {
+        if host.isDemo { return await DemoBackend.shared.bookmarks(id: video.job.id, position: video.position) }
+        let data = try await send(request("/api/bookmarks/\(video.job.id)/\(video.position)"))
+        return try JSONDecoder().decode(BookmarkList.self, from: data).bookmarks
+    }
+
+    @discardableResult
+    func addBookmark(_ video: Video, seconds: Double, note: String) async throws -> Bookmark {
+        if host.isDemo {
+            return await DemoBackend.shared.addBookmark(id: video.job.id, position: video.position, seconds: seconds, note: note)
+        }
+        let data = try await send(request("/api/bookmarks/\(video.job.id)/\(video.position)", method: "POST",
+                                          body: ["seconds": seconds, "note": note]))
+        return try JSONDecoder().decode(Bookmark.self, from: data)
+    }
+
+    func editBookmark(_ id: String, note: String? = nil, seconds: Double? = nil) async throws {
+        if host.isDemo { return await DemoBackend.shared.editBookmark(id, note: note, seconds: seconds) }
+        var body: [String: Any] = [:]
+        if let note { body["note"] = note }
+        if let seconds { body["seconds"] = seconds }
+        try await send(request("/api/bookmark/\(id)/edit", method: "POST", body: body))
+    }
+
+    func deleteBookmark(_ id: String) async throws {
+        if host.isDemo { return await DemoBackend.shared.deleteBookmark(id) }
+        try await send(request("/api/bookmark/\(id)/delete", method: "POST", body: [:]))
+    }
+
     func thumbnail(_ video: Video) -> URLRequest {
         request("/thumb/\(video.job.id)/\(video.position)")
     }
@@ -318,3 +403,16 @@ struct FolderList: Decodable {
 extension Array {
     subscript(safe index: Int) -> Element? { indices.contains(index) ? self[index] : nil }
 }
+
+#if OFFLINE_DOWNLOADS
+extension API {
+    /// The request to download `video` for offline playback, carrying the device
+    /// sign-in cookie. Uses the host's compatible copy when the original can't play
+    /// (and that copy exists); otherwise the original file. Both endpoints support
+    /// HTTP Range / ETag resume (crates/engine/src/http.rs::media).
+    func offlineDownloadRequest(_ video: Video) -> URLRequest {
+        request(OfflineItem.sourcePath(jobId: video.job.id, position: video.position,
+                                       needsCompat: video.needsCompat, hasCompat: video.variants.contains("compat")))
+    }
+}
+#endif

@@ -98,6 +98,14 @@
 "player.quality.original" = "原始畫質";
 "player.quality.compact" = "省流量（720p）";
 "player.failed" = "無法播放這部影片。";
+"player.skip_segment" = "略過片段";
+"player.bookmarks" = "書籤";
+"player.bookmark_add" = "在目前時間加書籤";
+"player.bookmark_note" = "備註（可留空）";
+"player.bookmark_empty" = "還沒有書籤。播放時點左上角的書籤就能記下這一刻。";
+"player.bookmark_save" = "儲存";
+"player.bookmark_delete" = "刪除";
+"player.bookmark_done" = "完成";
 
 /* Downloads */
 "downloads.add" = "加入下載";
@@ -142,6 +150,10 @@
 "connection.repair" = "重新配對";
 "connection.switch" = "切換電腦";
 
+"connection.kind.lan" = "區域網路（最快）";
+"connection.kind.direct" = "遠端連線";
+"connection.kind.relayed" = "中繼連線（較慢）";
+
 /* Pairing */
 "pair.title" = "連接你的電腦";
 "pair.body" = "在電腦的 Reelden 選「配對手機」，再用這裡掃描畫面上的 QR Code。";
@@ -162,6 +174,8 @@
 "demo.video.default" = "示範影片";
 "demo.video.downloading" = "正在下載的影片";
 "demo.video.sunset" = "海邊的日落";
+"demo.chapter.intro" = "開場";
+"demo.chapter.ending" = "結尾";
 "demo.video.city" = "城市縮時";
 "demo.video.lesson1" = "入門教學 第1集";
 "demo.video.lesson2" = "入門教學 第2集";
@@ -178,14 +192,40 @@
 "settings.add_host" = "配對另一台電腦";
 "settings.forget" = "移除";
 "settings.version" = "版本";
+"settings.playback" = "播放";
+"settings.connection" = "目前連線";
 "settings.compact_cellular" = "行動網路使用省流量畫質";
 "settings.compact_cellular_hint" = "用行動網路時播放電腦準備好的 720p 版本，比較不卡也較省流量。";
+"settings.auto_compact_slow" = "連線較慢時自動降畫質";
+"settings.auto_compact_slow_hint" = "走較慢的連線時，自動改放電腦準備好的 720p 版本，比較不卡；關掉就一律用原始畫質。";
 "settings.app_version" = "App 版本";
 "settings.downloads_folder" = "影片硬碟";
 "settings.disk_ready" = "已接上";
 "settings.disk_missing" = "未接上";
+"settings.segments" = "片段";
+"settings.mark_segments" = "標記可略過的片段";
+"settings.mark_segments_hint" = "下載時找出可略過的片段，播放時標成章節，由你自己決定要不要略過（不會更動原始檔）。";
+"settings.auto_skip" = "播放時自動略過這些片段";
+"settings.about" = "關於";
+
+/* Offline downloads */
+"settings.offline" = "離線下載";
+"settings.offline_hint" = "開啟後，可以把影片存到這支手機，沒有網路也看得了。";
+"settings.offline_manage" = "已下載";
+"offline.title" = "已下載";
+"offline.empty" = "還沒有存任何影片到這支手機。";
+"offline.space" = "已用 %@";
+"offline.download" = "存到這支手機";
+"offline.remove" = "刪除";
+"offline.cancel" = "取消";
+"offline.queued" = "等待中";
+"offline.downloading" = "下載中";
+"offline.ready" = "可離線觀看";
+"offline.paused" = "已暫停";
+"offline.failed" = "沒有成功，請再試一次";
 
 /* Errors (host error codes) */
+"error.offline_space" = "這支手機空間不足，請先清理後再試。";
 "error.pairing_expired" = "配對碼已失效，請在電腦重新產生。";
 "error.pairing_used" = "配對碼已被使用，請在電腦重新產生。";
 "error.pairing_changed" = "配對請求已更新，請重新掃描。";
