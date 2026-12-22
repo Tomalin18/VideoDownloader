@@ -343,7 +343,8 @@ fn forwarded_headers(headers: &HeaderMap) -> Vec<(String, Vec<u8>)> {
     headers.iter()
         .filter(|(name, _)| {
             let name = name.as_str();
-            !frame::hop_by_hop(name) && !name.starts_with("x-forwarded-") && name != "forwarded" && name != "content-length"
+            !frame::hop_by_hop(name) && !name.starts_with("x-forwarded-") && name != "forwarded"
+                && name != "content-length" && name != frame::VIA_HEADER
         })
         .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
         .collect()

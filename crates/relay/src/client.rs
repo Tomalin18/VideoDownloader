@@ -229,8 +229,11 @@ async fn relay_response(client: &reqwest::Client, port: u16, head: &RequestHead,
             request = request.header(name.as_str(), value.as_slice());
         }
     }
-    // The engine trusts this header only from its loopback proxy, which is us.
+    // The engine trusts these headers only from its loopback proxy, which is us.
+    // `x-reelden-via` lets the engine report that this request arrived over the
+    // relay (the slow path), so the phone can show it and drop to the 720p copy.
     request = request.header("x-forwarded-proto", "https");
+    request = request.header(frame::VIA_HEADER, "relay");
     if !body.is_empty() {
         request = request.body(body);
     }

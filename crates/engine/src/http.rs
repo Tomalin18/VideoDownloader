@@ -70,6 +70,7 @@ pub fn router(engine: Shared) -> Router {
         .route("/thumb/{job_id}/{position}", get(thumbnail))
         .route("/api/progress", post(save_progress))
         .route("/api/origins", get(origins))
+        .route("/api/connection", get(connection))
         .route("/api/push", get(push_key).post(push_subscribe))
         .route("/api/push/unsubscribe", post(push_unsubscribe))
         .route("/sw.js", get(service_worker))
@@ -1028,6 +1029,20 @@ mod tests {
     }
 
     #[test]
+    fn connection_via_classifies_each_path() {
+        // Tailscale host name wins outright, so a forged relay stamp over the
+        // tailnet cannot pass as the slow relay path.
+        assert_eq!(connection_via("mac.tail1234.ts.net", true, false), "tailscale");
+        assert_eq!(connection_via("mac.tail1234.ts.net", false, false), "tailscale");
+        // Relay: stamped (already gated on the trusted loopback proxy by the caller).
+        assert_eq!(connection_via("ab12cd34.relay.example.com", true, false), "relay");
+        // Same-network direct address.
+        assert_eq!(connection_via("192.168.1.50", false, true), "lan");
+        // Reachable, but none of the above.
+        assert_eq!(connection_via("example.com", false, false), "direct");
+    }
+
+    #[test]
     fn requested_kind_maps_audio_flag() {
         assert_eq!(requested_kind(&json!({ "audio": true })), Ok("audio"));
         assert_eq!(requested_kind(&json!({})), Ok("video"));
@@ -1338,6 +1353,43 @@ mod tests {
 /// Every address of this host, primary first (the phone app picks the fastest).
 async fn origins(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
     Json(json!({ "origins": engine.origins, "current": context.origin })).into_response()
+}
+
+/// Header the relay client stamps on requests it forwards to the engine, so the
+/// engine can tell a request arrived over the relay. Kept in sync with
+/// `crates/relay/src/frame.rs` `VIA_HEADER`.
+const VIA_HEADER: &str = "x-reelden-via";
+
+/// Which path a request reached the engine over, as the host sees it:
+/// `relay` (our relay, the slow path), `tailscale` (reached over the tailnet;
+/// the phone decides direct-vs-relayed from round-trip time, which the host can't
+/// see for this flow), `lan` (same network, fastest) or `direct` (some other
+/// reachable address). A phone-supplied relay stamp is ignored: a Tailscale host
+/// name wins, and the stamp is trusted only from the loopback proxy (and the
+/// relay strips any the phone sent), so a phone cannot force a false `relay`.
+fn connection_via(host_name: &str, relay: bool, in_lan: bool) -> &'static str {
+    if host_name.ends_with(".ts.net") {
+        "tailscale"
+    } else if relay {
+        "relay"
+    } else if in_lan {
+        "lan"
+    } else {
+        "direct"
+    }
+}
+
+/// Tells a paired phone how it reached this host, so it can show the connection
+/// and drop to the 720p copy on the slow paths. Latency is measured by the phone
+/// (timing this request), not reported here.
+async fn connection(State(engine): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    let peer = canonical(peer.ip());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let name = net::host_name(host).to_lowercase();
+    let trusted = engine.trusted_proxy == Some(peer);
+    let relay = trusted && headers.get(VIA_HEADER).and_then(|v| v.to_str().ok()) == Some("relay");
+    let in_lan = engine.networks.iter().any(|network| network.contains(peer));
+    Json(json!({ "via": connection_via(&name, relay, in_lan) })).into_response()
 }
 
 #[derive(serde::Deserialize)]

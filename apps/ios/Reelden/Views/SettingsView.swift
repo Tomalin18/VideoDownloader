@@ -5,6 +5,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage(Player.compactKey) private var compactOnCellular = true
+    @AppStorage(Player.autoCompactKey) private var autoCompactOnSlow = true
     @State private var pairing = false
 
     var body: some View {
@@ -32,9 +33,15 @@ struct SettingsView: View {
                 Button { pairing = true } label: { Label("settings.add_host", systemImage: "plus") }
             }
             Section {
+                if let key = model.connectionKind.displayKey {
+                    LabeledContent("settings.connection") { Text(LocalizedStringKey(key)) }
+                }
                 Toggle("settings.compact_cellular", isOn: $compactOnCellular)
+                Toggle("settings.auto_compact_slow", isOn: $autoCompactOnSlow)
+            } header: {
+                Text("settings.playback")
             } footer: {
-                Text("settings.compact_cellular_hint")
+                Text("settings.auto_compact_slow_hint")
             }
             Section("settings.version") {
                 LabeledContent("settings.app_version", value: Self.version)

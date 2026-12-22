@@ -37,6 +37,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
 
     /// Use the 720p copy on cellular data (Settings).
     static let compactKey = "compactOnCellular"
+    /// Use the 720p copy on a slow connection, e.g. a relayed one (Settings).
+    static let autoCompactKey = "autoCompactOnSlow"
 
     override init() {
         super.init()
@@ -51,7 +53,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         }
         network.pathUpdateHandler = { [weak self] path in self?.cellular = path.isExpensive }
         network.start(queue: .global(qos: .utility))
-        UserDefaults.standard.register(defaults: [Self.compactKey: true])
+        UserDefaults.standard.register(defaults: [Self.compactKey: true, Self.autoCompactKey: true])
         // Play audio in the background and over the silent switch (UIBackgroundModes
         // includes audio); needed for audio-only items to keep playing on the lock screen.
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -70,7 +72,11 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         failed = false
         countdownTask?.cancel()
 
-        let compact = cellular && UserDefaults.standard.bool(forKey: Self.compactKey)
+        let compact = PlaybackPolicy.shouldUseCompact(
+            cellular: cellular,
+            compactOnCellular: UserDefaults.standard.bool(forKey: Self.compactKey),
+            connectionSlow: model?.connectionKind.isSlow ?? false,
+            autoOnSlow: UserDefaults.standard.bool(forKey: Self.autoCompactKey))
         let item = AVPlayerItem(asset: api.asset(video, quality: compact ? .compact : .original))
         let title = AVMutableMetadataItem()
         title.identifier = .commonIdentifierTitle

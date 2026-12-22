@@ -26,6 +26,10 @@ pub const TUNNEL_PATH: &str = "/_tunnel";
 pub const ACCESS_HEADER: &str = "x-relay-access";
 /// Header carrying the host's Pro license.
 pub const LICENSE_HEADER: &str = "x-relay-license";
+/// Host-facing header the relay client stamps so the engine can tell a request
+/// arrived over the relay. Stripped from phone-supplied headers on the way in so
+/// a phone cannot forge it; trusted by the engine only from its loopback proxy.
+pub const VIA_HEADER: &str = "x-reelden-via";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RequestHead {

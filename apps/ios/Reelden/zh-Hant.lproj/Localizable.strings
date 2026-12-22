@@ -142,6 +142,10 @@
 "connection.repair" = "重新配對";
 "connection.switch" = "切換電腦";
 
+"connection.kind.lan" = "區域網路（最快）";
+"connection.kind.direct" = "遠端連線";
+"connection.kind.relayed" = "中繼連線（較慢）";
+
 /* Pairing */
 "pair.title" = "連接你的電腦";
 "pair.body" = "在電腦的 Reelden 選「配對手機」，再用這裡掃描畫面上的 QR Code。";
@@ -178,8 +182,12 @@
 "settings.add_host" = "配對另一台電腦";
 "settings.forget" = "移除";
 "settings.version" = "版本";
+"settings.playback" = "播放";
+"settings.connection" = "目前連線";
 "settings.compact_cellular" = "行動網路使用省流量畫質";
 "settings.compact_cellular_hint" = "用行動網路時播放電腦準備好的 720p 版本，比較不卡也較省流量。";
+"settings.auto_compact_slow" = "連線較慢時自動降畫質";
+"settings.auto_compact_slow_hint" = "走較慢的連線時，自動改放電腦準備好的 720p 版本，比較不卡；關掉就一律用原始畫質。";
 "settings.app_version" = "App 版本";
 "settings.downloads_folder" = "影片硬碟";
 "settings.disk_ready" = "已接上";

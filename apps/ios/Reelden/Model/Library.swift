@@ -42,6 +42,9 @@ enum SwitchAnnouncement {
 final class AppModel {
     let hosts = HostStore()
     private(set) var connection: Connection = .connecting
+    /// How the phone is reaching the current host (for the connection label and
+    /// the slow-path quality drop). Re-probed when the host or connection changes.
+    private(set) var connectionKind: ConnectionKind = .unknown
     private(set) var jobs: [Job] = []
     private(set) var folders: [String] = []
     private(set) var diskReady = true
@@ -107,6 +110,7 @@ final class AppModel {
             }
             ingest(list, categories: categories, unfiled: unfiledFolder, token: token)
             mark(host, .ok)
+            if connectionKind == .unknown { await probeConnection(token: token) }
         } catch let error as APIError where error.status == 401 {
             guard token == generation else { return }
             connection = .signedOut
@@ -138,6 +142,17 @@ final class AppModel {
         connection = .ready
         categoryNames = categories
         self.unfiled = unfiled
+    }
+
+    /// Measures how the phone is reaching the current host (and the round-trip
+    /// time) and records the bucket, unless a newer host switch has superseded
+    /// this one. A failure or an older host leaves the kind `unknown`.
+    @MainActor
+    func probeConnection(token: Int) async {
+        guard let api else { return }
+        let probe = await api.connectionProbe()
+        guard token == generation else { return }
+        connectionKind = probe.map { ConnectionKind.classify(via: $0.via, rttMs: $0.rttMs) } ?? .unknown
     }
 
     /// Polls while the app is in the foreground: faster while something downloads.
@@ -172,6 +187,7 @@ final class AppModel {
         categoryNames = []
         unfiled = ""
         connection = .connecting
+        connectionKind = .unknown
         await refresh()
         return gen
     }
@@ -185,6 +201,7 @@ final class AppModel {
         categoryNames = []
         unfiled = ""
         connection = .connecting
+        connectionKind = .unknown
         await refresh()
     }
 
@@ -197,6 +214,7 @@ final class AppModel {
         categoryNames = []
         unfiled = ""
         connection = hosts.current == nil ? .unpaired : .connecting
+        connectionKind = .unknown
         await refresh()
     }
 
