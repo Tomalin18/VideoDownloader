@@ -338,8 +338,27 @@ impl Engine {
                  CREATE TABLE IF NOT EXISTS playback (
                     job_id TEXT NOT NULL, position INTEGER NOT NULL, variant TEXT, startup_ms INTEGER,
                     stalls INTEGER NOT NULL, stall_ms INTEGER NOT NULL, network TEXT, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS device_progress (
+                    job_id TEXT NOT NULL, position INTEGER NOT NULL, device_id TEXT NOT NULL,
+                    seconds REAL NOT NULL, duration REAL NOT NULL, updated_at INTEGER NOT NULL,
+                    PRIMARY KEY(job_id, position, device_id)
                  );",
             )?;
+            // One-time copy of the shared "continue watching" positions into the new
+            // per-device table (as a legacy device id of ""), so existing resume points
+            // survive the switch to per-device progress. Guarded by a meta marker so it
+            // runs once; deliberately NOT tied to PRAGMA user_version (that is owned by
+            // the diagnostics purge), keeping the two migrations independent.
+            let migrated: bool = db.prepare("SELECT 1 FROM meta WHERE key='progress_migrated'")?.exists([])?;
+            if !migrated {
+                db.execute(
+                    "INSERT OR IGNORE INTO device_progress(job_id,position,device_id,seconds,duration,updated_at) \
+                     SELECT job_id,position,'',seconds,duration,updated_at FROM progress",
+                    [],
+                )?;
+                db.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('progress_migrated','1')", [])?;
+            }
             let taxonomy = load_taxonomy(&db)?;
             let unfiled = taxonomy.unfiled.clone();
             layout.set_taxonomy(taxonomy);
@@ -1020,6 +1039,58 @@ mod tests {
         migrate_jobs(&db).unwrap();
         let kind: String = db.query_row("SELECT kind FROM jobs WHERE id='old'", [], |r| r.get(0)).unwrap();
         assert_eq!(kind, "video");
+    }
+
+    /// Opening over a pre-migration database (a shared `progress` table with a
+    /// row) copies that position into `device_progress` under the legacy empty
+    /// device id, so existing "continue watching" survives the switch, and the
+    /// copy is marked so it never runs twice.
+    #[test]
+    fn legacy_progress_is_migrated_to_device_progress() {
+        let tag = video_core::devices::token(8);
+        let state = std::env::temp_dir().join(format!("reelden-mig-state-{tag}"));
+        let library = std::env::temp_dir().join(format!("reelden-mig-lib-{tag}"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        {
+            let db = rusqlite::Connection::open(state.join("downloads.sqlite3")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE progress (job_id TEXT NOT NULL, position INTEGER NOT NULL, seconds REAL NOT NULL,
+                 duration REAL NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(job_id, position));",
+            )
+            .unwrap();
+            db.execute("INSERT INTO progress(job_id,position,seconds,duration,updated_at) VALUES('job1',0,123.0,456.0,789)", [])
+                .unwrap();
+        }
+        let settings = Settings {
+            library: Some(library.clone()),
+            volume: library.clone(),
+            state: state.clone(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            peers: vec!["127.0.0.1".into()],
+            hosts: None,
+            public_url: None,
+            extra_origins: Vec::new(),
+            trusted_proxy: None,
+            detector: None,
+        };
+        let engine = Engine::open(&settings).unwrap();
+        let (seconds, device): (f64, String) = engine
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT seconds,device_id FROM device_progress WHERE job_id='job1' AND position=0", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(seconds, 123.0);
+        assert_eq!(device, "", "legacy shared rows migrate under the empty device id");
+        let marked: bool = engine.db.lock().unwrap()
+            .prepare("SELECT 1 FROM meta WHERE key='progress_migrated'").unwrap().exists([]).unwrap();
+        assert!(marked, "the migration records a marker so it runs only once");
+        let _ = std::fs::remove_dir_all(&state);
+        let _ = std::fs::remove_dir_all(&library);
     }
 
     #[test]

@@ -227,6 +227,7 @@ impl Engine {
             let gone = !files.is_empty() && files.iter().all(|name| !directory.join(name).exists());
             if gone && confirmed(&format!("job:{id}"), &mut now_missing) {
                 let _ = db.execute("DELETE FROM progress WHERE job_id=?1", params![id]);
+                let _ = db.execute("DELETE FROM device_progress WHERE job_id=?1", params![id]);
                 let _ = db.execute("DELETE FROM playback WHERE job_id=?1", params![id]);
                 let _ = db.execute("DELETE FROM jobs WHERE id=?1", params![id]);
             }
@@ -379,6 +380,30 @@ mod tests {
         engine.sync_library(&mut pending);
         engine.sync_library(&mut pending);
         assert_eq!(count(), 1, "an already-imported file is not adopted a second time");
+    }
+
+    /// When a finished file disappears, its per-device progress rows are cleared.
+    #[test]
+    fn removing_job_clears_device_progress() {
+        let (engine, _dirs) = test_engine();
+        let mut pending = Pending::default();
+        engine.sync_library(&mut pending);
+        let dir = engine.layout.safe_folder(&engine.unfiled()).unwrap();
+        fs::write(dir.join("clip.mp4"), b"some-video-bytes").unwrap();
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        let id: String = engine.db.lock().unwrap()
+            .query_row("SELECT id FROM jobs WHERE files LIKE '%clip.mp4%'", [], |r| r.get(0)).unwrap();
+        engine.db.lock().unwrap().execute(
+            "INSERT INTO device_progress(job_id,position,device_id,seconds,duration,updated_at) VALUES(?1,0,'dev',1.0,2.0,3)",
+            params![id],
+        ).unwrap();
+        fs::remove_file(dir.join("clip.mp4")).unwrap();
+        engine.sync_library(&mut pending);
+        engine.sync_library(&mut pending);
+        let count: i64 = engine.db.lock().unwrap()
+            .query_row("SELECT count(*) FROM device_progress WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0, "device progress of a removed video must be cleared");
     }
 
     /// A zero-length file is adopted the same way a zero-length video would be

@@ -291,7 +291,12 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
         }
         let mut statement = db.prepare("SELECT name FROM folders ORDER BY name COLLATE NOCASE").unwrap();
         folders = statement.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default();
-        let mut statement = db.prepare("SELECT job_id,position,seconds,duration,updated_at FROM progress").unwrap();
+        // The shared "continue watching" position per file is the most recently
+        // updated across every device (newest wins). SQLite returns the bare
+        // columns from the row holding MAX(updated_at) for each group.
+        let mut statement = db
+            .prepare("SELECT job_id,position,seconds,duration,MAX(updated_at) FROM device_progress GROUP BY job_id,position")
+            .unwrap();
         let rows = statement.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?, r.get::<_, i64>(4)?))
         });
@@ -654,9 +659,11 @@ async fn watch(State(engine): State<Shared>, Params((job_id, position)): Params<
     }
     let resume: f64 = {
         let db = engine.db.lock().unwrap();
-        db.query_row("SELECT seconds,duration FROM progress WHERE job_id=?1 AND position=?2", params![job_id, position as i64], |r| {
-            Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))
-        })
+        db.query_row(
+            "SELECT seconds,duration FROM device_progress WHERE job_id=?1 AND position=?2 ORDER BY updated_at DESC LIMIT 1",
+            params![job_id, position as i64],
+            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+        )
         .optional()
         .ok()
         .flatten()
@@ -732,7 +739,7 @@ async fn thumbnail(State(engine): State<Shared>, Params((job_id, position)): Par
     }
 }
 
-async fn save_progress(State(engine): State<Shared>, Payload(payload): Payload) -> Response {
+async fn save_progress(State(engine): State<Shared>, Extension(context): Extension<Context>, Payload(payload): Payload) -> Response {
     let (Some(id), Some(position), Some(seconds), Some(duration)) = (
         payload["id"].as_str(), payload["position"].as_u64(), payload["seconds"].as_f64(), payload["duration"].as_f64(),
     ) else {
@@ -742,11 +749,19 @@ async fn save_progress(State(engine): State<Shared>, Payload(payload): Payload) 
         return error(StatusCode::BAD_REQUEST, "invalid");
     }
     let now = devices::now();
+    // The position is stored per device. An offline client may upload the moment it
+    // actually watched (its `updated_at`, in seconds); without one, use the server's
+    // clock. The write is monotonic per device, so a late upload of an older session
+    // never overwrites a newer position for that device.
+    let device = device_id(&context);
+    let updated_at = payload["updated_at"].as_i64().filter(|v| *v > 0).unwrap_or(now);
     let db = engine.db.lock().unwrap();
     let _ = db.execute(
-        "INSERT INTO progress(job_id,position,seconds,duration,updated_at) VALUES(?1,?2,?3,?4,?5)
-         ON CONFLICT(job_id,position) DO UPDATE SET seconds=excluded.seconds,duration=excluded.duration,updated_at=excluded.updated_at",
-        params![id, position as i64, seconds, duration, now],
+        "INSERT INTO device_progress(job_id,position,device_id,seconds,duration,updated_at) VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(job_id,position,device_id) DO UPDATE SET
+            seconds=excluded.seconds, duration=excluded.duration, updated_at=excluded.updated_at
+         WHERE excluded.updated_at > device_progress.updated_at",
+        params![id, position as i64, device, seconds, duration, updated_at],
     );
     // Playback quality samples (start-up time and stalls) for M5 measurements.
     if let Some(metrics) = payload.get("metrics").and_then(Value::as_object) {
@@ -1332,6 +1347,55 @@ mod tests {
             assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4", "{q}");
             assert_eq!(body_bytes(response).await, b"fake-m4a-bytes".to_vec(), "{q}");
         }
+    }
+
+    /// The effective "continue watching" position for a file, from list_jobs.
+    async fn watched_seconds(engine: &Shared, id: &str) -> Option<f64> {
+        let body = body_bytes(list_jobs(State(engine.clone())).await).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let job = value["jobs"].as_array()?.iter().find(|j| j["id"] == id)?.clone();
+        job["watched"]["0"]["seconds"].as_f64()
+    }
+
+    /// A later write with an older timestamp must not overwrite a newer position
+    /// for the same device (offline late-upload protection).
+    #[tokio::test]
+    async fn newer_wins_and_stale_is_ignored() {
+        let (engine, id, dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        let ctx = context_with_device(&dirs.state);
+        save_progress(State(engine.clone()), ctx.clone(),
+            Payload(json!({ "id": id, "position": 0, "seconds": 600.0, "duration": 1000.0, "updated_at": 100 }))).await;
+        save_progress(State(engine.clone()), ctx,
+            Payload(json!({ "id": id, "position": 0, "seconds": 10.0, "duration": 1000.0, "updated_at": 50 }))).await;
+        assert_eq!(watched_seconds(&engine, &id).await, Some(600.0), "the stale (older) update is ignored");
+    }
+
+    /// A save without a client timestamp is stored with the server clock and still
+    /// behaves monotonically (compatible with older clients that omit updated_at).
+    #[tokio::test]
+    async fn missing_updated_at_uses_server_now() {
+        let (engine, id, dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        save_progress(State(engine.clone()), context_with_device(&dirs.state),
+            Payload(json!({ "id": id, "position": 0, "seconds": 42.0, "duration": 100.0 }))).await;
+        assert_eq!(watched_seconds(&engine, &id).await, Some(42.0));
+        let updated: i64 = engine.db.lock().unwrap()
+            .query_row("SELECT updated_at FROM device_progress WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
+        assert!(updated > 0, "a missing updated_at falls back to the server clock");
+    }
+
+    /// Two devices keep their own positions; the shared resume point is the most
+    /// recently updated one.
+    #[tokio::test]
+    async fn two_devices_effective_is_newest() {
+        let (engine, id, dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        save_progress(State(engine.clone()), context_with_device(&dirs.state),
+            Payload(json!({ "id": id, "position": 0, "seconds": 100.0, "duration": 1000.0, "updated_at": 100 }))).await;
+        save_progress(State(engine.clone()), context_with_device(&dirs.state),
+            Payload(json!({ "id": id, "position": 0, "seconds": 200.0, "duration": 1000.0, "updated_at": 200 }))).await;
+        let count: i64 = engine.db.lock().unwrap()
+            .query_row("SELECT count(*) FROM device_progress WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2, "each device stores its own row");
+        assert_eq!(watched_seconds(&engine, &id).await, Some(200.0), "newest across devices wins");
     }
 }
 
