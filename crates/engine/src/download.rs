@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const NAME_SUFFIX: &str = "[%(extractor_key).30s-%(id).32s].%(ext)s";
@@ -279,8 +279,11 @@ pub fn ytdlp_below_min(line: &str) -> bool {
 /// after the `--` separator. No dangerous option is ever added (see
 /// [`DANGEROUS_FLAGS`]); `--print-to-file`/`before_dl` plus the ready marker are
 /// included only for the first attempt (`before_marker`).
-fn download_argv(directory: &Path, template: &str, audio: bool, before_marker: Option<&Path>, url: &str) -> Vec<OsString> {
+fn download_argv(directory: &Path, template: &str, audio: bool, before_marker: Option<&Path>, proxy: &str, url: &str) -> Vec<OsString> {
     let mut args = options(directory, template);
+    // Route every yt-dlp request — including each redirect hop — through the local
+    // filtering proxy, which address-checks every destination (see proxy.rs).
+    args.extend(["--proxy", proxy].map(OsString::from));
     args.extend(format_flags(audio).into_iter().map(OsString::from));
     if let Some(marker) = before_marker {
         args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
@@ -303,7 +306,7 @@ fn needs_browser(lines: &[String]) -> bool {
 /// video before starting, the browser detector looks for the player's media URL.
 /// `name` (from [`chosen_name`]) replaces the video title in the file name.
 /// `audio` requests an audio-only download (m4a); see [`format_flags`].
-pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, control: &Control, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> bool {
+pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, proxy_policy: Arc<crate::proxy::Policy>, control: &Control, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> bool {
     if let Some(tool) = tools.missing() {
         on_line(&format!("ERROR: 缺少 {tool}"));
         diag.missing_tool(tool);
@@ -322,9 +325,18 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     if std::fs::create_dir_all(directory).is_err() {
         return false;
     }
+    // Start the filtering egress proxy and route yt-dlp through it. If it cannot
+    // start, the download fails rather than connecting directly (no un-filtered
+    // path); yt-dlp is always given `--proxy`, so it has no way around it.
+    let Some(proxy) = crate::proxy::Proxy::start_with(proxy_policy) else {
+        on_line("ERROR: 無法啟動安全下載代理");
+        diag.fixed("  無法啟動安全下載代理");
+        return false;
+    };
+    let proxy_url = proxy.url();
     let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
     let _ = std::fs::write(&marker, b"");
-    let args = download_argv(directory, &named(name, NAME_SUFFIX), audio, Some(&marker), url);
+    let args = download_argv(directory, &named(name, NAME_SUFFIX), audio, Some(&marker), &proxy_url, url);
     let mut seen = Vec::new();
     let (success, _) = step(tools, &ytdlp, &args, control, true, diag, &mut |line| {
         seen.push(line.to_string());
@@ -356,7 +368,7 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     // Different players often share manifest names such as index.m3u8.
     let digest = hex::encode(Sha256::digest(url.as_bytes()));
     let template = named(name, &format!("[browser-{}].%(ext)s", &digest[..16]));
-    let args = download_argv(directory, &template, audio, None, media);
+    let args = download_argv(directory, &template, audio, None, &proxy_url, media);
     step(tools, &ytdlp, &args, control, true, diag, on_line).0
 }
 
@@ -577,7 +589,9 @@ mod tests {
         let out = dir.join("out");
         let control = Control::default();
         let mut diag = Diagnostics::new();
-        let ok = download(&tools, &url, Some("clip"), &out, true, &control, &mut diag, &mut |_| {});
+        // The origin is served over loopback, so the test proxy must allow loopback.
+        let policy = Arc::new(crate::proxy::Policy::allowing_loopback());
+        let ok = download(&tools, &url, Some("clip"), &out, true, policy, &control, &mut diag, &mut |_| {});
         assert!(ok, "audio-only download of a muxed source should succeed");
         let produced: Vec<_> = std::fs::read_dir(&out)
             .unwrap()
@@ -588,6 +602,92 @@ mod tests {
             produced.iter().any(|name| name.ends_with(".m4a")),
             "expected an extracted .m4a, found {produced:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// If the filtering proxy is unreachable, yt-dlp must fail rather than fall back
+    /// to a direct connection — otherwise a down/crashed proxy would silently bypass
+    /// the SSRF filter. The origin is served over loopback (so it *is* directly
+    /// reachable): yt-dlp is pointed at a dead proxy port, and the download must
+    /// fail with no file produced. A bypass would instead fetch the loopback origin
+    /// and succeed. Gated on local ffmpeg/ffprobe/yt-dlp; served over loopback.
+    #[test]
+    fn a_down_proxy_makes_the_download_fail_instead_of_connecting_directly() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let tools = Tools::detect(None, None);
+        if tools.missing().is_some() {
+            eprintln!("skipping: ffmpeg/ffprobe/yt-dlp not installed");
+            return;
+        }
+        let Some(ffmpeg) = tools.find("ffmpeg") else {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        };
+        let Some(ytdlp) = tools.ytdlp() else {
+            eprintln!("skipping: yt-dlp not found");
+            return;
+        };
+        if tool_version(&ytdlp).is_some_and(|v| ytdlp_below_min(&v)) {
+            eprintln!("skipping: installed yt-dlp is older than the enforced minimum {MIN_YTDLP:?}");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("reelden-downproxy-{}", video_core::devices::token(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("clip.mp4");
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15:duration=1",
+                   "-c:v", "libx264"])
+            .arg(&clip)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(made && clip.is_file(), "ffmpeg should produce a test clip");
+        let bytes = std::fs::read(&clip).unwrap();
+
+        // A loopback origin that would serve a real video/mp4 — so a bypassing
+        // yt-dlp would succeed. The test asserts it does not.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = [0u8; 2048];
+                let _ = stream.read(&mut head);
+                let is_head = head.starts_with(b"HEAD");
+                let header = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                if stream.write_all(header.as_bytes()).is_ok() && !is_head {
+                    let _ = stream.write_all(&bytes);
+                }
+            }
+        });
+
+        // A proxy port with nothing listening: bind then drop, so connecting to it
+        // is refused (the proxy is "down").
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let dead_proxy = format!("http://127.0.0.1:{dead_port}");
+
+        let url = format!("http://127.0.0.1:{origin_port}/clip.mp4");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let args = download_argv(&out, &named(Some("clip"), NAME_SUFFIX), false, None, &dead_proxy, &url);
+        let control = Control::default();
+        let mut diag = Diagnostics::new();
+        let (success, _) = step(&tools, &ytdlp, &args, &control, true, &mut diag, &mut |_| {});
+        assert!(!success, "a download through a down proxy must fail, not connect directly");
+        let produced: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(produced.is_empty(), "a down proxy must leave no downloaded file (no direct bypass), found {produced:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -618,7 +718,11 @@ mod tests {
         let dir = Path::new("/tmp/reelden-argv-out");
         let marker = Path::new("/tmp/reelden-argv-marker");
         let template = named(Some(&name), NAME_SUFFIX);
-        let args = download_argv(dir, &template, false, Some(marker), url);
+        let args = download_argv(dir, &template, false, Some(marker), "http://127.0.0.1:9", url);
+
+        // yt-dlp is routed through the local filtering proxy.
+        let proxy = args.iter().position(|a| a == "--proxy").expect("--proxy present");
+        assert_eq!(args[proxy + 1].to_string_lossy(), "http://127.0.0.1:9");
 
         // No element is a dangerous option, in exact or `--flag=value` form.
         for arg in &args {
@@ -649,7 +753,7 @@ mod tests {
     fn browser_fallback_argv_passes_media_url_positionally() {
         // The browser-fallback media URL is likewise only ever positional after --.
         let media = "https://93.184.216.34/index.m3u8";
-        let args = download_argv(Path::new("/tmp/o"), &named(None, "[browser-abcd].%(ext)s"), false, None, media);
+        let args = download_argv(Path::new("/tmp/o"), &named(None, "[browser-abcd].%(ext)s"), false, None, "http://127.0.0.1:9", media);
         // No ready marker / before_dl on the fallback run.
         assert!(!args.iter().any(|a| a == "--print-to-file"), "fallback run omits before_dl");
         let sep = args.iter().position(|a| a == "--").expect("a -- separator");
