@@ -1,0 +1,122 @@
+// Offline downloads — the catalog store.
+//
+// Owns the on-disk index (a JSON catalog) and the saved files, plus all
+// add/remove/update/space bookkeeping. Pure of any URLSession so it is fully
+// unit-testable against a throwaway directory. Gated by OFFLINE_DOWNLOADS, so it
+// is absent from the default build.
+#if OFFLINE_DOWNLOADS
+
+import Foundation
+
+enum OfflineError: Error, Equatable {
+    /// Not enough free space (after leaving the safety margin) to start.
+    case insufficientSpace
+    /// This video is already downloaded or downloading.
+    case alreadyExists
+}
+
+/// The offline catalog and files. Files live under a per-host subdirectory so two
+/// paired computers with the same job id never collide on disk.
+final class OfflineStore {
+    private(set) var items: [OfflineItem] = []
+    private let root: URL
+    private let fileManager: FileManager
+    /// Free space (bytes) on the volume, injectable so the space guard is testable
+    /// without depending on the real disk. Task 4 wires the real provider.
+    var freeSpaceProvider: () -> Int64
+
+    init(root: URL, fileManager: FileManager = .default, freeSpaceProvider: (() -> Int64)? = nil) {
+        self.root = root
+        self.fileManager = fileManager
+        self.freeSpaceProvider = freeSpaceProvider ?? { .max }
+        ensureRoot()
+        load()
+    }
+
+    func catalogURL() -> URL { root.appendingPathComponent("catalog.json") }
+
+    func fileURL(for item: OfflineItem) -> URL {
+        root.appendingPathComponent(Self.originDir(item.origin), isDirectory: true)
+            .appendingPathComponent(item.fileName)
+    }
+
+    func load() {
+        guard let data = try? Data(contentsOf: catalogURL()),
+              let catalog = try? JSONDecoder().decode(OfflineCatalog.self, from: data) else {
+            items = []
+            return
+        }
+        items = catalog.items
+    }
+
+    /// Adds a queued item. Throws `.alreadyExists` for a duplicate and
+    /// `.insufficientSpace` when the expected size won't fit (Task 4 feeds a real
+    /// free-space provider; the default provider never blocks).
+    @discardableResult
+    func enqueue(_ video: Video, origin: String, etag: String?, expectedBytes: Int64?) throws -> OfflineItem {
+        let id = OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position)
+        if items.contains(where: { $0.id == id }) { throw OfflineError.alreadyExists }
+        guard OfflinePolicy.hasEnoughSpace(requiredBytes: expectedBytes, freeBytes: freeSpaceProvider()) else {
+            throw OfflineError.insufficientSpace
+        }
+        let ext = (video.file as NSString).pathExtension
+        let item = OfflineItem(
+            origin: origin, jobId: video.job.id, position: video.position,
+            title: video.title, folder: video.folder, etag: etag, expectedBytes: expectedBytes,
+            state: .queued, fileName: OfflineItem.fileName(jobId: video.job.id, position: video.position, ext: ext))
+        try? fileManager.createDirectory(at: fileURL(for: item).deletingLastPathComponent(), withIntermediateDirectories: true)
+        items.append(item)
+        persist()
+        return item
+    }
+
+    func update(_ id: String, _ state: OfflineState) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].state = state
+        persist()
+    }
+
+    func remove(_ id: String) throws {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let url = fileURL(for: items[index])
+        if fileManager.fileExists(atPath: url.path) {
+            try fileManager.removeItem(at: url)
+        }
+        items.remove(at: index)
+        persist()
+    }
+
+    /// Bytes currently occupied by the saved files (not the catalog).
+    func totalBytesOnDisk() -> Int64 {
+        items.reduce(0) { sum, item in
+            let attrs = try? fileManager.attributesOfItem(atPath: fileURL(for: item).path)
+            return sum + ((attrs?[.size] as? NSNumber)?.int64Value ?? 0)
+        }
+    }
+
+    private func persist() {
+        guard let data = try? JSONEncoder().encode(OfflineCatalog(items: items)) else { return }
+        try? data.write(to: catalogURL(), options: .atomic)
+    }
+
+    private func ensureRoot() {
+        try? fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        var url = root
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
+    /// A stable, path-safe directory name for a host origin (FNV-1a, so it is the
+    /// same across launches — unlike Swift's randomized `hashValue`).
+    static func originDir(_ origin: String) -> String {
+        var hash: UInt64 = 1469598103934665603  // FNV-1a 64-bit offset basis
+        for byte in origin.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return String(hash, radix: 16)
+    }
+}
+
+#endif

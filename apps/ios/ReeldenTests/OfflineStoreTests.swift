@@ -60,6 +60,82 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertFalse(safe.contains(".."))
         XCTAssertTrue(safe.hasSuffix(".mp4"))  // empty ext falls back to mp4
     }
+
+    // MARK: Store persistence & mutations (Task 3)
+
+    /// A throwaway directory, deleted in tearDown; never the real sandbox.
+    private var roots: [URL] = []
+    private func tempRoot() -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reelden-offline-test-\(UUID().uuidString)", isDirectory: true)
+        roots.append(url)
+        return url
+    }
+
+    override func tearDown() {
+        for root in roots { try? FileManager.default.removeItem(at: root) }
+        roots = []
+        super.tearDown()
+    }
+
+    /// A finished single-file video for a given host.
+    private func sampleVideo(id: String = "j1", file: String = "clip.mp4", folder: String = "f") -> Video {
+        let job = Job(id: id, title: "片名", host: "h", status: "done", error: nil,
+                      files: [file], folder: folder, progress: nil, variants: nil, watched: nil)
+        return Video(job: job, position: 0)
+    }
+
+    func testEnqueuePersistsAndReloads() throws {
+        let root = tempRoot()
+        let origin = "https://a.example"
+        let store = OfflineStore(root: root)
+        let item = try store.enqueue(sampleVideo(), origin: origin, etag: "\"e\"", expectedBytes: 123)
+        XCTAssertEqual(item.state, .queued)
+
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.items.count, 1)
+        XCTAssertEqual(reloaded.items.first?.id, OfflineItem.makeID(origin: origin, jobId: "j1", position: 0))
+        XCTAssertEqual(reloaded.items.first?.expectedBytes, 123)
+    }
+
+    func testEnqueueRejectsDuplicate() throws {
+        let store = OfflineStore(root: tempRoot())
+        _ = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        XCTAssertThrowsError(try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: nil)) {
+            XCTAssertEqual($0 as? OfflineError, .alreadyExists)
+        }
+        XCTAssertEqual(store.items.count, 1)
+    }
+
+    func testRemoveDeletesFileAndEntry() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        let fileURL = store.fileURL(for: item)
+        try "data".data(using: .utf8)!.write(to: fileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        try store.remove(item.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        XCTAssertTrue(store.items.isEmpty)
+    }
+
+    func testUpdateStateTransitionsPersist() throws {
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        store.update(item.id, .downloading(received: 5, total: 10))
+        store.update(item.id, .completed(bytes: 10))
+
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.items.first?.state, .completed(bytes: 10))
+    }
+
+    func testRootIsExcludedFromBackup() throws {
+        let root = tempRoot()
+        _ = OfflineStore(root: root)
+        let values = try root.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+    }
 }
 
 #endif
