@@ -4,7 +4,7 @@
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -44,12 +44,21 @@ pub enum Status {
 pub struct Handle {
     stop: Arc<(AtomicBool, Notify)>,
     status: Arc<Mutex<Status>>,
+    /// Full-window bytes currently reserved across active streams (shared with the
+    /// session); exposed for the benchmark to confirm the budget cap holds.
+    reserved: Arc<AtomicUsize>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Handle {
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
+    }
+
+    /// Full-window budget (bytes) reserved by active streams right now. Never
+    /// exceeds [`frame::WINDOW_BUDGET`]; streams past it use [`frame::MIN_WINDOW`].
+    pub fn reserved_window(&self) -> usize {
+        self.reserved.load(Ordering::Relaxed)
     }
 }
 
@@ -66,25 +75,27 @@ impl Drop for Handle {
 pub fn spawn(config: Config) -> Handle {
     let stop = Arc::new((AtomicBool::new(false), Notify::new()));
     let status = Arc::new(Mutex::new(Status::Connecting));
-    let (thread_stop, thread_status) = (stop.clone(), status.clone());
+    let reserved = Arc::new(AtomicUsize::new(0));
+    let (thread_stop, thread_status, thread_reserved) = (stop.clone(), status.clone(), reserved.clone());
     let thread = std::thread::Builder::new().name("video-relay".into()).spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
         let Ok(runtime) = runtime else {
             *thread_status.lock().unwrap() = Status::Offline("runtime".into());
             return;
         };
-        runtime.block_on(keep_connected(config, thread_stop, thread_status));
+        runtime.block_on(keep_connected(config, thread_stop, thread_status, thread_reserved));
     }).expect("relay thread");
-    Handle { stop, status, thread: Some(thread) }
+    Handle { stop, status, reserved, thread: Some(thread) }
 }
 
-async fn keep_connected(config: Config, stop: Arc<(AtomicBool, Notify)>, status: Arc<Mutex<Status>>) {
+async fn keep_connected(config: Config, stop: Arc<(AtomicBool, Notify)>, status: Arc<Mutex<Status>>,
+                        reserved: Arc<AtomicUsize>) {
     let mut delay = 1;
     while !stop.0.load(Ordering::SeqCst) {
         *status.lock().unwrap() = Status::Connecting;
         let stopped = stop.1.notified();
         let result = tokio::select! {
-            result = session(&config, &status) => result,
+            result = session(&config, &status, &reserved) => result,
             _ = stopped => return,
         };
         if let Err(detail) = result {
@@ -109,7 +120,7 @@ enum Local {
 
 type Streams = Arc<Mutex<HashMap<u32, Local>>>;
 
-async fn session(config: &Config, status: &Mutex<Status>) -> Result<(), String> {
+async fn session(config: &Config, status: &Mutex<Status>, reserved: &Arc<AtomicUsize>) -> Result<(), String> {
     let url = config.server.trim_end_matches('/').replacen("https://", "wss://", 1).replacen("http://", "ws://", 1);
     let mut request = format!("{url}{}", frame::TUNNEL_PATH).into_client_request().map_err(|_| "relay_url_invalid")?;
     let auth = HeaderValue::from_str(&format!("Bearer {}", config.secret)).map_err(|_| "relay_secret_invalid")?;
@@ -183,9 +194,16 @@ async fn session(config: &Config, status: &Mutex<Status>) -> Result<(), String> 
             }
             frame::END => {
                 if let Some(Local::Receiving(head, body)) = map.remove(&stream) {
-                    let credit = Arc::new(Semaphore::new(config.window.unwrap_or(frame::WINDOW_SIZE as usize)));
+                    // A test override pins the window; otherwise draw a full window
+                    // from the shared budget, falling back to the small one past it.
+                    // Only full windows are charged, so the reserved total (and the
+                    // relay's full-window buffering) never exceeds WINDOW_BUDGET.
+                    let window = config.window.unwrap_or_else(|| frame::window_for(reserved.load(Ordering::Relaxed)));
+                    let reservation = (config.window.is_none() && window == frame::WINDOW_SIZE as usize)
+                        .then(|| WindowReservation::reserve(reserved.clone(), window));
+                    let credit = Arc::new(Semaphore::new(window));
                     let task = tokio::spawn(forward(client.clone(), config.local_port, stream, head, body,
-                        credit.clone(), out.clone(), streams.clone()));
+                        credit.clone(), out.clone(), streams.clone(), reservation));
                     map.insert(stream, Local::Running(credit, task.abort_handle()));
                 }
             }
@@ -212,9 +230,30 @@ async fn session(config: &Config, status: &Mutex<Status>) -> Result<(), String> 
     result
 }
 
+/// Releases a stream's full-window budget reservation when dropped — on normal
+/// completion of `forward` or when its task is aborted (RESET or shutdown).
+struct WindowReservation {
+    reserved: Arc<AtomicUsize>,
+    amount: usize,
+}
+
+impl WindowReservation {
+    fn reserve(reserved: Arc<AtomicUsize>, amount: usize) -> Self {
+        reserved.fetch_add(amount, Ordering::Relaxed);
+        Self { reserved, amount }
+    }
+}
+
+impl Drop for WindowReservation {
+    fn drop(&mut self) {
+        self.reserved.fetch_sub(self.amount, Ordering::Relaxed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward(client: reqwest::Client, port: u16, stream: u32, head: RequestHead, body: Vec<u8>,
-                 credit: Arc<Semaphore>, out: mpsc::UnboundedSender<Message>, streams: Streams) {
+                 credit: Arc<Semaphore>, out: mpsc::UnboundedSender<Message>, streams: Streams,
+                 _reservation: Option<WindowReservation>) {
     let send = |kind: u8, payload: &[u8]| {
         let _ = out.send(Message::Binary(frame::encode(stream, kind, payload).into()));
     };

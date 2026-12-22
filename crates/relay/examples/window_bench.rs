@@ -43,6 +43,11 @@ async fn main() {
     let window_mib = env_usize("WINDOW_MIB", 1);
     let rtt_ms = env_usize("RTT_MS", 100) as u64;
     let size_mib = env_usize("SIZE_MIB", 16);
+    // STREAMS>1 switches to the budget-cap demo: that many concurrent streams on
+    // the real (unpinned) window path, reporting the peak reserved full-window
+    // budget. STREAMS=1 is the single-stream throughput sweep (window pinned by
+    // WINDOW_MIB).
+    let streams_n = env_usize("STREAMS", 1);
     let window = window_mib * 1024 * 1024;
     let size = size_mib * 1024 * 1024;
     // One-way delay each direction; credit round-trip is therefore ~RTT.
@@ -97,14 +102,15 @@ async fn main() {
         }
     });
 
-    // 4) Host client, pointed at the pipe, with the window under test.
+    // 4) Host client, pointed at the pipe. The cap demo uses the real window path
+    //    (window: None); the throughput sweep pins the window.
     let handle = video_relay::client::spawn(video_relay::client::Config {
         server: format!("http://127.0.0.1:{pipe_port}"),
         secret: secret.clone(),
         access: None,
         license: None,
         local_port: engine_port,
-        window: Some(window),
+        window: if streams_n > 1 { None } else { Some(window) },
     });
     // Wait until the tunnel registers (its handshake crosses the latency pipe).
     let online = Instant::now();
@@ -119,32 +125,74 @@ async fn main() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // 5) Phone: GET the relay on loopback, carrying the host subdomain as the
-    //    Host header (hyper keeps a user-set Host), which routes to our tunnel.
-    let client = reqwest::Client::builder().build().unwrap();
-    let start = Instant::now();
-    let mut response = client
-        .get(format!("http://127.0.0.1:{relay_port}/stream/x/0"))
-        .header(reqwest::header::HOST, format!("{id}.{domain}"))
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success(), "relay returned {}", response.status());
-    let mut ttfb = None;
-    let mut got = 0usize;
-    while let Some(chunk) = response.chunk().await.unwrap() {
-        if ttfb.is_none() {
-            ttfb = Some(start.elapsed());
+    let get = |path: String| {
+        let url = format!("http://127.0.0.1:{relay_port}/stream/{path}");
+        let host = format!("{id}.{domain}");
+        async move {
+            // Phone GETs the relay on loopback, carrying the host subdomain as the
+            // Host header (hyper keeps a user-set Host), which routes to our tunnel.
+            let client = reqwest::Client::builder().build().unwrap();
+            let start = Instant::now();
+            let mut response = client.get(url).header(reqwest::header::HOST, host).send().await.unwrap();
+            assert!(response.status().is_success(), "relay returned {}", response.status());
+            let mut ttfb = None;
+            let mut got = 0usize;
+            while let Some(chunk) = response.chunk().await.unwrap() {
+                if ttfb.is_none() {
+                    ttfb = Some(start.elapsed());
+                }
+                got += chunk.len();
+            }
+            (ttfb.unwrap_or(start.elapsed()), start.elapsed(), got)
         }
-        got += chunk.len();
-    }
-    let total = start.elapsed();
-    drop(handle);
+    };
 
+    if streams_n > 1 {
+        // Cap demo: open STREAMS concurrent streams and sample the reserved
+        // full-window budget while they are in flight. We care about the peak
+        // reservation, not that every stream completes, so per-stream read errors
+        // under heavy concurrency are tolerated and counted.
+        let relay_port_c = relay_port;
+        let id_c = id.clone();
+        let domain_c = domain.clone();
+        let tasks: Vec<_> = (0..streams_n).map(|i| {
+            let (id, domain) = (id_c.clone(), domain_c.clone());
+            tokio::spawn(async move {
+                let client = reqwest::Client::builder().build().unwrap();
+                let resp = client.get(format!("http://127.0.0.1:{relay_port_c}/stream/x/{i}"))
+                    .header(reqwest::header::HOST, format!("{id}.{domain}")).send().await;
+                let Ok(mut resp) = resp else { return false };
+                if !resp.status().is_success() { return false }
+                while let Ok(Some(_)) = resp.chunk().await { }
+                true
+            })
+        }).collect();
+        let mut peak = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !tasks.iter().all(|t| t.is_finished()) && Instant::now() < deadline {
+            peak = peak.max(handle.reserved_window());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let mut ok = 0;
+        for task in tasks {
+            if task.await.unwrap_or(false) { ok += 1; }
+        }
+        let mib = 1024 * 1024;
+        let budget = video_relay::frame::WINDOW_BUDGET;
+        let full = video_relay::frame::WINDOW_SIZE as usize;
+        println!("streams={streams_n} ok={ok} rtt_ms={rtt_ms} size_mib={size_mib} \
+            peak_reserved_mib={} budget_mib={} full_windows={} cap_ok={}",
+            peak / mib, budget / mib, peak / full, peak <= budget);
+        drop(handle);
+        return;
+    }
+
+    let (ttfb, total, got) = get("x/0".into()).await;
+    drop(handle);
     let mbps = (got as f64 * 8.0) / (total.as_secs_f64() * 1_000_000.0);
     println!("window_mib={window_mib} rtt_ms={rtt_ms} size_mib={size_mib} bytes={got} \
         ttfb_ms={:.0} total_ms={:.0} mbps={mbps:.1}",
-        ttfb.unwrap_or(total).as_secs_f64() * 1000.0, total.as_secs_f64() * 1000.0);
+        ttfb.as_secs_f64() * 1000.0, total.as_secs_f64() * 1000.0);
     assert_eq!(got, size, "short read");
 }
 

@@ -18,11 +18,34 @@ pub const WINDOW: u8 = 5;
 /// credits one byte per byte the phone consumes, so steady-state throughput is
 /// bounded by `WINDOW_SIZE / RTT`; a small window throttles playback on
 /// high-latency relay links. This also bounds buffering: the relay holds up to
-/// `WINDOW_SIZE` unconsumed bytes per stream, so the per-host worst case is
-/// `WINDOW_SIZE * MAX_STREAMS`. 4 MiB quadruples throughput over the original
-/// 1 MiB (measured: ~53→211 Mbps at 150 ms RTT; see examples/window_bench.rs)
-/// while keeping that worst case at ~1 GiB.
+/// `WINDOW_SIZE` unconsumed bytes per stream. 4 MiB quadruples throughput over
+/// the original 1 MiB (measured: ~53→211 Mbps at 150 ms RTT; see
+/// examples/window_bench.rs). To stop many concurrent streams from multiplying
+/// that into gigabytes, full windows are drawn from a shared [`WINDOW_BUDGET`];
+/// once it is spent, further streams fall back to [`MIN_WINDOW`].
 pub const WINDOW_SIZE: u32 = 4 * 1024 * 1024;
+/// Fallback per-stream window once the full-window budget is spent. Equal to the
+/// original pre-4-MiB window, so a stream that misses out is no worse off than
+/// before this change.
+pub const MIN_WINDOW: u32 = 1024 * 1024;
+/// Ceiling on the full-size (`WINDOW_SIZE`) windows a single host's streams may
+/// hold at once. With one 4 MiB window costing memory on the relay, this caps
+/// the full-window buffering per host at 256 MiB regardless of stream count;
+/// streams past the budget use `MIN_WINDOW`.
+pub const WINDOW_BUDGET: usize = 256 * 1024 * 1024;
+
+/// The window (bytes) a new stream should get, given how many bytes of
+/// full-window budget are already reserved by other active streams: the full
+/// [`WINDOW_SIZE`] while it still fits inside [`WINDOW_BUDGET`], otherwise the
+/// smaller [`MIN_WINDOW`]. Keeps full-window reservations from exceeding the
+/// budget no matter how many streams are open.
+pub fn window_for(reserved: usize) -> usize {
+    if reserved + WINDOW_SIZE as usize <= WINDOW_BUDGET {
+        WINDOW_SIZE as usize
+    } else {
+        MIN_WINDOW as usize
+    }
+}
 /// Largest DATA payload.
 pub const CHUNK: usize = 64 * 1024;
 /// Largest request body forwarded to a host (the engine accepts 64 KB).
@@ -111,5 +134,31 @@ mod tests {
         assert_eq!(public_origin("https://relay.example.com/", &secret).unwrap(),
             format!("https://{}.relay.example.com", host_id(&secret)));
         assert_eq!(relay_domain("https://a/b"), None);
+    }
+
+    #[test]
+    fn window_budget_caps_full_windows() {
+        let full = WINDOW_SIZE as usize;
+        let min = MIN_WINDOW as usize;
+        // Full window while it fits in the budget.
+        assert_eq!(window_for(0), full);
+        assert_eq!(window_for(WINDOW_BUDGET - full), full); // exactly the last full slot
+        // One byte past room for a full window: fall back to the small window.
+        assert_eq!(window_for(WINDOW_BUDGET - full + 1), min);
+        assert_eq!(window_for(WINDOW_BUDGET), min);
+        assert_eq!(window_for(WINDOW_BUDGET * 2), min);
+        // Reserving only full windows never exceeds the budget: walking the grant
+        // sequence, the reserved total tops out at WINDOW_BUDGET.
+        let mut reserved = 0usize;
+        let mut full_streams = 0;
+        for _ in 0..1000 {
+            let w = window_for(reserved);
+            if w == full {
+                reserved += full;
+                full_streams += 1;
+            }
+        }
+        assert!(reserved <= WINDOW_BUDGET, "full-window reservations exceeded the budget: {reserved}");
+        assert_eq!(full_streams, WINDOW_BUDGET / full, "budget should admit exactly that many full windows");
     }
 }
