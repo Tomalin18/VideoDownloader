@@ -403,6 +403,16 @@ impl Engine {
                     job_id TEXT NOT NULL, position INTEGER NOT NULL, variant TEXT, startup_ms INTEGER,
                     stalls INTEGER NOT NULL, stall_ms INTEGER NOT NULL, network TEXT, created_at INTEGER NOT NULL
                  );
+                 CREATE TABLE IF NOT EXISTS chapters (
+                    job_id TEXT NOT NULL, position INTEGER NOT NULL, idx INTEGER NOT NULL,
+                    start_seconds REAL NOT NULL, end_seconds REAL NOT NULL,
+                    title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL,
+                    PRIMARY KEY(job_id, position, idx)
+                 );
+                 CREATE TABLE IF NOT EXISTS chapter_scans (
+                    job_id TEXT NOT NULL, position INTEGER NOT NULL, scanned_at INTEGER NOT NULL,
+                    PRIMARY KEY(job_id, position)
+                 );
                  CREATE TABLE IF NOT EXISTS bookmarks (
                     id TEXT PRIMARY KEY, job_id TEXT NOT NULL, position INTEGER NOT NULL,
                     seconds REAL NOT NULL, note TEXT NOT NULL DEFAULT '',
@@ -457,6 +467,21 @@ impl Engine {
 
     fn unfiled(&self) -> String {
         self.layout.unfiled()
+    }
+
+    /// Whether the owner has turned on labelling known in-video segments as
+    /// skippable chapters (stored in `meta`; off by default). Read before each
+    /// download to decide whether the fixed marking flags are passed to yt-dlp.
+    pub(crate) fn sponsorblock_enabled(&self) -> bool {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM meta WHERE key='sponsorblock'", [], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
     }
 
     /// Plain-language failure text for a stored error code, from the bundled
@@ -543,6 +568,7 @@ impl Engine {
                         }
                     }
                     if !self.stopping.load(Ordering::SeqCst) {
+                        self.scan_chapters(&job_id, position, &found.path);
                         self.prepared.lock().unwrap().insert(key);
                     }
                 }
@@ -554,6 +580,44 @@ impl Engine {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
+    }
+
+    /// Reads a finished file's chapters once and stores them. The scan is gated by
+    /// a per-file row in `chapter_scans` (written even when a file has no chapters),
+    /// so it runs at most once per file and never blocks the loop by re-probing.
+    /// ffprobe runs without the database lock held.
+    fn scan_chapters(&self, job_id: &str, position: usize, path: &Path) {
+        {
+            let db = self.db.lock().unwrap();
+            let done = db
+                .prepare("SELECT 1 FROM chapter_scans WHERE job_id=?1 AND position=?2")
+                .and_then(|mut s| s.exists(params![job_id, position as i64]))
+                .unwrap_or(false);
+            if done {
+                return;
+            }
+        }
+        let chapters = self.media.chapters(path);
+        let db = self.db.lock().unwrap();
+        let _ = (|| -> rusqlite::Result<()> {
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            for (idx, c) in chapters.iter().enumerate() {
+                db.execute(
+                    "INSERT OR REPLACE INTO chapters(job_id,position,idx,start_seconds,end_seconds,title,kind) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![job_id, position as i64, idx as i64, c.start, c.end, c.title, c.kind],
+                )?;
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO chapter_scans(job_id,position,scanned_at) VALUES(?1,?2,?3)",
+                params![job_id, position as i64, video_core::devices::now()],
+            )?;
+            db.execute_batch("COMMIT")
+        })()
+        .map_err(|e| {
+            let _ = db.execute_batch("ROLLBACK");
+            e
+        });
     }
 
     fn status(&self, db: &Connection, job_id: &str) -> Option<String> {
@@ -662,8 +726,9 @@ impl Engine {
                 let mut stored = diagnostics::MessageLog::new();
                 let mut withheld: usize = 0;
                 let mut files: Vec<String> = Vec::new();
+                let sponsorblock = self.sponsorblock_enabled();
                 let proxy_policy = std::sync::Arc::new(proxy::Policy::production());
-                let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, proxy_policy, &control, &mut diag, &mut |line| {
+                let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, sponsorblock, proxy_policy, &control, &mut diag, &mut |line| {
                     if let Some(current) = read_progress(line) {
                         self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
                     } else if let Some(path) = line.strip_prefix("已下載：") {

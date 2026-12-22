@@ -69,6 +69,8 @@ pub fn router(engine: Shared) -> Router {
         .route("/manifest.webmanifest", get(manifest))
         .route("/thumb/{job_id}/{position}", get(thumbnail))
         .route("/api/progress", post(save_progress))
+        .route("/api/settings", get(get_settings).post(set_settings))
+        .route("/api/chapters/{job_id}/{position}", get(list_chapters))
         .route("/api/bookmarks/{job_id}/{position}", get(list_bookmarks).post(add_bookmark))
         .route("/api/bookmark/{bookmark_id}/{action}", post(change_bookmark))
         .route("/api/origins", get(origins))
@@ -778,6 +780,47 @@ async fn save_progress(State(engine): State<Shared>, Payload(payload): Payload) 
         );
     }
     Json(json!({ "ok": true })).into_response()
+}
+
+/// Host-wide player settings readable by any paired device. Currently just
+/// whether downloads label skippable in-video segments as chapters.
+async fn get_settings(State(engine): State<Shared>) -> Response {
+    Json(json!({ "sponsorblock": engine.sponsorblock_enabled() })).into_response()
+}
+
+/// Updates host-wide settings (owner only). Only `sponsorblock` (a boolean) is
+/// accepted; it toggles whether new downloads mark skippable segments.
+async fn set_settings(State(engine): State<Shared>, Extension(context): Extension<Context>, Payload(payload): Payload) -> Response {
+    if let Err(response) = owner(&context) {
+        return response;
+    }
+    let Some(enabled) = payload["sponsorblock"].as_bool() else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let db = engine.db.lock().unwrap();
+    let _ = db.execute(
+        "INSERT INTO meta(key,value) VALUES('sponsorblock',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![if enabled { "1" } else { "0" }],
+    );
+    Json(json!({ "ok": true, "sponsorblock": enabled })).into_response()
+}
+
+/// Chapters of one finished file (native chapters and any skippable segments),
+/// earliest first. `kind` is "chapter" or "skip"; a skip chapter has no title.
+async fn list_chapters(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>) -> Response {
+    let Ok(position) = position.parse::<i64>() else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let db = engine.db.lock().unwrap();
+    let mut statement = db
+        .prepare("SELECT start_seconds,end_seconds,title,kind FROM chapters WHERE job_id=?1 AND position=?2 ORDER BY start_seconds")
+        .unwrap();
+    let rows = statement.query_map(params![job_id, position], |r| {
+        Ok(json!({ "start": r.get::<_, f64>(0)?, "end": r.get::<_, f64>(1)?,
+                   "title": r.get::<_, String>(2)?, "kind": r.get::<_, String>(3)? }))
+    });
+    let chapters: Vec<Value> = rows.into_iter().flatten().flatten().collect();
+    Json(json!({ "chapters": chapters })).into_response()
 }
 
 /// Longest note kept for a bookmark (Unicode scalar values); longer notes are
@@ -1563,6 +1606,55 @@ mod tests {
             assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4", "{q}");
             assert_eq!(body_bytes(response).await, b"fake-m4a-bytes".to_vec(), "{q}");
         }
+    }
+
+    /// The sponsorblock setting defaults off, round-trips through the API, and
+    /// is reflected by the engine's own reader.
+    #[tokio::test]
+    async fn settings_roundtrip() {
+        let (engine, dirs) = fresh_engine();
+        let read = body_bytes(get_settings(State(engine.clone())).await).await;
+        let value: Value = serde_json::from_slice(&read).unwrap();
+        assert_eq!(value["sponsorblock"], json!(false), "default is off");
+
+        let set = set_settings(State(engine.clone()), context_with_device(&dirs.state),
+            Payload(json!({ "sponsorblock": true }))).await;
+        assert_eq!(set.status(), StatusCode::OK);
+        assert!(engine.sponsorblock_enabled(), "engine sees the setting after the write");
+        let read = body_bytes(get_settings(State(engine)).await).await;
+        let value: Value = serde_json::from_slice(&read).unwrap();
+        assert_eq!(value["sponsorblock"], json!(true));
+    }
+
+    /// Only an owner device may change host settings.
+    #[tokio::test]
+    async fn set_settings_requires_owner() {
+        let (engine, _dirs) = fresh_engine();
+        let response = set_settings(State(engine.clone()), context(),
+            Payload(json!({ "sponsorblock": true }))).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!engine.sponsorblock_enabled(), "a non-owner request changes nothing");
+    }
+
+    /// Chapters come back earliest-first; a skip chapter keeps its empty title.
+    #[tokio::test]
+    async fn list_chapters_sorted() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        {
+            let db = engine.db.lock().unwrap();
+            for (idx, start, end, title, kind) in [(1_i64, 10.0, 20.0, "", "skip"), (0, 0.0, 10.0, "Intro", "chapter")] {
+                db.execute("INSERT INTO chapters(job_id,position,idx,start_seconds,end_seconds,title,kind) VALUES(?1,0,?2,?3,?4,?5,?6)",
+                    params![id, idx, start, end, title, kind]).unwrap();
+            }
+        }
+        let body = body_bytes(list_chapters(State(engine), Params((id, "0".into()))).await).await;
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let chapters = value["chapters"].as_array().unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0]["start"], json!(0.0));
+        assert_eq!(chapters[0]["kind"], json!("chapter"));
+        assert_eq!(chapters[1]["kind"], json!("skip"));
+        assert_eq!(chapters[1]["title"], json!(""));
     }
 
     /// A bookmark added to a finished file comes back from the list endpoint with

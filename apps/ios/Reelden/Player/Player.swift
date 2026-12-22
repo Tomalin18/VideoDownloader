@@ -17,6 +17,9 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     private(set) var upNext: Video?
     private(set) var countdown = 0
     private(set) var failed = false
+    /// End time of the skippable segment the viewer is currently inside, when
+    /// auto-skip is off; nil otherwise. Drives the manual "skip" button.
+    private(set) var skipTarget: Double?
 
     let controller = PlayerController()
     private var pictureInPicture = false
@@ -30,6 +33,11 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     private var lastSaved: Double = 0
 
     private var overlay: UIView?
+    private var skipButton: UIView?
+    private var chapters: [Chapter] = []
+    private var skipObserver: Any?
+    /// Auto-skip skippable segments during playback (Settings; default off).
+    static let autoSkipKey = "autoSkipSegments"
     private var bookmarkButton: UIView?
     /// Artwork shown behind the controls for an audio item (the player is otherwise black).
     private var audioArtwork: UIHostingController<AudioStage>?
@@ -97,6 +105,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         item.externalMetadata = [title, album]
         player.replaceCurrentItem(with: item)
         observe(item)
+        chapters = []
+        loadChapters(for: video, into: item)
         // Audio has no picture and no PiP; show artwork behind the controls instead.
         controller.allowsPictureInPicturePlayback = !video.isAudio
         setAudioArtwork(video)
@@ -136,8 +146,27 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         guard controller.presentingViewController == nil, let top = Self.topController() else { return }
         controller.modalPresentationStyle = .fullScreen
         if overlay == nil { addOverlay() }
+        if skipButton == nil { addSkipButton() }
         if bookmarkButton == nil { addBookmarkButton() }
         top.present(controller, animated: true)
+    }
+
+    /// Adds the manual skip prompt, pinned above the control bar. It shows itself
+    /// only while inside a skippable segment (it observes `player.skipTarget`).
+    @MainActor
+    private func addSkipButton() {
+        let host = UIHostingController(rootView: SkipButton(player: self))
+        host.view.backgroundColor = .clear
+        host.sizingOptions = .intrinsicContentSize
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        controller.addChild(host)
+        controller.view.addSubview(host.view)
+        host.didMove(toParent: controller)
+        NSLayoutConstraint.activate([
+            host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            host.view.bottomAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.bottomAnchor, constant: -110),
+        ])
+        skipButton = host.view
     }
 
     /// A small always-visible button (top-leading) that opens the bookmarks list.
@@ -163,6 +192,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         player.pause()
         countdownTask?.cancel()
         upNext = nil
+        skipTarget = nil
         showOverlay(false)
         Task { await model?.refresh() }
     }
@@ -254,6 +284,51 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
                 }
             }
         }
+    }
+
+    // MARK: Chapters
+
+    /// Loads the video's chapters and starts the skip observer. Failures are
+    /// ignored (no skip prompt shown). Skippable segments drive both the optional
+    /// auto-skip and the manual "skip" button; their titles are never shown.
+    @MainActor
+    private func loadChapters(for video: Video, into item: AVPlayerItem) {
+        guard let api = model?.api else { return }
+        Task { @MainActor in
+            let loaded = (try? await api.chapters(video)) ?? []
+            // Still the same item? (The viewer may have moved on already.)
+            guard player.currentItem === item else { return }
+            chapters = loaded
+            observeSkips()
+        }
+    }
+
+    /// Watches playback: with auto-skip on, jumps past a skippable segment; with it
+    /// off, publishes `skipTarget` so the manual skip button can appear and hide.
+    @MainActor
+    private func observeSkips() {
+        if let skipObserver { player.removeTimeObserver(skipObserver) }
+        skipObserver = nil
+        skipTarget = nil
+        guard chapters.contains(where: { $0.isSkippable }) else { return }
+        skipObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1, preferredTimescale: 2), queue: .main) { [weak self] time in
+            guard let self else { return }
+            let target = autoSkipTarget(self.chapters, at: time.seconds)
+            if UserDefaults.standard.bool(forKey: Self.autoSkipKey) {
+                if let target { self.player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) }
+                self.skipTarget = nil
+            } else {
+                self.skipTarget = target
+            }
+        }
+    }
+
+    /// Skips the current skippable segment (manual "skip" button).
+    @MainActor
+    func skipCurrentSegment() {
+        guard let target = skipTarget else { return }
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
+        skipTarget = nil
     }
 
     private func saveNow() {
