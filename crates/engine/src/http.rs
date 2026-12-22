@@ -72,6 +72,7 @@ pub fn router(engine: Shared) -> Router {
         .route("/api/bookmarks/{job_id}/{position}", get(list_bookmarks).post(add_bookmark))
         .route("/api/bookmark/{bookmark_id}/{action}", post(change_bookmark))
         .route("/api/origins", get(origins))
+        .route("/api/lan", get(lan_descriptor))
         .route("/api/push", get(push_key).post(push_subscribe))
         .route("/api/push/unsubscribe", post(push_unsubscribe))
         .route("/sw.js", get(service_worker))
@@ -256,6 +257,20 @@ async fn index(State(engine): State<Shared>, Extension(context): Extension<Conte
 
 async fn labels(State(engine): State<Shared>) -> Response {
     Json(engine.locale.clone()).into_response()
+}
+
+/// LAN-first direct-access descriptor (PR-2c #49). Authenticated (not in the
+/// `public` allowlist), so only a paired device learns the pin, service type,
+/// port and the host's current private addresses — over the already-trusted
+/// (remote) channel, no re-pairing (design points b, c). Absent when LAN is off.
+async fn lan_descriptor(State(engine): State<Shared>) -> Response {
+    match &engine.lan {
+        Some(state) => {
+            let addresses = video_core::lan::private_interfaces();
+            Json(crate::lan::descriptor(&state.fingerprint, &state.name, state.port, &addresses)).into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "missing"),
+    }
 }
 
 async fn list_jobs(State(engine): State<Shared>) -> Response {
@@ -1239,6 +1254,8 @@ mod tests {
             extra_origins: Vec::new(),
             trusted_proxy: None,
             detector: None,
+            lan: false,
+            lan_port: 8443,
         };
         let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
         (engine, TempDirs { state, library })
@@ -1266,6 +1283,8 @@ mod tests {
             extra_origins: Vec::new(),
             trusted_proxy: Some("127.0.0.1".parse().unwrap()),
             detector: None,
+            lan: false,
+            lan_port: 8443,
         };
         let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
         let _dirs = TempDirs { state, library };
@@ -1299,6 +1318,88 @@ mod tests {
 
         // A non-pairing public endpoint is unaffected by the pairing limiter.
         assert!(admit(&engine, peer, &mut build("/api/labels")).is_ok(), "other endpoints are not pairing-rate-limited");
+    }
+
+    #[test]
+    fn lan_listener_host_and_origin_are_admitted_via_the_loopback_proxy() {
+        // Enabling LAN (PR-2c #49) must add the `.local` name and its origin to the
+        // allowlists and trust the loopback TLS-terminating reverse proxy, so a
+        // request it forwards (loopback peer, `x-forwarded-proto: https`) is
+        // admitted exactly like one through Tailscale Serve — without weakening the
+        // Host/Origin CSRF checks.
+        let tag = devices::token(8);
+        let state = std::env::temp_dir().join(format!("reelden-lan-admit-state-{tag}"));
+        let library = std::env::temp_dir().join(format!("reelden-lan-admit-lib-{tag}"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let settings = crate::Settings {
+            library: Some(library.clone()),
+            volume: library.clone(),
+            state: state.clone(),
+            bind: "127.0.0.1".parse().unwrap(),
+            port: 0,
+            peers: vec!["127.0.0.1".into()],
+            hosts: None,
+            public_url: None,
+            extra_origins: Vec::new(),
+            trusted_proxy: None, // LAN must supply the loopback trust itself.
+            detector: None,
+            lan: true,
+            lan_port: 8443,
+        };
+        let engine: Shared = Arc::new(Engine::open(&settings).unwrap());
+        let _dirs = TempDirs { state, library };
+        let lan = engine.lan.as_ref().expect("lan enabled");
+        let authority = format!("{}:{}", lan.name, lan.port);
+        let origin = format!("https://{authority}");
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // A GET the proxy forwards for the LAN name is admitted.
+        let mut get = Request::builder()
+            .uri("/api/labels")
+            .header(header::HOST, &authority)
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        assert!(admit(&engine, proxy, &mut get).is_ok(), "a GET forwarded for the LAN name is admitted");
+
+        // A same-origin JSON POST passes the Host/Origin CSRF checks; a mismatched
+        // Origin is refused. A public pairing endpoint keeps this focused on the
+        // LAN allowlisting rather than device auth.
+        let post = |org: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/pairing/status")
+                .header(header::HOST, &authority)
+                .header("x-forwarded-proto", "https")
+                .header(header::ORIGIN, org)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert!(admit(&engine, proxy, &mut post(&origin)).is_ok(), "a same-origin LAN POST is admitted");
+        let forged = admit(&engine, proxy, &mut post("https://evil.example")).unwrap_err();
+        assert_eq!(forged.status(), StatusCode::FORBIDDEN, "a cross-origin LAN POST is refused");
+
+        // An unknown Host is rejected even over the LAN proxy path.
+        let mut bad_host = Request::builder()
+            .uri("/api/labels")
+            .header(header::HOST, "192.0.2.1:8443")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(admit(&engine, proxy, &mut bad_host).unwrap_err().status(), StatusCode::BAD_REQUEST);
+
+        // The same request from a non-loopback peer is not "secure" and is refused,
+        // so a forged x-forwarded-proto off the LAN cannot impersonate the proxy.
+        let outsider: IpAddr = "203.0.113.5".parse().unwrap();
+        let mut forged_proto = Request::builder()
+            .uri("/api/labels")
+            .header(header::HOST, &authority)
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        assert!(admit(&engine, outsider, &mut forged_proto).is_err(), "a forged proto from off-box is refused");
     }
 
     /// Builds an engine over throwaway state/library dirs and plants one finished

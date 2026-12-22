@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod devices;
+pub mod lan;
 pub mod tailscale;
 
 use std::process::{Command, Output, Stdio};
