@@ -212,6 +212,26 @@ actor DemoBackend {
         }
     }
 
+    // MARK: Chapters and settings (in-memory)
+
+    private var sponsorblockOn = false
+
+    /// The sunset sample carries a couple of chapters so the player's chapter
+    /// menu and skip prompt can be reviewed; other items have none.
+    func chapters(id: String, position: Int) -> [Chapter] {
+        guard id == "demo-sunset", position == 0 else { return [] }
+        let d = Demo.sampleSeconds
+        return [
+            Chapter(start: 0, end: d / 2, title: Demo.text("demo.chapter.intro", "開場"), kind: "chapter"),
+            Chapter(start: d / 2, end: d * 0.7, title: "", kind: "skip"),
+            Chapter(start: d * 0.7, end: d, title: Demo.text("demo.chapter.ending", "結尾"), kind: "chapter"),
+        ]
+    }
+
+    func settings() -> Settings { Settings(sponsorblock: sponsorblockOn) }
+
+    func setSponsorblock(_ enabled: Bool) { sponsorblockOn = enabled }
+
     func addFolder(_ name: String, category: String) -> String {
         let full = "\(category)/\(name)"
         if !categories.contains(category) { categories.append(category) }

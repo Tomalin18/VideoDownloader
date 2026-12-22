@@ -98,6 +98,7 @@
 "player.quality.original" = "原始畫質";
 "player.quality.compact" = "省流量（720p）";
 "player.failed" = "無法播放這部影片。";
+"player.skip_segment" = "略過片段";
 
 /* Downloads */
 "downloads.add" = "加入下載";
@@ -162,6 +163,8 @@
 "demo.video.default" = "示範影片";
 "demo.video.downloading" = "正在下載的影片";
 "demo.video.sunset" = "海邊的日落";
+"demo.chapter.intro" = "開場";
+"demo.chapter.ending" = "結尾";
 "demo.video.city" = "城市縮時";
 "demo.video.lesson1" = "入門教學 第1集";
 "demo.video.lesson2" = "入門教學 第2集";
@@ -184,6 +187,11 @@
 "settings.downloads_folder" = "影片硬碟";
 "settings.disk_ready" = "已接上";
 "settings.disk_missing" = "未接上";
+"settings.segments" = "片段";
+"settings.mark_segments" = "標記可略過的片段";
+"settings.mark_segments_hint" = "下載時找出可略過的片段，播放時標成章節，由你自己決定要不要略過（不會更動原始檔）。";
+"settings.auto_skip" = "播放時自動略過這些片段";
+"settings.about" = "關於";
 
 /* Errors (host error codes) */
 "error.pairing_expired" = "配對碼已失效，請在電腦重新產生。";
