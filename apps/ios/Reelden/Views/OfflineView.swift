@@ -8,6 +8,7 @@ import SwiftUI
 
 struct OfflineView: View {
     @Environment(AppModel.self) private var model
+    @State private var confirmRemoveAll = false
 
     var body: some View {
         List {
@@ -27,6 +28,19 @@ struct OfflineView: View {
         .background(Theme.background)
         .navigationTitle("offline.title")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !model.offlineStore.items.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("offline.removeAll", role: .destructive) { confirmRemoveAll = true }
+                }
+            }
+        }
+        .confirmationDialog("offline.removeAll", isPresented: $confirmRemoveAll, titleVisibility: .visible) {
+            Button("offline.removeAll.confirm", role: .destructive) { model.removeAllOffline() }
+            Button("offline.removeAll.cancel", role: .cancel) {}
+        } message: {
+            Text("offline.removeAll.message")
+        }
         .safeAreaInset(edge: .bottom) {
             if !model.offlineStore.items.isEmpty {
                 Text(String(format: NSLocalizedString("offline.space", comment: ""),

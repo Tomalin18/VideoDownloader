@@ -321,6 +321,40 @@ final class AppModel {
         guard let origin = hosts.current?.origin else { return }
         downloader.cancelAndRemove(OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position))
     }
+
+    /// Records a playback position locally for offline resume (reserved for Line 3 to
+    /// sync). Only when the toggle is on; stores metadata on the phone, never POSTs.
+    func recordOfflineProgress(_ video: Video, seconds: Double, duration: Double) {
+        guard offlineEnabled, let origin = hosts.current?.origin else { return }
+        let id = OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position)
+        offlineStore.recordProgress(id: id, seconds: seconds, duration: duration,
+                                    at: Int64(Date().timeIntervalSince1970))
+    }
+
+    /// A locally-recorded resume position for a video on the current host, or nil.
+    func offlineResume(for video: Video) -> Double? {
+        guard offlineEnabled, let origin = hosts.current?.origin else { return nil }
+        return offlineStore.offlineResume(for: video, origin: origin)
+    }
+
+    /// Reconciles the on-disk offline files against the catalog (deletes orphans,
+    /// prunes stale progress). Call this before `resumeAll()` on scene activation so
+    /// the two never race over an in-progress download's staging file.
+    @MainActor
+    func cleanupOffline() {
+        guard offlineEnabled else { return }
+        offlineStore.reconcile()
+    }
+
+    /// Removes every offline copy from the phone (cancels any in-flight downloads
+    /// first). Does not affect the library on the host.
+    @MainActor
+    func removeAllOffline() {
+        for item in offlineStore.items where item.isActive {
+            downloader.cancelAndRemove(item.id)
+        }
+        try? offlineStore.removeAll()
+    }
     #endif
 }
 

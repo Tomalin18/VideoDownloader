@@ -93,10 +93,17 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         controller.allowsPictureInPicturePlayback = !video.isAudio
         setAudioArtwork(video)
         try? AVAudioSession.sharedInstance().setActive(true)
-        if let resume = video.resume {
-            player.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
+        #if OFFLINE_DOWNLOADS
+        // Offline sessions have no host to fetch `watched` from, so fall back to the
+        // locally-recorded position when the server has none.
+        let resumeAt = video.resume ?? model?.offlineResume(for: video)
+        #else
+        let resumeAt = video.resume
+        #endif
+        if let resumeAt {
+            player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
         }
-        lastSaved = video.resume ?? 0
+        lastSaved = resumeAt ?? 0
         player.play()
         present()
         showOverlay(false)
@@ -255,6 +262,11 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         guard seconds.isFinite, seconds > 0, duration.isFinite, duration > 0 else { return }
         lastSaved = seconds
         Task { await api.saveProgress(video, seconds: seconds, duration: duration) }
+        #if OFFLINE_DOWNLOADS
+        // Also record locally so an offline session's position survives with no
+        // network (the saveProgress POST above silently fails offline).
+        model?.recordOfflineProgress(video, seconds: seconds, duration: duration)
+        #endif
     }
 
     @MainActor

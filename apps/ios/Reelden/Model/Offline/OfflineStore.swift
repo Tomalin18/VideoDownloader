@@ -22,6 +22,9 @@ enum OfflineError: Error, Equatable {
 @Observable
 final class OfflineStore {
     private(set) var items: [OfflineItem] = []
+    /// Locally-recorded playback positions, keyed by `OfflineItem.id`. Persisted with
+    /// the catalog; reserved for Line 3 to drain (`pendingProgress`/`markSynced`).
+    private(set) var progress: [String: OfflineProgress] = [:]
     private let root: URL
     private let fileManager: FileManager
     /// Free space (bytes) on the volume, injectable so the space guard is testable
@@ -53,9 +56,11 @@ final class OfflineStore {
         guard let data = try? Data(contentsOf: catalogURL()),
               let catalog = try? JSONDecoder().decode(OfflineCatalog.self, from: data) else {
             items = []
+            progress = [:]
             return
         }
         items = catalog.items
+        progress = catalog.progress
     }
 
     /// Adds a queued item. Throws `.alreadyExists` for a duplicate and
@@ -140,8 +145,98 @@ final class OfflineStore {
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(OfflineCatalog(items: items)) else { return }
+        guard let data = try? JSONEncoder().encode(OfflineCatalog(items: items, progress: progress)) else { return }
         try? data.write(to: catalogURL(), options: .atomic)
+    }
+
+    // MARK: Cleanup / retention
+
+    /// Deletes files that are on disk but not referenced by the catalog, and prunes
+    /// progress entries for ids no longer present. Deletion is confined to the
+    /// per-origin subdirectories under the root: the root-level `catalog.json`,
+    /// `staging-*.part`, and `resume-*.dat` are never enumerated, so an in-progress
+    /// download's partial/resume data is never touched. Symlinks are not followed and
+    /// subdirectories are never deleted, so a nested dir or a link to an external
+    /// target cannot be removed by mistake; orphans are decided by exact filename set
+    /// difference (`OfflinePolicy.orphanFileNames`), never a substring match.
+    func reconcile() {
+        let fm = fileManager
+        var knownByDir: [String: Set<String>] = [:]
+        for item in items {
+            knownByDir[Self.originDir(item.origin), default: []].insert(item.fileName)
+        }
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+        let rootEntries = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: [])) ?? []
+        for dir in rootEntries {
+            let rv = try? dir.resourceValues(forKeys: Set(keys))
+            // Only descend into real subdirectories (origin dirs); skip symlinks and
+            // the root-level catalog/staging/resume files.
+            guard rv?.isSymbolicLink != true, rv?.isDirectory == true else { continue }
+            let known = knownByDir[dir.lastPathComponent] ?? []
+            let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [])) ?? []
+            let onDisk = Set(files.map { $0.lastPathComponent })
+            for name in OfflinePolicy.orphanFileNames(onDisk: onDisk, known: known) {
+                let target = dir.appendingPathComponent(name)
+                let trv = try? target.resourceValues(forKeys: [.isDirectoryKey])
+                if trv?.isDirectory == true { continue }  // never delete a (sub)directory
+                try? fm.removeItem(at: target)
+            }
+        }
+        let liveIDs = Set(items.map(\.id))
+        let stale = progress.keys.filter { !liveIDs.contains($0) }
+        if !stale.isEmpty {
+            for id in stale { progress.removeValue(forKey: id) }
+            persist()
+        }
+    }
+
+    /// Removes every offline copy on the phone: deletes each saved file and resets the
+    /// catalog and progress, keeping the (backup-excluded) root. Does not affect the
+    /// library on the host.
+    func removeAll() throws {
+        for item in items {
+            let url = fileURL(for: item)
+            if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
+        }
+        reconcile()  // sweep any leftover orphan files in the origin subdirs
+        items = []
+        progress = [:]
+        persist()
+        ensureRoot()  // keep the directory and its backup-exclusion
+    }
+
+    // MARK: Offline playback progress (recorded locally; reserved for Line 3 sync)
+
+    /// Upserts a locally-recorded playback position for `id`, marked unsynced so
+    /// Line 3 can later drain it. Never POSTs anything.
+    func recordProgress(id: String, seconds: Double, duration: Double, at updatedAt: Int64) {
+        progress[id] = OfflineProgress(seconds: seconds, duration: duration, updatedAt: updatedAt, synced: false)
+        persist()
+    }
+
+    /// Where to resume `video` on `origin` from a locally-recorded position, or nil
+    /// when there is nothing worth resuming (same rule as `Video.resume`).
+    func offlineResume(for video: Video, origin: String) -> Double? {
+        let id = OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position)
+        guard let p = progress[id] else { return nil }
+        return OfflinePolicy.resumeSeconds(seconds: p.seconds, duration: p.duration)
+    }
+
+    /// The locally-recorded positions not yet synced — the reserved drain hook for
+    /// Line 3. 4c only buffers and exposes; it does not sync to the host.
+    func pendingProgress() -> [(id: String, progress: OfflineProgress)] {
+        progress.filter { !$0.value.synced }.map { (id: $0.key, progress: $0.value) }
+    }
+
+    /// Marks locally-recorded positions as synced (called by Line 3 after it pushes
+    /// them). Unknown ids are ignored.
+    func markSynced(_ ids: [String]) {
+        var changed = false
+        for id in ids where progress[id] != nil {
+            progress[id]?.synced = true
+            changed = true
+        }
+        if changed { persist() }
     }
 
     private func ensureRoot() {
