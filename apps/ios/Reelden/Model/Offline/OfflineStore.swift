@@ -21,10 +21,25 @@ enum OfflineError: Error, Equatable {
 /// downloads UI updates as states change.
 @Observable
 final class OfflineStore {
+    /// Whether the on-disk catalog could be trusted on the last load/write. `reconcile`
+    /// deletes nothing unless the catalog was read or written successfully, so a catalog
+    /// that is missing (possibly deleted by mistake) or corrupt can never make cleanup
+    /// wipe the downloaded files it otherwise can't account for.
+    enum CatalogStatus: Equatable {
+        /// An existing catalog decoded, or a valid one was just written.
+        case loaded
+        /// No catalog file on disk — first use, or the catalog was deleted.
+        case missing
+        /// A catalog file exists but could not be decoded (corrupt).
+        case unreadable
+    }
+
     private(set) var items: [OfflineItem] = []
     /// Locally-recorded playback positions, keyed by `OfflineItem.id`. Persisted with
     /// the catalog; reserved for Line 3 to drain (`pendingProgress`/`markSynced`).
     private(set) var progress: [String: OfflineProgress] = [:]
+    /// The result of the last catalog load or write; gates `reconcile` deletion.
+    private(set) var catalogStatus: CatalogStatus = .missing
     private let root: URL
     private let fileManager: FileManager
     /// Free space (bytes) on the volume, injectable so the space guard is testable
@@ -53,14 +68,45 @@ final class OfflineStore {
     func resumeDataURL(for id: String) -> URL { root.appendingPathComponent("resume-\(Self.originDir(id)).dat") }
 
     func load() {
-        guard let data = try? Data(contentsOf: catalogURL()),
-              let catalog = try? JSONDecoder().decode(OfflineCatalog.self, from: data) else {
+        let url = catalogURL()
+        // Absent catalog: first use (or an accidental deletion). Empty is normal here,
+        // but reconcile stays conservative and will not delete files it can't account
+        // for, in case the catalog was lost while downloads remain on disk.
+        guard fileManager.fileExists(atPath: url.path) else {
             items = []
             progress = [:]
+            catalogStatus = .missing
+            return
+        }
+        // Present but undecodable: corrupt. Preserve the bytes under a timestamped
+        // root-level name (never overwrite them with an empty catalog) and mark the
+        // catalog unreadable so reconcile refuses to delete.
+        guard let data = try? Data(contentsOf: url),
+              let catalog = try? JSONDecoder().decode(OfflineCatalog.self, from: data) else {
+            preserveCorruptCatalog(at: url)
+            items = []
+            progress = [:]
+            catalogStatus = .unreadable
             return
         }
         items = catalog.items
         progress = catalog.progress
+        catalogStatus = .loaded
+    }
+
+    /// Moves a corrupt catalog aside so a later write never clobbers it and cleanup
+    /// never scans it. The copy keeps a `catalog.corrupt-<unix seconds>` name at the
+    /// root level — reconcile only enumerates per-origin subdirectories, so it is
+    /// never treated as an orphan. A same-second collision gets a numeric suffix.
+    private func preserveCorruptCatalog(at url: URL) {
+        let stamp = Int64(Date().timeIntervalSince1970)
+        var dest = root.appendingPathComponent("catalog.corrupt-\(stamp).json")
+        var n = 1
+        while fileManager.fileExists(atPath: dest.path) {
+            dest = root.appendingPathComponent("catalog.corrupt-\(stamp)-\(n).json")
+            n += 1
+        }
+        try? fileManager.moveItem(at: url, to: dest)
     }
 
     /// Adds a queued item. Throws `.alreadyExists` for a duplicate and
@@ -146,7 +192,12 @@ final class OfflineStore {
 
     private func persist() {
         guard let data = try? JSONEncoder().encode(OfflineCatalog(items: items, progress: progress)) else { return }
-        try? data.write(to: catalogURL(), options: .atomic)
+        // A successful write makes the on-disk catalog authoritative again, so cleanup
+        // is permitted (e.g. after the first enqueue on a fresh install, or after a
+        // deliberate removeAll).
+        if (try? data.write(to: catalogURL(), options: .atomic)) != nil {
+            catalogStatus = .loaded
+        }
     }
 
     // MARK: Cleanup / retention
@@ -160,6 +211,12 @@ final class OfflineStore {
     /// target cannot be removed by mistake; orphans are decided by exact filename set
     /// difference (`OfflinePolicy.orphanFileNames`), never a substring match.
     func reconcile() {
+        // Never delete while the catalog is missing or corrupt: `items` is then empty
+        // for lack of a trustworthy index, which would make every downloaded file look
+        // like an orphan and wipe the user's whole offline library. Only a catalog that
+        // loaded or was just written cleanly authorizes deletion. (Removing this guard
+        // makes testZZCorruptCatalogDoesNotWipeFiles red.)
+        guard catalogStatus == .loaded else { return }
         let fm = fileManager
         var knownByDir: [String: Set<String>] = [:]
         for item in items {
@@ -198,10 +255,15 @@ final class OfflineStore {
             let url = fileURL(for: item)
             if fileManager.fileExists(atPath: url.path) { try fileManager.removeItem(at: url) }
         }
-        reconcile()  // sweep any leftover orphan files in the origin subdirs
         items = []
         progress = [:]
+        // Persist the now-empty catalog first: this both records the removal and makes
+        // the catalog authoritative (`catalogStatus == .loaded`), so the reconcile sweep
+        // below is permitted even if the catalog had been corrupt/missing on load. The
+        // user explicitly confirmed removing every offline copy, so sweeping leftover
+        // orphan media in the origin subdirs is intended.
         persist()
+        reconcile()
         ensureRoot()  // keep the directory and its backup-exclusion
     }
 

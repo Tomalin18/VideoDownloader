@@ -682,6 +682,61 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertNil(store.progress["https://a.example|gone/0"])
     }
 
+    /// A corrupt catalog must never let cleanup wipe the downloaded files. `load`
+    /// distinguishes corrupt from absent (marking `.unreadable`), preserves the corrupt
+    /// bytes under a root-level `catalog.corrupt-*` name rather than overwriting them,
+    /// and `reconcile` deletes nothing while unreadable. (Removing the `.loaded` guard
+    /// in `reconcile` turns the file-survival assertion red.)
+    func testZZCorruptCatalogDoesNotWipeFiles() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        // A healthy store with one completed download on disk.
+        let store = OfflineStore(root: root)
+        let video = sampleVideo(id: "j1")
+        let item = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let fileURL = store.fileURL(for: item)
+        try Data(repeating: 1, count: 4).write(to: fileURL)
+        store.update(item.id, .completed(bytes: 4))
+        XCTAssertTrue(fm.fileExists(atPath: fileURL.path))
+
+        // Corrupt the catalog with bytes that will not decode as JSON.
+        try Data("this is not a valid catalog".utf8).write(to: store.catalogURL())
+
+        // A fresh store loads it: must be flagged unreadable, not silently emptied.
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.catalogStatus, .unreadable)
+        XCTAssertTrue(reloaded.items.isEmpty)  // could not decode
+        // The corrupt bytes are preserved at the root (not overwritten), and the
+        // original catalog.json has been moved aside.
+        let preserved = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("catalog.corrupt-") }
+        XCTAssertEqual(preserved.count, 1)
+
+        // Cleanup must NOT delete the downloaded file while the catalog is unreadable.
+        reloaded.reconcile()
+        XCTAssertTrue(fm.fileExists(atPath: fileURL.path))
+    }
+
+    /// Catalog absent with files still on disk (e.g. the catalog was deleted by
+    /// mistake): reconcile is conservative and deletes nothing, since those files may
+    /// still be wanted. (The `.loaded` guard also covers the `.missing` case.)
+    func testReconcileKeepsFilesWhenCatalogAbsent() throws {
+        let fm = FileManager.default
+        let root = tempRoot()
+        let store = OfflineStore(root: root)
+        let item = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let fileURL = store.fileURL(for: item)
+        try Data(repeating: 1, count: 4).write(to: fileURL)
+        store.update(item.id, .completed(bytes: 4))
+        // Simulate an accidental loss of the catalog while the media remains.
+        try fm.removeItem(at: store.catalogURL())
+
+        let reloaded = OfflineStore(root: root)
+        XCTAssertEqual(reloaded.catalogStatus, .missing)
+        reloaded.reconcile()
+        XCTAssertTrue(fm.fileExists(atPath: fileURL.path))
+    }
+
     func testRemoveAllClearsFilesAndCatalog() throws {
         let fm = FileManager.default
         let root = tempRoot()
