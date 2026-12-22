@@ -335,6 +335,8 @@ mod tests {
             extra_origins: Vec::new(),
             trusted_proxy: None,
             detector: None,
+            lan: false,
+            lan_port: 8443,
         };
         (Arc::new(Engine::open(&settings).unwrap()), TempDirs { state, library })
     }

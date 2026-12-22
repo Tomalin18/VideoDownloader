@@ -49,6 +49,11 @@ targets:
         UIUserInterfaceStyle: Dark
         UIBackgroundModes: [audio]
         NSCameraUsageDescription: 掃描電腦上的配對 QR Code。
+        # LAN-first direct access (PR-2c #49): reach a paired host over the home
+        # network. Local-network access is requested only when first needed and
+        # falls back to the remote connection if declined.
+        NSLocalNetworkUsageDescription: 在同一個區域網路上直接連到你的電腦，播放速度更快；拒絕時會改用原本的遠端連線。
+        NSBonjourServices: [_reelden._tcp]
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
