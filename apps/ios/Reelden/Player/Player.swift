@@ -72,7 +72,14 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         countdownTask?.cancel()
 
         let compact = cellular && UserDefaults.standard.bool(forKey: Self.compactKey)
-        let item = AVPlayerItem(asset: api.asset(video, quality: compact ? .compact : .original))
+        let streamed = api.asset(video, quality: compact ? .compact : .original)
+        #if OFFLINE_DOWNLOADS
+        // Play the downloaded copy when present (works with no network); otherwise stream.
+        let asset = Player.playbackAsset(localFile: model?.offlineFileURL(for: video), streamed: streamed)
+        #else
+        let asset = streamed
+        #endif
+        let item = AVPlayerItem(asset: asset)
         let title = AVMutableMetadataItem()
         title.identifier = .commonIdentifierTitle
         title.value = video.title as NSString
@@ -303,6 +310,18 @@ final class PlayerController: AVPlayerViewController {
         if isBeingDismissed || presentingViewController == nil { disappeared?() }
     }
 }
+
+#if OFFLINE_DOWNLOADS
+extension Player {
+    /// The asset to play: a downloaded local file when present, otherwise the
+    /// streamed asset. Pure, so the "prefer local when offline" choice is
+    /// unit-testable without a live player or network.
+    static func playbackAsset(localFile: URL?, streamed: @autoclosure () -> AVURLAsset) -> AVURLAsset {
+        if let localFile { return AVURLAsset(url: localFile) }
+        return streamed()
+    }
+}
+#endif
 
 /// "Next episode" countdown and playback errors, over the system controls.
 struct UpNextCard: View {
