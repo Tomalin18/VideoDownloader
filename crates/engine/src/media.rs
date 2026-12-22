@@ -302,16 +302,19 @@ mod tests {
     /// variables scrubbed, so a crafted input cannot be routed through a proxy.
     /// `env_remove` records each key as a `(key, None)` entry in the command's env;
     /// dropping the scrub in `media_command` leaves them unset and turns this red.
+    /// Compared case-insensitively: on Windows env keys are case-insensitive, so the
+    /// listed lower/upper pairs collapse to one removal entry (one case kept) — the
+    /// scrub still covers both, which this must not mistake for a miss.
     #[test]
     fn media_commands_scrub_proxy_env() {
         let command = media_command(Path::new("/does/not/matter"));
-        let removed: Vec<String> = command
+        let removed: std::collections::HashSet<String> = command
             .get_envs()
             .filter(|(_, value)| value.is_none())
-            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .map(|(key, _)| key.to_string_lossy().to_ascii_lowercase())
             .collect();
         for key in crate::proxy::PROXY_ENV_VARS {
-            assert!(removed.iter().any(|k| k == key),
+            assert!(removed.contains(&key.to_ascii_lowercase()),
                 "media command must scrub {key}; scrubbed: {removed:?}");
         }
     }
