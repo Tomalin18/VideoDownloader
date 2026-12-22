@@ -1043,6 +1043,21 @@ mod tests {
     }
 
     #[test]
+    fn relay_stamp_trusted_only() {
+        // Believed only from the trusted loopback proxy carrying "relay".
+        assert!(relay_stamped(true, Some("relay")));
+        // Forged by a non-loopback peer (trusted == false): ignored, even verbatim.
+        assert!(!relay_stamped(false, Some("relay")));
+        // Trusted proxy but not a relay stamp.
+        assert!(!relay_stamped(true, Some("lan")));
+        assert!(!relay_stamped(true, None));
+        // End to end: a forged stamp from a non-trusted peer never classifies as
+        // the relay path (falls through to lan/direct instead).
+        assert_eq!(connection_via("192.168.1.9", relay_stamped(false, Some("relay")), true), "lan");
+        assert_eq!(connection_via("example.com", relay_stamped(false, Some("relay")), false), "direct");
+    }
+
+    #[test]
     fn requested_kind_maps_audio_flag() {
         assert_eq!(requested_kind(&json!({ "audio": true })), Ok("audio"));
         assert_eq!(requested_kind(&json!({})), Ok("video"));
@@ -1379,6 +1394,13 @@ fn connection_via(host_name: &str, relay: bool, in_lan: bool) -> &'static str {
     }
 }
 
+/// Whether to believe a request's relay stamp: only from the trusted loopback
+/// proxy. A stamp from any other peer is a forgery and must be ignored, so the
+/// `trusted` gate here is load-bearing, not cosmetic.
+fn relay_stamped(trusted: bool, via: Option<&str>) -> bool {
+    trusted && via == Some("relay")
+}
+
 /// Tells a paired phone how it reached this host, so it can show the connection
 /// and drop to the 720p copy on the slow paths. Latency is measured by the phone
 /// (timing this request), not reported here.
@@ -1387,7 +1409,7 @@ async fn connection(State(engine): State<Shared>, ConnectInfo(peer): ConnectInfo
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
     let name = net::host_name(host).to_lowercase();
     let trusted = engine.trusted_proxy == Some(peer);
-    let relay = trusted && headers.get(VIA_HEADER).and_then(|v| v.to_str().ok()) == Some("relay");
+    let relay = relay_stamped(trusted, headers.get(VIA_HEADER).and_then(|v| v.to_str().ok()));
     let in_lan = engine.networks.iter().any(|network| network.contains(peer));
     Json(json!({ "via": connection_via(&name, relay, in_lan) })).into_response()
 }
