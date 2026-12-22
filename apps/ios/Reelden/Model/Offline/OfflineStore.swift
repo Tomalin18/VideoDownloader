@@ -7,6 +7,7 @@
 #if OFFLINE_DOWNLOADS
 
 import Foundation
+import Observation
 
 enum OfflineError: Error, Equatable {
     /// Not enough free space (after leaving the safety margin) to start.
@@ -16,14 +17,16 @@ enum OfflineError: Error, Equatable {
 }
 
 /// The offline catalog and files. Files live under a per-host subdirectory so two
-/// paired computers with the same job id never collide on disk.
+/// paired computers with the same job id never collide on disk. Observable so the
+/// downloads UI updates as states change.
+@Observable
 final class OfflineStore {
     private(set) var items: [OfflineItem] = []
     private let root: URL
     private let fileManager: FileManager
     /// Free space (bytes) on the volume, injectable so the space guard is testable
-    /// without depending on the real disk. Task 4 wires the real provider.
-    var freeSpaceProvider: () -> Int64
+    /// without depending on the real disk.
+    @ObservationIgnored var freeSpaceProvider: () -> Int64
 
     init(root: URL, fileManager: FileManager = .default, freeSpaceProvider: (() -> Int64)? = nil) {
         self.root = root
@@ -101,6 +104,22 @@ final class OfflineStore {
         persist()
     }
 
+    /// The local file for a completed offline download of `video` on `origin`, or
+    /// nil when it isn't downloaded (or the file has gone missing). Used to play
+    /// offline and to show the "downloaded" state in the library.
+    func completedFileURL(for video: Video, origin: String) -> URL? {
+        let id = OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position)
+        guard let item = items.first(where: { $0.id == id }), case .completed = item.state else { return nil }
+        let url = fileURL(for: item)
+        return fileManager.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// The offline state of `video` on `origin`, or nil when it has no offline item.
+    func state(for video: Video, origin: String) -> OfflineState? {
+        let id = OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position)
+        return items.first(where: { $0.id == id })?.state
+    }
+
     /// Bytes currently occupied by the saved files (not the catalog).
     func totalBytesOnDisk() -> Int64 {
         items.reduce(0) { sum, item in
@@ -128,6 +147,23 @@ final class OfflineStore {
     static func volumeFreeBytes(at url: URL) -> Int64 {
         let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         return Int64(values?.volumeAvailableCapacityForImportantUsage ?? 0)
+    }
+
+    /// The app's offline directory: an Application Support subfolder (excluded from
+    /// backup by `ensureRoot`). Falls back to a temp dir if Application Support is
+    /// somehow unavailable.
+    static func defaultRoot() -> URL {
+        let base = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                 appropriateFor: nil, create: true)) ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("OfflineDownloads", isDirectory: true)
+    }
+
+    /// The real store the app uses, with the real volume free-space provider.
+    static func appStore() -> OfflineStore {
+        let root = defaultRoot()
+        let store = OfflineStore(root: root)
+        store.freeSpaceProvider = { volumeFreeBytes(at: root) }
+        return store
     }
 
     /// A stable, path-safe directory name for a host origin (FNV-1a, so it is the

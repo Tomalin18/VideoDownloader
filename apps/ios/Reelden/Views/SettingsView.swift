@@ -5,6 +5,9 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage(Player.compactKey) private var compactOnCellular = true
+    #if OFFLINE_DOWNLOADS
+    @AppStorage(AppModel.offlineEnabledKey) private var offlineEnabled = false
+    #endif
     @State private var pairing = false
 
     var body: some View {
@@ -36,6 +39,20 @@ struct SettingsView: View {
             } footer: {
                 Text("settings.compact_cellular_hint")
             }
+            #if OFFLINE_DOWNLOADS
+            Section {
+                Toggle("settings.offline", isOn: $offlineEnabled)
+                if offlineEnabled {
+                    NavigationLink {
+                        OfflineView()
+                    } label: {
+                        LabeledContent("settings.offline_manage", value: offlineSpaceText)
+                    }
+                }
+            } footer: {
+                Text("settings.offline_hint")
+            }
+            #endif
             Section("settings.version") {
                 LabeledContent("settings.app_version", value: Self.version)
                 LabeledContent("settings.downloads_folder") {
@@ -48,6 +65,13 @@ struct SettingsView: View {
         .navigationTitle("tab.settings")
         .sheet(isPresented: $pairing) { PairingView(dismissible: true) }
     }
+
+    #if OFFLINE_DOWNLOADS
+    /// Space the downloaded files occupy on the phone, e.g. "1.2 MB".
+    private var offlineSpaceText: String {
+        ByteCountFormatter.string(fromByteCount: model.offlineStore.totalBytesOnDisk(), countStyle: .file)
+    }
+    #endif
 
     static var version: String {
         let info = Bundle.main.infoDictionary

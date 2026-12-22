@@ -112,6 +112,12 @@ struct PlayButton<Content: View>: View {
             }
             Divider()
             VideoMenuItems(action: $action)
+            #if OFFLINE_DOWNLOADS
+            if model.offlineEnabled, !(model.hosts.current?.isDemo ?? true) {
+                Divider()
+                offlineMenuItem
+            }
+            #endif
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) { action = .delete } label: { Label("manage.delete", systemImage: "trash") }
@@ -120,4 +126,25 @@ struct PlayButton<Content: View>: View {
         .modifier(VideoManager(video: video, action: $action))
         .alert("library.preparing", isPresented: $preparing) {} message: { Text("video.preparing") }
     }
+
+    #if OFFLINE_DOWNLOADS
+    /// Download, cancel, or remove the offline copy, depending on current state.
+    @ViewBuilder private var offlineMenuItem: some View {
+        switch model.offlineState(for: video) {
+        case .completed?:
+            Button(role: .destructive) { model.removeOffline(video) } label: {
+                Label("offline.remove", systemImage: "trash")
+            }
+        case .some:
+            Button(role: .destructive) { model.removeOffline(video) } label: {
+                Label("offline.cancel", systemImage: "xmark.circle")
+            }
+        case nil:
+            Button { model.downloadOffline(video) } label: {
+                Label("offline.download", systemImage: "arrow.down.circle")
+            }
+            .disabled(!video.isPlayable)
+        }
+    }
+    #endif
 }

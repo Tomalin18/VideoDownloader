@@ -43,6 +43,14 @@ struct OfflineItem: Codable, Identifiable, Hashable {
 
     var id: String { Self.makeID(origin: origin, jobId: jobId, position: position) }
 
+    /// Still working (queued or downloading), so the UI offers cancel not remove.
+    var isActive: Bool {
+        switch state {
+        case .queued, .downloading: return true
+        case .completed, .failed, .paused: return false
+        }
+    }
+
     /// Stable, host-scoped identity for an item (matches `Video.id` suffix).
     static func makeID(origin: String, jobId: String, position: Int) -> String {
         "\(origin)|\(jobId)/\(position)"

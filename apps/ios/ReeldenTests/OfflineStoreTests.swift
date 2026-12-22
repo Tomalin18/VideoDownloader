@@ -5,6 +5,7 @@
 // injected providers — never the real sandbox, the user's library, or a network.
 #if OFFLINE_DOWNLOADS
 
+import AVFoundation
 import XCTest
 @testable import Reelden
 
@@ -329,6 +330,39 @@ final class OfflineStoreTests: XCTestCase {
                                statusCode: 200, contentRange: nil, contentLength: 4, etag: nil,
                                store: store, clearResumeData: { _ in })
         XCTAssertEqual(store.items.first?.state, .failed(reason: "write_failed"))
+    }
+
+    // MARK: Offline playback (Task 7)
+
+    func testCompletedFileURLNilWhenNotCompleted() throws {
+        let store = OfflineStore(root: tempRoot())
+        let video = sampleVideo()
+        _ = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: nil)  // queued
+        XCTAssertNil(store.completedFileURL(for: video, origin: "https://a.example"))
+    }
+
+    func testCompletedFileURLNilWhenFileMissing() throws {
+        let store = OfflineStore(root: tempRoot())
+        let video = sampleVideo()
+        let item = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: nil)
+        store.update(item.id, .completed(bytes: 4))  // marked done but no file on disk
+        XCTAssertNil(store.completedFileURL(for: video, origin: "https://a.example"))
+    }
+
+    func testCompletedFileURLReturnsURLWhenCompleted() throws {
+        let store = OfflineStore(root: tempRoot())
+        let video = sampleVideo()
+        let item = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: 4)
+        try Data(repeating: 1, count: 4).write(to: store.fileURL(for: item))
+        store.update(item.id, .completed(bytes: 4))
+        XCTAssertEqual(store.completedFileURL(for: video, origin: "https://a.example"), store.fileURL(for: item))
+    }
+
+    func testPlaybackAssetPrefersLocalFile() {
+        let local = URL(fileURLWithPath: "/tmp/offline-clip.mp4")
+        let streamed = AVURLAsset(url: URL(string: "https://a.example/stream/j1/0")!)
+        XCTAssertEqual(Player.playbackAsset(localFile: local, streamed: streamed).url, local)
+        XCTAssertEqual(Player.playbackAsset(localFile: nil, streamed: streamed).url, streamed.url)
     }
 }
 
