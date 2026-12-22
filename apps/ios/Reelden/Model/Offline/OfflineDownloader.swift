@@ -79,6 +79,47 @@ enum OfflineFinalizer {
         default: return .failed(reason: "incomplete")
         }
     }
+
+    /// Applies a finished transfer to disk and the store: a kept outcome moves the
+    /// staging file to its destination and marks the item completed; a rejected
+    /// outcome removes the staging file and marks it failed. This is the injectable
+    /// seam the background delegate calls — it is pure of URLSession, so a test can
+    /// drive the whole move/fail path with a temp store and a staging file, with no
+    /// background session (which a unit test can't run).
+    static func apply(id: String, staging: URL, moved: Bool, received: Int64,
+                      statusCode: Int, contentRange: String?, contentLength: Int64?, etag: String?,
+                      store: OfflineStore, clearResumeData: (String) -> Void,
+                      fileManager: FileManager = .default) {
+        let fm = fileManager
+        guard let item = store.items.first(where: { $0.id == id }) else {
+            try? fm.removeItem(at: staging)
+            return
+        }
+        guard moved else {
+            store.update(id, .failed(reason: "write_failed"))
+            return
+        }
+        switch outcome(statusCode: statusCode, contentRange: contentRange, contentLength: contentLength,
+                       storedExpected: item.expectedBytes, receivedBytes: received) {
+        case .failed(let reason):
+            // Error page or truncated body: never keep it. Clear resume data; a
+            // terminal reason (401/403) also keeps resumeAll from retrying.
+            try? fm.removeItem(at: staging)
+            clearResumeData(id)
+            store.update(id, .failed(reason: reason))
+        case .completed(let bytes):
+            let destination = store.fileURL(for: item)
+            try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: destination)
+            guard (try? fm.moveItem(at: staging, to: destination)) != nil else {
+                store.update(id, .failed(reason: "write_failed"))
+                return
+            }
+            clearResumeData(id)
+            store.setETag(etag, for: id)
+            store.update(id, .completed(bytes: bytes))
+        }
+    }
 }
 
 final class OfflineDownloader: NSObject {
@@ -224,36 +265,9 @@ extension OfflineDownloader: URLSessionDownloadDelegate {
 
     private func finish(id: String, staging: URL, moved: Bool, received: Int64,
                         statusCode: Int, contentRange: String?, contentLength: Int64?, etag: String?) {
-        let fm = FileManager.default
-        guard let item = store.items.first(where: { $0.id == id }) else {
-            try? fm.removeItem(at: staging)
-            return
-        }
-        guard moved else {
-            store.update(id, .failed(reason: "write_failed"))
-            return
-        }
-        switch OfflineFinalizer.outcome(statusCode: statusCode, contentRange: contentRange,
-                                        contentLength: contentLength, storedExpected: item.expectedBytes,
-                                        receivedBytes: received) {
-        case .failed(let reason):
-            // Error page or truncated body: never keep it. Clear resume data; a
-            // terminal reason (401/403) also keeps resumeAll from retrying.
-            try? fm.removeItem(at: staging)
-            clearResumeData(for: id)
-            store.update(id, .failed(reason: reason))
-        case .completed(let bytes):
-            let destination = store.fileURL(for: item)
-            try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.removeItem(at: destination)
-            guard (try? fm.moveItem(at: staging, to: destination)) != nil else {
-                store.update(id, .failed(reason: "write_failed"))
-                return
-            }
-            clearResumeData(for: id)
-            store.setETag(etag, for: id)
-            store.update(id, .completed(bytes: bytes))
-        }
+        OfflineFinalizer.apply(id: id, staging: staging, moved: moved, received: received,
+                               statusCode: statusCode, contentRange: contentRange, contentLength: contentLength,
+                               etag: etag, store: store, clearResumeData: { self.clearResumeData(for: $0) })
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

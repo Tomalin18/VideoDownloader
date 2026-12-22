@@ -259,6 +259,77 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertFalse(OfflineFinalizer.isTerminalFailure("incomplete"))
         XCTAssertFalse(OfflineFinalizer.isTerminalFailure("server_500"))
     }
+
+    // MARK: apply() disk+store seam (QA P3 — drives the delegate's finish logic
+    // without a background URLSession)
+
+    private func stage(_ store: OfflineStore, _ id: String, bytes: Int) throws -> URL {
+        let url = store.stagingURL(for: id)
+        try Data(repeating: 1, count: bytes).write(to: url)
+        return url
+    }
+
+    func testApplyCompletesAndMovesFileOn200() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let staging = try stage(store, item.id, bytes: 4)
+        var cleared: [String] = []
+        OfflineFinalizer.apply(id: item.id, staging: staging, moved: true, received: 4,
+                               statusCode: 200, contentRange: nil, contentLength: 4, etag: "\"e\"",
+                               store: store, clearResumeData: { cleared.append($0) })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 4))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertEqual(store.items.first?.etag, "\"e\"")
+        XCTAssertEqual(cleared, [item.id])
+    }
+
+    /// An error-status body must be deleted and the item failed — not saved as the
+    /// video. (If apply skipped removing the staging file, or marked it completed,
+    /// this turns red.)
+    func testApplyFailsAndRemovesStagingOnErrorStatus() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let staging = try stage(store, item.id, bytes: 20)  // an error page
+        var cleared: [String] = []
+        OfflineFinalizer.apply(id: item.id, staging: staging, moved: true, received: 20,
+                               statusCode: 401, contentRange: nil, contentLength: 20, etag: nil,
+                               store: store, clearResumeData: { cleared.append($0) })
+        XCTAssertEqual(store.items.first?.state, .failed(reason: "unauthorized"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+        XCTAssertEqual(cleared, [item.id])
+    }
+
+    func testApplyResumeCompletesViaContentRange() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 500)
+        let staging = try stage(store, item.id, bytes: 500)  // URLSession reassembled the full file
+        OfflineFinalizer.apply(id: item.id, staging: staging, moved: true, received: 500,
+                               statusCode: 206, contentRange: "bytes 200-499/500", contentLength: 300, etag: nil,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 500))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+    }
+
+    func testApplyRemovesStagingForUnknownItem() throws {
+        let store = OfflineStore(root: tempRoot())
+        let staging = try stage(store, "ghost", bytes: 3)
+        OfflineFinalizer.apply(id: "ghost", staging: staging, moved: true, received: 3,
+                               statusCode: 200, contentRange: nil, contentLength: 3, etag: nil,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertTrue(store.items.isEmpty)
+    }
+
+    func testApplyFailsWhenNotMoved() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        OfflineFinalizer.apply(id: item.id, staging: store.stagingURL(for: item.id), moved: false, received: 0,
+                               statusCode: 200, contentRange: nil, contentLength: 4, etag: nil,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .failed(reason: "write_failed"))
+    }
 }
 
 #endif
