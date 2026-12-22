@@ -11,6 +11,7 @@ mod http;
 mod manage;
 pub mod media;
 mod net;
+pub mod proxy;
 mod ratelimit;
 pub mod retry;
 mod sync;
@@ -657,7 +658,8 @@ impl Engine {
                 let mut withheld: usize = 0;
                 let mut files: Vec<String> = Vec::new();
                 let sponsorblock = self.sponsorblock_enabled();
-                let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, sponsorblock, &control, &mut diag, &mut |line| {
+                let proxy_policy = std::sync::Arc::new(proxy::Policy::production());
+                let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, sponsorblock, proxy_policy, &control, &mut diag, &mut |line| {
                     if let Some(current) = read_progress(line) {
                         self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
                     } else if let Some(path) = line.strip_prefix("已下載：") {
