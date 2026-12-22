@@ -425,6 +425,58 @@ final class OfflineStoreTests: XCTestCase {
                                store: store, clearResumeData: { _ in })
         XCTAssertEqual(store.items.first?.state, .completed(bytes: 500))
     }
+
+    /// resumeAll runs on every scene-active transition, so it must not start a second
+    /// task for an item already downloading. An id already live in the session is
+    /// dropped; the rest resume. (Removing the `activeIDs` check makes the first
+    /// assertion match the second, turning this red.)
+    func testItemsToResumeDedupsActiveTasks() throws {
+        let store = OfflineStore(root: tempRoot())
+        let downloading = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 10)
+        store.update(downloading.id, .downloading(received: 5, total: 10))
+        let paused = try store.enqueue(sampleVideo(id: "j2"), origin: "https://a.example", etag: nil, expectedBytes: 10)
+        store.update(paused.id, .paused)
+
+        let resumed = Set(OfflinePolicy.itemsToResume(items: store.items, activeIDs: [downloading.id]).map(\.id))
+        XCTAssertEqual(resumed, [paused.id])
+
+        let all = Set(OfflinePolicy.itemsToResume(items: store.items, activeIDs: []).map(\.id))
+        XCTAssertEqual(all, [downloading.id, paused.id])
+    }
+
+    /// Dedup aside, resumeAll skips the already-completed and terminal failures
+    /// (expired/forbidden token) so a 401/403 never becomes a retry storm; a
+    /// retryable network failure is still picked up.
+    func testItemsToResumeSkipsCompletedAndTerminalFailures() throws {
+        let store = OfflineStore(root: tempRoot())
+        let done = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        store.update(done.id, .completed(bytes: 4))
+        let forbidden = try store.enqueue(sampleVideo(id: "j2"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        store.update(forbidden.id, .failed(reason: "unauthorized"))
+        let retryable = try store.enqueue(sampleVideo(id: "j3"), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        store.update(retryable.id, .failed(reason: "network"))
+
+        let resumed = Set(OfflinePolicy.itemsToResume(items: store.items, activeIDs: []).map(\.id))
+        XCTAssertEqual(resumed, [retryable.id])
+    }
+
+    /// A duplicate/late task can finish after an item is already completed; its
+    /// outcome — here a moved==false failure from the race on the shared staging
+    /// path — must not regress `completed` to `failed`. (Removing the completed
+    /// guard in apply turns this red.)
+    func testApplyDoesNotRegressCompletedItem() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        try Data(repeating: 1, count: 4).write(to: store.fileURL(for: item))
+        store.update(item.id, .completed(bytes: 4))
+        let staging = try stage(store, item.id, bytes: 0)
+        OfflineFinalizer.apply(id: item.id, staging: staging, moved: false, received: 0,
+                               statusCode: 200, contentRange: nil, contentLength: nil, etag: nil,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 4))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+    }
 }
 
 #endif

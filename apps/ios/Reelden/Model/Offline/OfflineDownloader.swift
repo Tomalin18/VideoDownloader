@@ -95,6 +95,22 @@ enum OfflineFinalizer {
             try? fm.removeItem(at: staging)
             return
         }
+        // Never regress a completed item. A redundant task (e.g. a duplicate from a
+        // repeated resumeAll, or a late retry) can finish after the item is already
+        // completed; applying its outcome — especially a moved==false failure from
+        // the race on the shared staging path — must not turn `completed` into
+        // `failed`. Drop the leftover staging file and keep the completed state.
+        // (Removing this guard makes the late-failure test red.)
+        // Never regress a completed item. A redundant task (e.g. a duplicate from a
+        // repeated resumeAll, or a late retry) can finish after the item is already
+        // completed; applying its outcome — especially a moved==false failure from
+        // the race on the shared staging path — must not turn `completed` into
+        // `failed`. Drop the leftover staging file and keep the completed state.
+        // (Removing this guard makes the late-failure test red.)
+        if case .completed = item.state {
+            try? fm.removeItem(at: staging)
+            return
+        }
         guard moved else {
             store.update(id, .failed(reason: "write_failed"))
             return
@@ -193,15 +209,21 @@ final class OfflineDownloader: NSObject {
         try? store.remove(id)
     }
 
-    /// Resumes items worth continuing (on launch or when back online): skips the
-    /// already-completed and terminal failures (e.g. an expired token), so a 401/403
-    /// never becomes a retry storm. A still-retryable failure (network) is picked up.
+    /// Resumes items worth continuing (on launch or when back online). Called on
+    /// every scene-active transition, so it first asks the session which tasks are
+    /// already live and dedups against them (`OfflinePolicy.itemsToResume`): without
+    /// this, each return to the foreground would start a second task for an in-flight
+    /// item, and the later duplicate (finishing with no moved file) could overwrite a
+    /// completed item and waste traffic. It also skips the already-completed and
+    /// terminal failures (e.g. an expired token), so a 401/403 never becomes a retry
+    /// storm. A still-retryable failure (network) is picked up.
     func resumeAll() {
-        for item in store.items {
-            switch item.state {
-            case .completed: continue
-            case .failed(let reason) where OfflineFinalizer.isTerminalFailure(reason): continue
-            default: startTask(for: item, resumeData: readResumeData(for: item.id))
+        session.getTasksWithCompletionHandler { _, _, downloads in
+            let activeIDs = Set(downloads.compactMap { $0.taskDescription })
+            DispatchQueue.main.async {
+                for item in OfflinePolicy.itemsToResume(items: self.store.items, activeIDs: activeIDs) {
+                    self.startTask(for: item, resumeData: self.readResumeData(for: item.id))
+                }
             }
         }
     }

@@ -112,6 +112,25 @@ enum OfflinePolicy {
     static func playbackLocalURL(enabled: Bool, completed: URL?) -> URL? {
         enabled ? completed : nil
     }
+
+    /// Which items `resumeAll` should (re)start, given the ids of the download
+    /// tasks already live in the background session. Dedups against `activeIDs`
+    /// so returning to the foreground never starts a second task for an item that
+    /// is already downloading — a duplicate task's late finish can otherwise
+    /// regress a completed item and waste traffic. Also skips the already-
+    /// completed and terminal failures (e.g. an expired token), so a 401/403 never
+    /// becomes a retry storm. (Removing the `activeIDs` check makes the dedup test
+    /// red.)
+    static func itemsToResume(items: [OfflineItem], activeIDs: Set<String>) -> [OfflineItem] {
+        items.filter { item in
+            if activeIDs.contains(item.id) { return false }
+            switch item.state {
+            case .completed: return false
+            case .failed(let reason) where OfflineFinalizer.isTerminalFailure(reason): return false
+            default: return true
+            }
+        }
+    }
 }
 
 #endif
