@@ -1,11 +1,24 @@
 name: CI
 on:
+  # Only the mainline branches run CI on push; feature/fix branches run via the
+  # pull_request event instead, so each PR commit runs CI once (not twice), which
+  # halves demand on the scarce macOS-hosted runner pool.
   push:
+    branches: [main, dev]
   pull_request:
 
 # CI only reads the repository; no job pushes or publishes.
 permissions:
   contents: read
+
+# One in-flight run per pull request (its ref is refs/pull/<n>/merge): a new push
+# to the PR cancels the superseded run, cutting duplicate demand on the scarce
+# macOS-hosted runner pool. Branch pushes — including merges to main — are never
+# cancelled (cancel-in-progress is true only for pull_request events), so a run on
+# main always completes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
