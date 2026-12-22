@@ -675,11 +675,25 @@ final class OfflineStoreTests: XCTestCase {
     func testReconcileDropsStaleProgress() throws {
         let store = OfflineStore(root: tempRoot())
         let live = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: nil)
+        let gone = try store.enqueue(sampleVideo(id: "j2"), origin: "https://a.example", etag: nil, expectedBytes: nil)
         store.recordProgress(id: live.id, seconds: 10, duration: 100, at: 1)
-        store.recordProgress(id: "https://a.example|gone/0", seconds: 10, duration: 100, at: 1)
+        store.recordProgress(id: gone.id, seconds: 10, duration: 100, at: 1)
+        // Removing an item leaves its progress entry behind until reconcile prunes it —
+        // the real path by which progress goes stale (recordProgress itself refuses
+        // unknown ids, see testRecordProgressIgnoresUnknownItem).
+        try store.remove(gone.id)
         store.reconcile()
         XCTAssertNotNil(store.progress[live.id])
-        XCTAssertNil(store.progress["https://a.example|gone/0"])
+        XCTAssertNil(store.progress[gone.id])
+    }
+
+    /// recordProgress never creates a position from nothing: an id not in the catalog
+    /// is ignored, so progress can't accumulate for a video that was never downloaded.
+    /// (Removing the existence guard in recordProgress turns this red.)
+    func testRecordProgressIgnoresUnknownItem() throws {
+        let store = OfflineStore(root: tempRoot())
+        store.recordProgress(id: "https://a.example|ghost/0", seconds: 10, duration: 100, at: 1)
+        XCTAssertTrue(store.progress.isEmpty)
     }
 
     /// A corrupt catalog must never let cleanup wipe the downloaded files. `load`

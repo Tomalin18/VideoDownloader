@@ -272,6 +272,11 @@ final class OfflineStore {
     /// Upserts a locally-recorded playback position for `id`, marked unsynced so
     /// Line 3 can later drain it. Never POSTs anything.
     func recordProgress(id: String, seconds: Double, duration: Double, at updatedAt: Int64) {
+        // Only record for an item that is actually in the catalog: never conjure a
+        // position for a video that was never downloaded, so progress can't accumulate
+        // for streamed-only playback. (Removing this guard makes
+        // testRecordProgressIgnoresUnknownItem red.)
+        guard items.contains(where: { $0.id == id }) else { return }
         progress[id] = OfflineProgress(seconds: seconds, duration: duration, updatedAt: updatedAt, synced: false)
         persist()
     }
