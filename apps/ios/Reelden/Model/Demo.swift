@@ -228,7 +228,7 @@ actor DemoBackend {
         ]
     }
 
-    func settings() -> Settings { Settings(sponsorblock: sponsorblockOn) }
+    func settings() -> AppSettings { AppSettings(sponsorblock: sponsorblockOn) }
 
     func setSponsorblock(_ enabled: Bool) { sponsorblockOn = enabled }
 

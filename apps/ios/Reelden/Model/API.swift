@@ -121,8 +121,9 @@ private struct ChapterList: Decodable {
     let chapters: [Chapter]
 }
 
-/// Host-wide player settings.
-struct Settings: Decodable {
+/// Host-wide player settings. Named `AppSettings` (not `Settings`) so it does not
+/// shadow SwiftUI's `Settings` scene used by the Mac library app's `@main` body.
+struct AppSettings: Decodable {
     let sponsorblock: Bool
 }
 
@@ -283,9 +284,9 @@ struct API {
         return try JSONDecoder().decode(ChapterList.self, from: data).chapters
     }
 
-    func settings() async throws -> Settings {
+    func settings() async throws -> AppSettings {
         if host.isDemo { return await DemoBackend.shared.settings() }
-        return try JSONDecoder().decode(Settings.self, from: try await send(request("/api/settings")))
+        return try JSONDecoder().decode(AppSettings.self, from: try await send(request("/api/settings")))
     }
 
     /// Turns segment marking on or off (owner only; a non-owner request throws).
