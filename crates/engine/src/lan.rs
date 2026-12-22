@@ -246,6 +246,8 @@ mod tests {
         proto: Arc<Mutex<Option<String>>>,
         host: Arc<Mutex<Option<String>>>,
         target: Arc<Mutex<Option<String>>>,
+        /// Client-supplied forwarding headers that leaked through (must be empty).
+        leaked: Arc<Mutex<Vec<String>>>,
     }
 
     #[tokio::test]
@@ -268,6 +270,11 @@ mod tests {
                             *recorder.host.lock().unwrap() =
                                 req.headers().get(HOST).map(|v| v.to_str().unwrap().to_string());
                             *recorder.target.lock().unwrap() = Some(req.uri().to_string());
+                            // A trusted loopback proxy must not let the client forge
+                            // who/where the request came from: these must be stripped.
+                            let leaked: Vec<String> = ["x-forwarded-for", "x-forwarded-host", "forwarded"]
+                                .into_iter().filter(|h| req.headers().contains_key(*h)).map(str::to_string).collect();
+                            *recorder.leaked.lock().unwrap() = leaked;
                             Ok::<_, io::Error>(Response::new(Full::new(Bytes::from_static(b"ok"))))
                         }
                     });
@@ -298,11 +305,15 @@ mod tests {
         let tls_stream = connector.connect(domain, tcp).await.unwrap();
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls_stream)).await.unwrap();
         tokio::spawn(conn);
-        // The client tries to spoof the scheme; the proxy must overwrite it.
+        // The client tries to spoof the scheme and to forge forwarding headers; the
+        // proxy must overwrite the scheme and strip the forged forwarding headers.
         let request = Request::builder()
             .uri("/api/jobs?x=1")
             .header(HOST, "reelden.local")
             .header("x-forwarded-proto", "http")
+            .header("x-forwarded-for", "9.9.9.9")
+            .header("x-forwarded-host", "evil.example")
+            .header("forwarded", "for=9.9.9.9;host=evil.example;proto=http")
             .body(Full::<Bytes>::new(Bytes::new()))
             .unwrap();
         let response = sender.send_request(request).await.unwrap();
@@ -313,6 +324,8 @@ mod tests {
         assert_eq!(seen.proto.lock().unwrap().as_deref(), Some("https"), "proxy must stamp https, overwriting the client value");
         assert_eq!(seen.host.lock().unwrap().as_deref(), Some("reelden.local"));
         assert_eq!(seen.target.lock().unwrap().as_deref(), Some("/api/jobs?x=1"));
+        assert!(seen.leaked.lock().unwrap().is_empty(),
+            "client-supplied forwarding headers must be stripped, but these leaked: {:?}", seen.leaked.lock().unwrap());
     }
 
     // A verifier that accepts exactly one pinned leaf fingerprint — the same rule

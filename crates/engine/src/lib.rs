@@ -963,14 +963,22 @@ pub fn launch(settings: Settings) -> Result<Instance, String> {
     let router = http::router(engine.clone());
     // LAN-first (PR-2c #49): terminate TLS on the private interfaces and reverse
     // proxy to the loopback engine, reusing the hardened `admit` path. Best effort
-    // — a failed identity or a busy address skips LAN without failing startup.
+    // — a failed identity or a busy address skips LAN without failing startup. The
+    // proxy must forward to the port the engine actually bound: `settings.port` may
+    // be 0 (an ephemeral port, as in tests), so read it back from the listener
+    // rather than forwarding to 127.0.0.1:0, which nothing listens on.
+    let engine_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(0);
     let lan_tls = engine.lan.as_ref().and_then(|state| {
+        if engine_port == 0 {
+            eprintln!("video-engine: LAN direct access disabled — the engine port is not known");
+            return None;
+        }
         lan::load_or_generate(&settings.state.join("lan"), &video_core::lan::private_interfaces(), &state.name)
             .and_then(|id| lan::tls_config(&id))
             .ok()
             .map(|tls| (state.port, tls))
     });
-    let lan_upstream = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), settings.port);
+    let lan_upstream = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), engine_port);
     let server = std::thread::Builder::new().name("video-http".into()).spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().expect("tokio runtime");
         runtime.block_on(async move {
