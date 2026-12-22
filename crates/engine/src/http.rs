@@ -74,6 +74,7 @@ pub fn router(engine: Shared) -> Router {
         .route("/api/bookmarks/{job_id}/{position}", get(list_bookmarks).post(add_bookmark))
         .route("/api/bookmark/{bookmark_id}/{action}", post(change_bookmark))
         .route("/api/origins", get(origins))
+        .route("/api/connection", get(connection))
         .route("/api/lan", get(lan_descriptor))
         .route("/api/push", get(push_key).post(push_subscribe))
         .route("/api/push/unsubscribe", post(push_unsubscribe))
@@ -1186,6 +1187,35 @@ mod tests {
     }
 
     #[test]
+    fn connection_via_classifies_each_path() {
+        // Tailscale host name wins outright, so a forged relay stamp over the
+        // tailnet cannot pass as the slow relay path.
+        assert_eq!(connection_via("mac.tail1234.ts.net", true, false), "tailscale");
+        assert_eq!(connection_via("mac.tail1234.ts.net", false, false), "tailscale");
+        // Relay: stamped (already gated on the trusted loopback proxy by the caller).
+        assert_eq!(connection_via("ab12cd34.relay.example.com", true, false), "relay");
+        // Same-network direct address.
+        assert_eq!(connection_via("192.168.1.50", false, true), "lan");
+        // Reachable, but none of the above.
+        assert_eq!(connection_via("example.com", false, false), "direct");
+    }
+
+    #[test]
+    fn relay_stamp_trusted_only() {
+        // Believed only from the trusted loopback proxy carrying "relay".
+        assert!(relay_stamped(true, Some("relay")));
+        // Forged by a non-loopback peer (trusted == false): ignored, even verbatim.
+        assert!(!relay_stamped(false, Some("relay")));
+        // Trusted proxy but not a relay stamp.
+        assert!(!relay_stamped(true, Some("lan")));
+        assert!(!relay_stamped(true, None));
+        // End to end: a forged stamp from a non-trusted peer never classifies as
+        // the relay path (falls through to lan/direct instead).
+        assert_eq!(connection_via("192.168.1.9", relay_stamped(false, Some("relay")), true), "lan");
+        assert_eq!(connection_via("example.com", relay_stamped(false, Some("relay")), false), "direct");
+    }
+
+    #[test]
     fn requested_kind_maps_audio_flag() {
         assert_eq!(requested_kind(&json!({ "audio": true })), Ok("audio"));
         assert_eq!(requested_kind(&json!({})), Ok("video"));
@@ -1770,6 +1800,50 @@ mod tests {
 /// Every address of this host, primary first (the phone app picks the fastest).
 async fn origins(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
     Json(json!({ "origins": engine.origins, "current": context.origin })).into_response()
+}
+
+/// Header the relay client stamps on requests it forwards to the engine, so the
+/// engine can tell a request arrived over the relay. Kept in sync with
+/// `crates/relay/src/frame.rs` `VIA_HEADER`.
+const VIA_HEADER: &str = "x-reelden-via";
+
+/// Which path a request reached the engine over, as the host sees it:
+/// `relay` (our relay, the slow path), `tailscale` (reached over the tailnet;
+/// the phone decides direct-vs-relayed from round-trip time, which the host can't
+/// see for this flow), `lan` (same network, fastest) or `direct` (some other
+/// reachable address). A phone-supplied relay stamp is ignored: a Tailscale host
+/// name wins, and the stamp is trusted only from the loopback proxy (and the
+/// relay strips any the phone sent), so a phone cannot force a false `relay`.
+fn connection_via(host_name: &str, relay: bool, in_lan: bool) -> &'static str {
+    if host_name.ends_with(".ts.net") {
+        "tailscale"
+    } else if relay {
+        "relay"
+    } else if in_lan {
+        "lan"
+    } else {
+        "direct"
+    }
+}
+
+/// Whether to believe a request's relay stamp: only from the trusted loopback
+/// proxy. A stamp from any other peer is a forgery and must be ignored, so the
+/// `trusted` gate here is load-bearing, not cosmetic.
+fn relay_stamped(trusted: bool, via: Option<&str>) -> bool {
+    trusted && via == Some("relay")
+}
+
+/// Tells a paired phone how it reached this host, so it can show the connection
+/// and drop to the 720p copy on the slow paths. Latency is measured by the phone
+/// (timing this request), not reported here.
+async fn connection(State(engine): State<Shared>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
+    let peer = canonical(peer.ip());
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let name = net::host_name(host).to_lowercase();
+    let trusted = engine.trusted_proxy == Some(peer);
+    let relay = relay_stamped(trusted, headers.get(VIA_HEADER).and_then(|v| v.to_str().ok()));
+    let in_lan = engine.networks.iter().any(|network| network.contains(peer));
+    Json(json!({ "via": connection_via(&name, relay, in_lan) })).into_response()
 }
 
 #[derive(serde::Deserialize)]
