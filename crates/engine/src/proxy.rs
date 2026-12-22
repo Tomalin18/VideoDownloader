@@ -28,10 +28,34 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+/// Proxy-related environment variables that must not reach a spawned child. Both
+/// cases are listed because the lower- and upper-case forms are distinct keys.
+pub(crate) const PROXY_ENV_VARS: [&str; 8] = [
+    "http_proxy", "HTTP_PROXY",
+    "https_proxy", "HTTPS_PROXY",
+    "no_proxy", "NO_PROXY",
+    "all_proxy", "ALL_PROXY",
+];
+
+/// Removes every inherited proxy variable from `command`'s environment before it is
+/// spawned. The download pipeline points yt-dlp at this filtering proxy with
+/// `--proxy`, but an inherited `no_proxy`/`NO_PROXY` would make it ignore `--proxy`
+/// and connect directly (defeating the SSRF filter), and an inherited
+/// `http(s)_proxy`/`all_proxy` could steer a child at some other proxy. Media tools
+/// (ffmpeg/ffprobe) take only local file paths, so they never need a proxy either;
+/// scrubbing them is harmless and keeps a crafted input from being routed anywhere.
+/// Every network-capable child the engine spawns for its own work goes through this.
+pub(crate) fn scrub_proxy_env(command: &mut Command) {
+    for key in PROXY_ENV_VARS {
+        command.env_remove(key);
+    }
+}
 
 /// Largest request head (request line + headers) the proxy will read, so a client
 /// cannot make it buffer without bound.
