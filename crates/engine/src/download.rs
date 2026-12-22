@@ -236,6 +236,16 @@ fn format_flags(audio: bool) -> Vec<&'static str> {
     }
 }
 
+/// Fixed flags that ask yt-dlp to label known in-video segments as chapters and
+/// embed both those and any native chapters into the file (a container remux, not
+/// a re-encode). The category list is a constant and never carries user input, so
+/// the #44 invariant holds. Marking only — segments are never cut (`--sponsorblock
+/// -remove` is never used). Only effective on sources that expose this data; a
+/// no-op elsewhere. Added only when the owner has turned the feature on.
+fn sponsorblock_flags() -> Vec<&'static str> {
+    vec!["--embed-chapters", "--sponsorblock-mark", "sponsor,selfpromo,interaction"]
+}
+
 /// Minimum acceptable yt-dlp release (`YYYY.MM.DD`). Chosen to include the fixes
 /// for the command-execution / arbitrary-write advisories the engine's hardening
 /// guards against (the latest of which shipped 2026.06.09: `--exec` execution and
@@ -279,9 +289,12 @@ pub fn ytdlp_below_min(line: &str) -> bool {
 /// after the `--` separator. No dangerous option is ever added (see
 /// [`DANGEROUS_FLAGS`]); `--print-to-file`/`before_dl` plus the ready marker are
 /// included only for the first attempt (`before_marker`).
-fn download_argv(directory: &Path, template: &str, audio: bool, before_marker: Option<&Path>, url: &str) -> Vec<OsString> {
+fn download_argv(directory: &Path, template: &str, audio: bool, sponsorblock: bool, before_marker: Option<&Path>, url: &str) -> Vec<OsString> {
     let mut args = options(directory, template);
     args.extend(format_flags(audio).into_iter().map(OsString::from));
+    if sponsorblock {
+        args.extend(sponsorblock_flags().into_iter().map(OsString::from));
+    }
     if let Some(marker) = before_marker {
         args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
         args.push(marker.as_os_str().to_owned());
@@ -303,7 +316,7 @@ fn needs_browser(lines: &[String]) -> bool {
 /// video before starting, the browser detector looks for the player's media URL.
 /// `name` (from [`chosen_name`]) replaces the video title in the file name.
 /// `audio` requests an audio-only download (m4a); see [`format_flags`].
-pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, control: &Control, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> bool {
+pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, audio: bool, sponsorblock: bool, control: &Control, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> bool {
     if let Some(tool) = tools.missing() {
         on_line(&format!("ERROR: 缺少 {tool}"));
         diag.missing_tool(tool);
@@ -324,7 +337,7 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     }
     let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
     let _ = std::fs::write(&marker, b"");
-    let args = download_argv(directory, &named(name, NAME_SUFFIX), audio, Some(&marker), url);
+    let args = download_argv(directory, &named(name, NAME_SUFFIX), audio, sponsorblock, Some(&marker), url);
     let mut seen = Vec::new();
     let (success, _) = step(tools, &ytdlp, &args, control, true, diag, &mut |line| {
         seen.push(line.to_string());
@@ -356,7 +369,9 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     // Different players often share manifest names such as index.m3u8.
     let digest = hex::encode(Sha256::digest(url.as_bytes()));
     let template = named(name, &format!("[browser-{}].%(ext)s", &digest[..16]));
-    let args = download_argv(directory, &template, audio, None, media);
+    // The browser fallback downloads a direct media URL; segment data would not
+    // apply, so chapter marking is never requested here.
+    let args = download_argv(directory, &template, audio, false, None, media);
     step(tools, &ytdlp, &args, control, true, diag, on_line).0
 }
 
@@ -577,7 +592,7 @@ mod tests {
         let out = dir.join("out");
         let control = Control::default();
         let mut diag = Diagnostics::new();
-        let ok = download(&tools, &url, Some("clip"), &out, true, &control, &mut diag, &mut |_| {});
+        let ok = download(&tools, &url, Some("clip"), &out, true, false, &control, &mut diag, &mut |_| {});
         assert!(ok, "audio-only download of a muxed source should succeed");
         let produced: Vec<_> = std::fs::read_dir(&out)
             .unwrap()
@@ -618,7 +633,7 @@ mod tests {
         let dir = Path::new("/tmp/reelden-argv-out");
         let marker = Path::new("/tmp/reelden-argv-marker");
         let template = named(Some(&name), NAME_SUFFIX);
-        let args = download_argv(dir, &template, false, Some(marker), url);
+        let args = download_argv(dir, &template, false, false, Some(marker), url);
 
         // No element is a dangerous option, in exact or `--flag=value` form.
         for arg in &args {
@@ -649,11 +664,48 @@ mod tests {
     fn browser_fallback_argv_passes_media_url_positionally() {
         // The browser-fallback media URL is likewise only ever positional after --.
         let media = "https://93.184.216.34/index.m3u8";
-        let args = download_argv(Path::new("/tmp/o"), &named(None, "[browser-abcd].%(ext)s"), false, None, media);
+        let args = download_argv(Path::new("/tmp/o"), &named(None, "[browser-abcd].%(ext)s"), false, false, None, media);
         // No ready marker / before_dl on the fallback run.
         assert!(!args.iter().any(|a| a == "--print-to-file"), "fallback run omits before_dl");
         let sep = args.iter().position(|a| a == "--").expect("a -- separator");
         assert_eq!(args[sep + 1].to_string_lossy(), media);
+    }
+
+    /// Segment-marking flags appear only when the owner enabled the feature, the
+    /// category list is the fixed constant, and the file is never cut: the removing
+    /// variant is never present either way.
+    #[test]
+    fn sponsorblock_flags_present_only_when_enabled() {
+        let url = "https://example.com/v";
+        let template = named(None, NAME_SUFFIX);
+        let has = |args: &[OsString], flag: &str| args.iter().any(|a| a == flag);
+
+        let off = download_argv(Path::new("/tmp/o"), &template, false, false, None, url);
+        assert!(!has(&off, "--sponsorblock-mark"), "disabled: no marking flag");
+        assert!(!has(&off, "--embed-chapters"), "disabled: no embed-chapters");
+
+        let on = download_argv(Path::new("/tmp/o"), &template, false, true, None, url);
+        assert!(has(&on, "--sponsorblock-mark"), "enabled: marking flag present");
+        assert!(has(&on, "--embed-chapters"), "enabled: chapters embedded");
+        let mark = on.iter().position(|a| a == "--sponsorblock-mark").unwrap();
+        assert_eq!(on[mark + 1].to_string_lossy(), "sponsor,selfpromo,interaction", "fixed category list");
+
+        for args in [&off, &on] {
+            assert!(!has(args, "--sponsorblock-remove"), "segments are never cut");
+        }
+    }
+
+    /// Even with marking enabled, the argv carries no dangerous option and no
+    /// user-controlled text beyond the positional URL and the --output template.
+    #[test]
+    fn sponsorblock_adds_no_dangerous_flag() {
+        let args = download_argv(Path::new("/tmp/o"), &named(None, NAME_SUFFIX), false, true, None, "https://example.com/v");
+        for arg in &args {
+            let text = arg.to_string_lossy();
+            for bad in DANGEROUS_FLAGS {
+                assert!(text != *bad && !text.starts_with(&format!("{bad}=")), "marking must not add {bad}");
+            }
+        }
     }
 
     #[cfg(unix)]

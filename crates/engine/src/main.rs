@@ -74,7 +74,9 @@ fn download_cli(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
         let mut diag = video_engine::diagnostics::Diagnostics::new();
-        ok &= download::download(&tools, &url, None, &directory, audio, &control, &mut diag, &mut |line| println!("{line}"));
+        // The standalone CLI never marks segments (that is an engine-side,
+        // owner-controlled option); always pass `false`.
+        ok &= download::download(&tools, &url, None, &directory, audio, false, &control, &mut diag, &mut |line| println!("{line}"));
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }

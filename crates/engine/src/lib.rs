@@ -389,6 +389,21 @@ impl Engine {
         self.layout.unfiled()
     }
 
+    /// Whether the owner has turned on labelling known in-video segments as
+    /// skippable chapters (stored in `meta`; off by default). Read before each
+    /// download to decide whether the fixed marking flags are passed to yt-dlp.
+    pub(crate) fn sponsorblock_enabled(&self) -> bool {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM meta WHERE key='sponsorblock'", [], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
+    }
+
     /// Plain-language failure text for a stored error code, from the bundled
     /// locale. Clients prefer this; older clients fall back to the raw `error`
     /// code, and this returns `None` for a code the locale does not cover.
@@ -592,7 +607,8 @@ impl Engine {
                 let mut stored = diagnostics::MessageLog::new();
                 let mut withheld: usize = 0;
                 let mut files: Vec<String> = Vec::new();
-                let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, &control, &mut diag, &mut |line| {
+                let sponsorblock = self.sponsorblock_enabled();
+                let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, sponsorblock, &control, &mut diag, &mut |line| {
                     if let Some(current) = read_progress(line) {
                         self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
                     } else if let Some(path) = line.strip_prefix("已下載：") {
