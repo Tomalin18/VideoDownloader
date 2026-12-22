@@ -1,7 +1,7 @@
 # App Store 中繼資料（草稿）
 
 主語言：**繁體中文（zh-Hant）**，與 `apps/ios/project.yml` 的 `developmentLanguage: zh-Hant` 一致。
-Bundle ID：`app.reelden.mobile`（見 project.yml）。版本沿用工作區 `Cargo.toml`（目前 0.6.0）。
+Bundle ID：`app.reelden.mobile`（見 project.yml）。版本沿用工作區 `Cargo.toml`（目前 0.6.1）。
 
 > 定位刻意寫成「連到你自己電腦的私人媒體客戶端」，不是「影片下載器」。描述、關鍵字、截圖文字**都不點名任何第三方影音網站**，也不把「貼網址存影片」當主打賣點。原因見 [`review-risk.md`](review-risk.md)。
 

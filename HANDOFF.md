@@ -1,4 +1,4 @@
-# Reelden 交接｜架構現況（0.6.0）
+# Reelden 交接｜架構現況（0.6.1）
 
 > 本文描述目前 `main` 上的 Rust + SwiftUI 架構，取代先前的 Flask 版交接。所有內容取自實際程式與文件；不確定或待人工驗收的項目標註「待確認」。產品方向、競品與收費假設見 [docs/PRD.md](docs/PRD.md)。
 
@@ -16,7 +16,7 @@
 
 ## 模組（Rust workspace）
 
-工作區定義於根目錄 `Cargo.toml`，版本統一由 `[workspace.package] version` 提供（目前 0.6.0，Mac／Windows／iPhone 共用同一版本號）。edition 2021、rust-version 1.92。
+工作區定義於根目錄 `Cargo.toml`，版本統一由 `[workspace.package] version` 提供（目前 0.6.1，Mac／Windows／iPhone 共用同一版本號）。edition 2021、rust-version 1.92。
 
 | Crate / 目錄 | 套件名 | 職責 |
 |---|---|---|
@@ -88,7 +88,7 @@
   - Windows 實機驗收（Homebrew 的 Wine 已停用，需實機或 CI）。
   - iPhone TestFlight 狀態（分開看，避免照搬互相矛盾的舊進度）：
     - 歷史文件記載曾上傳（`docs/PRD.md` 的 M7 寫 0.2.0 已上傳 TestFlight、M8 記 Developer ID 簽章與公證已驗證）。
-    - **0.6.0 當前是否已在 TestFlight 處理完成／可測，本地查不到**——需查 App Store Connect 才能確認；程式只能證明下一次產生用 0.6.0（`apps/ios/generate.sh`、`project.yml`）且有上傳流程（`apps/ios/release.sh`），無法證明 0.6.0 現已在 TestFlight。
+    - 2026-12-22 查詢 App Store Connect：上一版 0.6.0（202612211427）為 `VALID`；0.6.1 尚未上傳。下一次原生 iPhone／Mac 建置版本由 `Cargo.toml` 帶入，組建號由 `apps/ios/generate.sh` 以 UTC 時間戳產生；上傳後仍需另查處理狀態。
     - 仍待：Apple Developer 帳號與發布流程的實機驗收。
   - 原生 App 的 APNs 推播：未完成（M4／M7 P1）。
   - iPhone 原生 App 其餘 P1：睡眠定時、手勢、離線下載、字幕。
