@@ -245,13 +245,38 @@ struct API {
         try await send(request("/api/jobs/\(job.id)", method: "POST", body: body))
     }
 
-    func saveProgress(_ video: Video, seconds: Double, duration: Double) async {
+    /// Saves the playback position. `updatedAt` (seconds since 1970) is the moment
+    /// it was watched; the host keeps the newest per device, so a later upload of an
+    /// older position is ignored. If the save can't reach the host it is queued and
+    /// retried; a successful save also drains any backlog for this host.
+    func saveProgress(_ video: Video, seconds: Double, duration: Double,
+                      updatedAt: Int64 = Int64(Date().timeIntervalSince1970)) async {
         if host.isDemo {
             return await DemoBackend.shared.saveProgress(id: video.job.id, position: video.position,
-                                                         seconds: seconds, duration: duration)
+                                                         seconds: seconds, duration: duration, updatedAt: updatedAt)
         }
-        let body: [String: Any] = ["id": video.job.id, "position": video.position, "seconds": seconds, "duration": duration]
-        _ = try? await send(request("/api/progress", method: "POST", body: body))
+        let pending = PendingProgress(origin: host.origin, id: video.job.id, position: video.position,
+                                      seconds: seconds, duration: duration, updatedAt: updatedAt)
+        do {
+            try await postProgress(pending)
+            await ProgressQueue.shared.flush(self)
+        } catch {
+            await ProgressQueue.shared.enqueue(pending)
+        }
+    }
+
+    /// Posts one progress save to the host (throws on any failure). Used by
+    /// `saveProgress` and by the offline queue's replay.
+    func postProgress(_ p: PendingProgress) async throws {
+        let body: [String: Any] = ["id": p.id, "position": p.position, "seconds": p.seconds,
+                                   "duration": p.duration, "updated_at": p.updatedAt]
+        _ = try await send(request("/api/progress", method: "POST", body: body))
+    }
+
+    /// Retries any queued progress saves for this host (offline → online).
+    func flushProgress() async {
+        if host.isDemo { return }
+        await ProgressQueue.shared.flush(self)
     }
 
     func thumbnail(_ video: Video) -> URLRequest {

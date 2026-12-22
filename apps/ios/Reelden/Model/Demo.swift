@@ -201,11 +201,12 @@ actor DemoBackend {
         }
     }
 
-    func saveProgress(id: String, position: Int, seconds: Double, duration: Double) {
+    func saveProgress(id: String, position: Int, seconds: Double, duration: Double,
+                      updatedAt: Int64 = Int64(Date().timeIntervalSince1970)) {
         replace(id) { job in
             var watched = job.watched ?? [:]
             watched[String(position)] = Job.Watched(seconds: seconds, duration: duration,
-                                                     updated_at: Int64(Date().timeIntervalSince1970))
+                                                     updated_at: updatedAt)
             return Job(id: job.id, title: job.title, host: job.host, status: job.status, error: job.error,
                        files: job.files, folder: job.folder, progress: job.progress,
                        variants: job.variants, watched: watched, kind: job.kind)
