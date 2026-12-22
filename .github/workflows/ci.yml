@@ -1,6 +1,10 @@
 name: CI
 on:
+  # Only the mainline branches run CI on push; feature/fix branches run via the
+  # pull_request event instead, so each PR commit runs CI once (not twice), which
+  # halves demand on the scarce macOS-hosted runner pool.
   push:
+    branches: [main, dev]
   pull_request:
 
 # CI only reads the repository; no job pushes or publishes.
