@@ -21,29 +21,40 @@ pub const WINDOW: u8 = 5;
 /// `WINDOW_SIZE` unconsumed bytes per stream. 4 MiB quadruples throughput over
 /// the original 1 MiB (measured: ~53→211 Mbps at 150 ms RTT; see
 /// examples/window_bench.rs). To stop many concurrent streams from multiplying
-/// that into gigabytes, full windows are drawn from a shared [`WINDOW_BUDGET`];
-/// once it is spent, further streams fall back to [`MIN_WINDOW`].
+/// that into gigabytes, *every* window — full or minimum — is drawn from a shared
+/// [`WINDOW_BUDGET`]; see [`window_for`].
 pub const WINDOW_SIZE: u32 = 4 * 1024 * 1024;
-/// Fallback per-stream window once the full-window budget is spent. Equal to the
-/// original pre-4-MiB window, so a stream that misses out is no worse off than
-/// before this change.
+/// Smallest per-stream window. Equal to the original pre-4-MiB window, so a
+/// stream that cannot get a full one is no worse off than before this change.
 pub const MIN_WINDOW: u32 = 1024 * 1024;
-/// Ceiling on the full-size (`WINDOW_SIZE`) windows a single host's streams may
-/// hold at once. With one 4 MiB window costing memory on the relay, this caps
-/// the full-window buffering per host at 256 MiB regardless of stream count;
-/// streams past the budget use `MIN_WINDOW`.
+/// Ceiling on the window bytes a single host's streams may hold at once, across
+/// *all* of them (full and minimum alike). This hard-caps per-host buffering on
+/// the relay at 256 MiB regardless of stream count. It is exactly
+/// `MAX_STREAMS * MIN_WINDOW` (see `server::MAX_STREAMS`), so up to `MAX_STREAMS`
+/// minimum-window streams fit; a full window costs four minimums, so while any
+/// are open, fewer streams fit — see [`window_for`].
 pub const WINDOW_BUDGET: usize = 256 * 1024 * 1024;
+// The budget is sized to exactly fit MAX_STREAMS (server.rs) minimum windows, so
+// a minimum-window stream is always admissible until the stream cap itself is
+// reached. If any of these constants changes, revisit window_for's guarantee.
+const _: () = assert!(WINDOW_BUDGET == 256 * MIN_WINDOW as usize);
 
-/// The window (bytes) a new stream should get, given how many bytes of
-/// full-window budget are already reserved by other active streams: the full
-/// [`WINDOW_SIZE`] while it still fits inside [`WINDOW_BUDGET`], otherwise the
-/// smaller [`MIN_WINDOW`]. Keeps full-window reservations from exceeding the
-/// budget no matter how many streams are open.
+/// The window (bytes) a new stream gets, given how many bytes are already
+/// reserved by the host's active streams. Every window is charged to the single
+/// [`WINDOW_BUDGET`], so the reserved total — and the relay's per-host buffering —
+/// never exceeds it: the stream gets the full [`WINDOW_SIZE`] while that still
+/// fits, otherwise [`MIN_WINDOW`] while *that* still fits, otherwise `0`, meaning
+/// the budget is spent and the caller must reset the stream rather than push the
+/// total over the cap. (Before this fix only full windows were charged, so
+/// minimum-window streams past the budget were uncounted and the per-host total
+/// could reach `64*4 + 192*1 = 448` MiB.)
 pub fn window_for(reserved: usize) -> usize {
     if reserved + WINDOW_SIZE as usize <= WINDOW_BUDGET {
         WINDOW_SIZE as usize
-    } else {
+    } else if reserved + MIN_WINDOW as usize <= WINDOW_BUDGET {
         MIN_WINDOW as usize
+    } else {
+        0
     }
 }
 /// Largest DATA payload.
@@ -137,28 +148,40 @@ mod tests {
     }
 
     #[test]
-    fn window_budget_caps_full_windows() {
+    fn window_budget_caps_every_window() {
         let full = WINDOW_SIZE as usize;
         let min = MIN_WINDOW as usize;
         // Full window while it fits in the budget.
         assert_eq!(window_for(0), full);
         assert_eq!(window_for(WINDOW_BUDGET - full), full); // exactly the last full slot
-        // One byte past room for a full window: fall back to the small window.
+        // One byte past room for a full window: fall back to the minimum window,
+        // as long as the minimum still fits.
         assert_eq!(window_for(WINDOW_BUDGET - full + 1), min);
-        assert_eq!(window_for(WINDOW_BUDGET), min);
-        assert_eq!(window_for(WINDOW_BUDGET * 2), min);
-        // Reserving only full windows never exceeds the budget: walking the grant
-        // sequence, the reserved total tops out at WINDOW_BUDGET.
+        assert_eq!(window_for(WINDOW_BUDGET - min), min); // the last minimum slot
+        // Past the budget there is nothing to grant: 0 means "reset the stream".
+        // (Before the fix this returned MIN_WINDOW, leaving minimum windows
+        // uncounted and letting the per-host total exceed WINDOW_BUDGET — the
+        // mutation that must turn this test red.)
+        assert_eq!(window_for(WINDOW_BUDGET - min + 1), 0);
+        assert_eq!(window_for(WINDOW_BUDGET), 0);
+        assert_eq!(window_for(WINDOW_BUDGET * 2), 0);
+
+        // Worst case across every arrival pattern: charging each grant (full or
+        // minimum) to the shared budget, the reserved total never exceeds it, no
+        // matter how many streams try to open.
         let mut reserved = 0usize;
-        let mut full_streams = 0;
-        for _ in 0..1000 {
+        let mut granted = 0usize;
+        for _ in 0..(10 * WINDOW_BUDGET / min) {
             let w = window_for(reserved);
-            if w == full {
-                reserved += full;
-                full_streams += 1;
+            if w == 0 {
+                break; // budget spent: the stream would be reset
             }
+            assert!(w >= min);
+            reserved += w;
+            granted += w;
+            assert!(reserved <= WINDOW_BUDGET, "a grant pushed the reserved total over the budget: {reserved}");
         }
-        assert!(reserved <= WINDOW_BUDGET, "full-window reservations exceeded the budget: {reserved}");
-        assert_eq!(full_streams, WINDOW_BUDGET / full, "budget should admit exactly that many full windows");
+        assert_eq!(reserved, WINDOW_BUDGET, "greedy grants reserve exactly the budget");
+        assert_eq!(granted, WINDOW_BUDGET, "the sum of all windows granted equals the cap, never above it");
     }
 }

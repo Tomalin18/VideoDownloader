@@ -149,9 +149,9 @@ async fn main() {
 
     if streams_n > 1 {
         // Cap demo: open STREAMS concurrent streams and sample the reserved
-        // full-window budget while they are in flight. We care about the peak
-        // reservation, not that every stream completes, so per-stream read errors
-        // under heavy concurrency are tolerated and counted.
+        // window budget (every window, full and minimum) while they are in flight.
+        // We care about the peak reservation, not that every stream completes, so
+        // per-stream read errors under heavy concurrency are tolerated and counted.
         let relay_port_c = relay_port;
         let id_c = id.clone();
         let domain_c = domain.clone();
@@ -183,6 +183,9 @@ async fn main() {
         println!("streams={streams_n} ok={ok} rtt_ms={rtt_ms} size_mib={size_mib} \
             peak_reserved_mib={} budget_mib={} full_windows={} cap_ok={}",
             peak / mib, budget / mib, peak / full, peak <= budget);
+        // The whole point of the cap: the reserved total never exceeds the budget,
+        // no matter how many streams are open at once.
+        assert!(peak <= budget, "reserved window {peak} exceeded the budget {budget}");
         drop(handle);
         return;
     }
