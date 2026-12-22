@@ -341,7 +341,8 @@ fn forwarded_headers(headers: &HeaderMap) -> Vec<(String, Vec<u8>)> {
     headers.iter()
         .filter(|(name, _)| {
             let name = name.as_str();
-            !frame::hop_by_hop(name) && !name.starts_with("x-forwarded-") && name != "forwarded" && name != "content-length"
+            !frame::hop_by_hop(name) && !name.starts_with("x-forwarded-") && name != "forwarded"
+                && name != "content-length" && name != frame::VIA_HEADER
         })
         .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
         .collect()
@@ -456,5 +457,27 @@ impl Stream for Forward {
             }
         }
         polled
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The relay must not let a phone's own `x-reelden-via` reach the host: it is
+    /// stripped here, so only the relay client's own stamp survives. Header names
+    /// are case-insensitive (HeaderMap normalises them), so a mixed-case variant is
+    /// caught too. Removing the `name != frame::VIA_HEADER` clause turns this red.
+    #[test]
+    fn forwarded_headers_strip_the_relay_via_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HeaderName::from_bytes(b"X-Reelden-Via").unwrap(), HeaderValue::from_static("relay"));
+        headers.insert(header::COOKIE, HeaderValue::from_static("__Host-video-device=abc"));
+        headers.insert(HeaderName::from_bytes(b"X-Forwarded-For").unwrap(), HeaderValue::from_static("1.2.3.4"));
+        let forwarded = forwarded_headers(&headers);
+        let names: Vec<&str> = forwarded.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(!names.contains(&frame::VIA_HEADER), "phone-supplied relay stamp must be stripped: {names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("x-forwarded-")), "forwarding headers must be stripped");
+        assert!(names.contains(&"cookie"), "ordinary headers must pass through: {names:?}");
     }
 }
