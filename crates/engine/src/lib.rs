@@ -338,6 +338,11 @@ impl Engine {
                  CREATE TABLE IF NOT EXISTS playback (
                     job_id TEXT NOT NULL, position INTEGER NOT NULL, variant TEXT, startup_ms INTEGER,
                     stalls INTEGER NOT NULL, stall_ms INTEGER NOT NULL, network TEXT, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS bookmarks (
+                    id TEXT PRIMARY KEY, job_id TEXT NOT NULL, position INTEGER NOT NULL,
+                    seconds REAL NOT NULL, note TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
                  );",
             )?;
             let taxonomy = load_taxonomy(&db)?;
