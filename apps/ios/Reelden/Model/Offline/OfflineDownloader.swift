@@ -95,18 +95,20 @@ enum OfflineFinalizer {
             try? fm.removeItem(at: staging)
             return
         }
-        // Never regress a completed item. A redundant task (e.g. a duplicate from a
-        // repeated resumeAll, or a late retry) can finish after the item is already
-        // completed; applying its outcome — especially a moved==false failure from
-        // the race on the shared staging path — must not turn `completed` into
-        // `failed`. Drop the leftover staging file and keep the completed state.
-        // (Removing this guard makes the late-failure test red.)
-        // Never regress a completed item. A redundant task (e.g. a duplicate from a
-        // repeated resumeAll, or a late retry) can finish after the item is already
-        // completed; applying its outcome — especially a moved==false failure from
-        // the race on the shared staging path — must not turn `completed` into
-        // `failed`. Drop the leftover staging file and keep the completed state.
-        // (Removing this guard makes the late-failure test red.)
+        // A completed item's file is already in place; a redundant/late task (a
+        // duplicate from a repeated resumeAll, a superseded retry) must not move its
+        // own staging bytes over the good destination file. Drop the staging leftover
+        // and keep the completed download. (store.update enforces the same no-regress
+        // rule for the state; this guard additionally protects the destination file.
+        // Removing it lets the duplicate overwrite the destination — the apply test
+        // goes red.)
+        // A completed item's file is already in place; a redundant/late task (a
+        // duplicate from a repeated resumeAll, a superseded retry) must not move its
+        // own staging bytes over the good destination file. Drop the staging leftover
+        // and keep the completed download. (store.update enforces the same no-regress
+        // rule for the state; this guard additionally protects the destination file.
+        // Removing it lets the duplicate overwrite the destination — the apply test
+        // goes red.)
         if case .completed = item.state {
             try? fm.removeItem(at: staging)
             return
@@ -156,6 +158,11 @@ final class OfflineDownloader: NSObject {
 
     private let store: OfflineStore
     private let tokens: TokenStoring
+    /// Ids of tasks started this session that may not yet appear in the session's
+    /// async task snapshot. Unioned with that snapshot in `resumeAll` so a task
+    /// started an instant earlier is not started again. Touched only on the main
+    /// queue (every mutation is in a main-queue body), matching the store convention.
+    private var inFlightIDs: Set<String> = []
     /// Set from the app's background-events hook; called once the session finishes
     /// delivering events after a relaunch.
     var backgroundCompletionHandler: (() -> Void)?
@@ -192,6 +199,7 @@ final class OfflineDownloader: NSObject {
             for task in downloads where task.taskDescription == id {
                 task.cancel(byProducingResumeData: { data in
                     DispatchQueue.main.async {
+                        self.inFlightIDs.remove(id)
                         if let data { self.writeResumeData(data, for: id) }
                         self.store.update(id, .paused)
                     }
@@ -205,6 +213,7 @@ final class OfflineDownloader: NSObject {
         session.getTasksWithCompletionHandler { _, _, downloads in
             for task in downloads where task.taskDescription == id { task.cancel() }
         }
+        inFlightIDs.remove(id)
         clearResumeData(for: id)
         try? store.remove(id)
     }
@@ -219,8 +228,9 @@ final class OfflineDownloader: NSObject {
     /// storm. A still-retryable failure (network) is picked up.
     func resumeAll() {
         session.getTasksWithCompletionHandler { _, _, downloads in
-            let activeIDs = Set(downloads.compactMap { $0.taskDescription })
+            let sessionIDs = Set(downloads.compactMap { $0.taskDescription })
             DispatchQueue.main.async {
+                let activeIDs = OfflinePolicy.activeResumeIDs(sessionTaskIDs: sessionIDs, inFlightIDs: self.inFlightIDs)
                 for item in OfflinePolicy.itemsToResume(items: self.store.items, activeIDs: activeIDs) {
                     self.startTask(for: item, resumeData: self.readResumeData(for: item.id))
                 }
@@ -239,6 +249,7 @@ final class OfflineDownloader: NSObject {
             return
         }
         task.taskDescription = item.id
+        inFlightIDs.insert(item.id)  // visible to resumeAll before the session snapshot catches up
         store.update(item.id, .downloading(received: 0, total: item.expectedBytes ?? 0))
         task.resume()
     }
@@ -285,6 +296,7 @@ extension OfflineDownloader: URLSessionDownloadDelegate {
         let received = ((try? fm.attributesOfItem(atPath: staging.path))?[.size] as? NSNumber)?.int64Value ?? 0
         let response = downloadTask.response as? HTTPURLResponse
         DispatchQueue.main.async {
+            self.inFlightIDs.remove(id)
             OfflineFinalizer.apply(response: response, id: id, staging: staging, moved: moved, received: received,
                                    store: self.store, clearResumeData: { self.clearResumeData(for: $0) })
         }
@@ -294,11 +306,17 @@ extension OfflineDownloader: URLSessionDownloadDelegate {
         guard let id = task.taskDescription, let error else { return }  // success handled above
         let resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         DispatchQueue.main.async {
+            self.inFlightIDs.remove(id)
+            guard let item = self.store.items.first(where: { $0.id == id }) else { return }
+            // completed is terminal: a late error from a duplicate/superseded task
+            // must regress neither to .paused (resume-data error) nor to .failed, and
+            // must not drop a stale resume-data file. (store.update enforces the same
+            // rule as a backstop; this early return also skips the resume-data write.)
+            if case .completed = item.state { return }
             if let resumeData {
                 self.writeResumeData(resumeData, for: id)
                 self.store.update(id, .paused)
-            } else if let item = self.store.items.first(where: { $0.id == id }) {
-                if case .completed = item.state { return }
+            } else {
                 self.store.update(id, .failed(reason: "network"))
             }
         }

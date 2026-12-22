@@ -81,9 +81,15 @@ final class OfflineStore {
         return item
     }
 
+    /// Writes a new state for `id`, but never regresses a completed item: all state
+    /// writes funnel through `OfflinePolicy.nextState`, so a late callback from a
+    /// duplicate/superseded background task cannot turn a finished download back into
+    /// downloading/paused/failed. Re-downloading requires removing the item first.
     func update(_ id: String, _ state: OfflineState) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        items[index].state = state
+        let resolved = OfflinePolicy.nextState(current: items[index].state, proposed: state)
+        guard resolved != items[index].state else { return }
+        items[index].state = resolved
         persist()
     }
 

@@ -460,22 +460,69 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(resumed, [retryable.id])
     }
 
-    /// A duplicate/late task can finish after an item is already completed; its
-    /// outcome — here a moved==false failure from the race on the shared staging
-    /// path — must not regress `completed` to `failed`. (Removing the completed
-    /// guard in apply turns this red.)
+    /// A duplicate/late task can finish after an item is already completed. apply
+    /// must not move the duplicate's staging bytes over the good destination file:
+    /// the destination keeps its original content, the staging leftover is dropped,
+    /// and the state stays completed. (Removing the completed guard in apply lets the
+    /// completed branch overwrite the destination, turning the content check red.)
     func testApplyDoesNotRegressCompletedItem() throws {
         let store = OfflineStore(root: tempRoot())
         let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
-        try Data(repeating: 1, count: 4).write(to: store.fileURL(for: item))
+        let original = Data(repeating: 0xAA, count: 4)
+        try original.write(to: store.fileURL(for: item))
         store.update(item.id, .completed(bytes: 4))
-        let staging = try stage(store, item.id, bytes: 0)
-        OfflineFinalizer.apply(id: item.id, staging: staging, moved: false, received: 0,
-                               statusCode: 200, contentRange: nil, contentLength: nil, etag: nil,
+        // The duplicate finished successfully with different bytes (moved == true, a
+        // valid 200 of the right length) — exactly the case that would otherwise
+        // clobber the destination.
+        let staging = store.stagingURL(for: item.id)
+        try Data(repeating: 0xBB, count: 4).write(to: staging)
+        OfflineFinalizer.apply(id: item.id, staging: staging, moved: true, received: 4,
+                               statusCode: 200, contentRange: nil, contentLength: 4, etag: nil,
                                store: store, clearResumeData: { _ in })
         XCTAssertEqual(store.items.first?.state, .completed(bytes: 4))
         XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+        XCTAssertEqual(try Data(contentsOf: store.fileURL(for: item)), original)
+    }
+
+    /// nextState enforces that completed is terminal: any proposed transition from a
+    /// completed item is ignored; from any other state the proposal passes through.
+    /// (Removing the completed short-circuit turns the first assertion red.)
+    func testNextStateCompletedIsTerminal() {
+        XCTAssertEqual(OfflinePolicy.nextState(current: .completed(bytes: 4), proposed: .paused), .completed(bytes: 4))
+        XCTAssertEqual(OfflinePolicy.nextState(current: .completed(bytes: 4), proposed: .failed(reason: "network")), .completed(bytes: 4))
+        XCTAssertEqual(OfflinePolicy.nextState(current: .downloading(received: 1, total: 4), proposed: .completed(bytes: 4)), .completed(bytes: 4))
+        XCTAssertEqual(OfflinePolicy.nextState(current: .paused, proposed: .failed(reason: "network")), .failed(reason: "network"))
+    }
+
+    /// The store is the single choke point: every state write funnels through
+    /// nextState, so a completed item cannot be regressed to paused or failed.
+    func testStoreUpdateKeepsCompletedTerminal() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        store.update(item.id, .completed(bytes: 4))
+        store.update(item.id, .paused)
+        store.update(item.id, .failed(reason: "network"))
+        store.update(item.id, .downloading(received: 1, total: 4))
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 4))
+    }
+
+    /// Resume dedup treats both the session's live task ids and the in-flight ids as
+    /// active, so a task started an instant before the async snapshot is not started
+    /// again. (Dropping inFlightIDs from the union turns this red.)
+    func testActiveResumeIDsCombinesSessionAndInFlight() {
+        XCTAssertEqual(OfflinePolicy.activeResumeIDs(sessionTaskIDs: ["a"], inFlightIDs: ["b"]), ["a", "b"])
+        XCTAssertEqual(OfflinePolicy.activeResumeIDs(sessionTaskIDs: [], inFlightIDs: ["b"]), ["b"])
+        XCTAssertEqual(OfflinePolicy.activeResumeIDs(sessionTaskIDs: ["a"], inFlightIDs: []), ["a"])
+    }
+
+    /// An id known only through the in-flight set (not yet in the session snapshot)
+    /// still dedups its item out of the resume list, via the combined active set.
+    func testItemsToResumeSkipsInFlightOnlyID() throws {
+        let store = OfflineStore(root: tempRoot())
+        let justStarted = try store.enqueue(sampleVideo(id: "j1"), origin: "https://a.example", etag: nil, expectedBytes: 10)
+        store.update(justStarted.id, .downloading(received: 0, total: 10))
+        let active = OfflinePolicy.activeResumeIDs(sessionTaskIDs: [], inFlightIDs: [justStarted.id])
+        XCTAssertTrue(OfflinePolicy.itemsToResume(items: store.items, activeIDs: active).isEmpty)
     }
 }
 

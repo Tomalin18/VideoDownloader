@@ -131,6 +131,28 @@ enum OfflinePolicy {
             }
         }
     }
+
+    /// The ids that count as "already downloading" for resume dedup: the session's
+    /// live tasks (from the async getTasksWithCompletionHandler snapshot) plus the
+    /// in-flight ids we started this session. Unioning both closes the timing window
+    /// where a task started an instant ago is not yet in the snapshot and would be
+    /// started a second time. (Dropping `inFlightIDs` makes the in-flight dedup test
+    /// red.)
+    static func activeResumeIDs(sessionTaskIDs: Set<String>, inFlightIDs: Set<String>) -> Set<String> {
+        sessionTaskIDs.union(inFlightIDs)
+    }
+
+    /// The state to actually persist, enforcing that `completed` is terminal: once an
+    /// item has completed, no later transition may move it back to downloading,
+    /// paused or failed. A background session can deliver a late callback from a
+    /// duplicate or superseded task (a repeated resumeAll, a cancel race, a resume-
+    /// data error) after the item is already done; funnelling every state write
+    /// through here keeps that single rule in one place. (Removing the completed
+    /// short-circuit makes the nextState test red.)
+    static func nextState(current: OfflineState, proposed: OfflineState) -> OfflineState {
+        if case .completed = current { return current }
+        return proposed
+    }
 }
 
 #endif
