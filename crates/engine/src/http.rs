@@ -69,6 +69,8 @@ pub fn router(engine: Shared) -> Router {
         .route("/manifest.webmanifest", get(manifest))
         .route("/thumb/{job_id}/{position}", get(thumbnail))
         .route("/api/progress", post(save_progress))
+        .route("/api/bookmarks/{job_id}/{position}", get(list_bookmarks).post(add_bookmark))
+        .route("/api/bookmark/{bookmark_id}/{action}", post(change_bookmark))
         .route("/api/origins", get(origins))
         .route("/api/connection", get(connection))
         .route("/api/push", get(push_key).post(push_subscribe))
@@ -763,6 +765,104 @@ async fn save_progress(State(engine): State<Shared>, Payload(payload): Payload) 
     Json(json!({ "ok": true })).into_response()
 }
 
+/// Longest note kept for a bookmark (Unicode scalar values); longer notes are
+/// truncated. Bounds the row size so the SQLite file can't be grown by huge notes.
+const MAX_NOTE: usize = 500;
+
+/// Most bookmarks kept per file (one `(job_id, position)`). Bounds how much a
+/// single video's bookmarks can grow the SQLite file; adding past this is refused.
+const MAX_BOOKMARKS: i64 = 500;
+
+/// Strips control characters from a bookmark note so stored labels stay a single
+/// clean line: drops C0/C1 controls (including newlines and tabs) and caps the
+/// result at [`MAX_NOTE`] scalar values.
+fn clean_note(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(MAX_NOTE).collect()
+}
+
+/// One bookmark row as returned to clients.
+fn bookmark_json(id: String, seconds: f64, note: String, updated_at: i64) -> Value {
+    json!({ "id": id, "seconds": seconds, "note": note, "updated_at": updated_at })
+}
+
+/// Bookmarks of one finished file, earliest timestamp first. Listing does not
+/// require the file to still exist (a just-removed file's bookmarks are cleared
+/// by the library sync); it simply returns whatever rows are stored.
+async fn list_bookmarks(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>) -> Response {
+    let Ok(position) = position.parse::<i64>() else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    let db = engine.db.lock().unwrap();
+    let mut statement = db
+        .prepare("SELECT id,seconds,note,updated_at FROM bookmarks WHERE job_id=?1 AND position=?2 ORDER BY seconds")
+        .unwrap();
+    let rows = statement.query_map(params![job_id, position], |r| {
+        Ok(bookmark_json(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    });
+    let bookmarks: Vec<Value> = rows.into_iter().flatten().flatten().collect();
+    Json(json!({ "bookmarks": bookmarks })).into_response()
+}
+
+/// Adds a bookmark at `seconds` with an optional `note` to a finished file.
+async fn add_bookmark(State(engine): State<Shared>, Params((job_id, position)): Params<(String, String)>, Payload(payload): Payload) -> Response {
+    let (Ok(position), Some(seconds)) = (position.parse::<usize>(), payload["seconds"].as_f64()) else {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    };
+    if !(seconds.is_finite() && seconds >= 0.0) || engine.locate(&job_id, position).is_none() {
+        return error(StatusCode::BAD_REQUEST, "invalid");
+    }
+    let note: String = clean_note(payload["note"].as_str().unwrap_or(""));
+    let id = devices::token(16);
+    let now = devices::now();
+    let db = engine.db.lock().unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM bookmarks WHERE job_id=?1 AND position=?2",
+            params![job_id, position as i64],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if count >= MAX_BOOKMARKS {
+        return error(StatusCode::CONFLICT, "too_many_bookmarks");
+    }
+    if db
+        .execute(
+            "INSERT INTO bookmarks(id,job_id,position,seconds,note,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+            params![id, job_id, position as i64, seconds, note, now],
+        )
+        .is_err()
+    {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "state_unwritable");
+    }
+    Json(bookmark_json(id, seconds, note, now)).into_response()
+}
+
+/// Edits (`edit`: new `note` and/or `seconds`) or removes (`delete`) one bookmark
+/// by its id. A bookmark that does not exist yields 404.
+async fn change_bookmark(State(engine): State<Shared>, Params((bookmark_id, action)): Params<(String, String)>, Payload(payload): Payload) -> Response {
+    let db = engine.db.lock().unwrap();
+    let changed = match action.as_str() {
+        "delete" => db.execute("DELETE FROM bookmarks WHERE id=?1", params![bookmark_id]).unwrap_or(0),
+        "edit" => {
+            let note: Option<String> = payload["note"].as_str().map(clean_note);
+            let seconds = payload["seconds"].as_f64().filter(|s| s.is_finite() && *s >= 0.0);
+            if note.is_none() && seconds.is_none() {
+                return error(StatusCode::BAD_REQUEST, "invalid");
+            }
+            db.execute(
+                "UPDATE bookmarks SET note=COALESCE(?2,note), seconds=COALESCE(?3,seconds), updated_at=?4 WHERE id=?1",
+                params![bookmark_id, note, seconds, devices::now()],
+            )
+            .unwrap_or(0)
+        }
+        _ => return error(StatusCode::BAD_REQUEST, "invalid"),
+    };
+    if changed == 0 {
+        return error(StatusCode::NOT_FOUND, "missing");
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
 async fn manifest(State(engine): State<Shared>) -> Response {
     let name = engine.locale["app"].as_str().unwrap_or("Reelden");
     let body = json!({
@@ -1362,6 +1462,145 @@ mod tests {
             assert_eq!(response.headers().get(header::CONTENT_TYPE).unwrap(), "audio/mp4", "{q}");
             assert_eq!(body_bytes(response).await, b"fake-m4a-bytes".to_vec(), "{q}");
         }
+    }
+
+    /// A bookmark added to a finished file comes back from the list endpoint with
+    /// the same seconds and note.
+    #[tokio::test]
+    async fn add_then_list_bookmark_round_trips() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        let response = add_bookmark(
+            State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 12.5, "note": "開場" })),
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let created: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        assert_eq!(created["seconds"], json!(12.5));
+        assert_eq!(created["note"], json!("開場"));
+        assert!(created["id"].as_str().is_some_and(|s| !s.is_empty()));
+
+        let list = body_bytes(list_bookmarks(State(engine), Params((id, "0".into()))).await).await;
+        let value: Value = serde_json::from_slice(&list).unwrap();
+        let marks = value["bookmarks"].as_array().unwrap();
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0]["seconds"], json!(12.5));
+        assert_eq!(marks[0]["note"], json!("開場"));
+    }
+
+    /// Bookmarks list earliest-first regardless of insertion order.
+    #[tokio::test]
+    async fn bookmarks_list_sorted_by_seconds() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        for s in [30.0, 5.0, 17.0] {
+            add_bookmark(State(engine.clone()), Params((id.clone(), "0".into())),
+                Payload(json!({ "seconds": s, "note": "" }))).await;
+        }
+        let list = body_bytes(list_bookmarks(State(engine), Params((id, "0".into()))).await).await;
+        let value: Value = serde_json::from_slice(&list).unwrap();
+        let seconds: Vec<f64> = value["bookmarks"].as_array().unwrap().iter().map(|b| b["seconds"].as_f64().unwrap()).collect();
+        assert_eq!(seconds, vec![5.0, 17.0, 30.0]);
+    }
+
+    /// A bookmark on a non-existent video is refused, leaving no orphan row.
+    #[tokio::test]
+    async fn add_bookmark_rejects_unknown_video() {
+        let (engine, _dirs) = fresh_engine();
+        let response = add_bookmark(
+            State(engine.clone()), Params(("no-such-job".into(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": "x" })),
+        ).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let count: i64 = engine.db.lock().unwrap().query_row("SELECT count(*) FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    /// Non-finite or negative seconds are refused; an over-long note is truncated.
+    #[tokio::test]
+    async fn add_bookmark_rejects_bad_seconds_and_caps_note() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        for bad in [json!(-1.0), json!("nope"), Value::Null] {
+            let response = add_bookmark(State(engine.clone()), Params((id.clone(), "0".into())),
+                Payload(json!({ "seconds": bad, "note": "" }))).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "seconds {bad:?} must be refused");
+        }
+        let long: String = std::iter::repeat('あ').take(MAX_NOTE + 50).collect();
+        add_bookmark(State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": long }))).await;
+        let stored: String = engine.db.lock().unwrap()
+            .query_row("SELECT note FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored.chars().count(), MAX_NOTE, "note is truncated to the cap");
+    }
+
+    /// Editing changes the note and/or seconds; deleting removes the row; an
+    /// unknown bookmark id yields 404 for both.
+    #[tokio::test]
+    async fn edit_and_delete_bookmark() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        let created: Value = serde_json::from_slice(&body_bytes(add_bookmark(
+            State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 3.0, "note": "a" })),
+        ).await).await).unwrap();
+        let bid = created["id"].as_str().unwrap().to_string();
+
+        let edit = change_bookmark(State(engine.clone()), Params((bid.clone(), "edit".into())),
+            Payload(json!({ "note": "b", "seconds": 9.0 }))).await;
+        assert_eq!(edit.status(), StatusCode::OK);
+        let (note, secs): (String, f64) = engine.db.lock().unwrap()
+            .query_row("SELECT note,seconds FROM bookmarks WHERE id=?1", params![bid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((note.as_str(), secs), ("b", 9.0));
+
+        let miss = change_bookmark(State(engine.clone()), Params(("nope".into(), "edit".into())),
+            Payload(json!({ "note": "x" }))).await;
+        assert_eq!(miss.status(), StatusCode::NOT_FOUND);
+
+        let del = change_bookmark(State(engine.clone()), Params((bid, "delete".into())), Payload(json!({}))).await;
+        assert_eq!(del.status(), StatusCode::OK);
+        let count: i64 = engine.db.lock().unwrap().query_row("SELECT count(*) FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 0);
+
+        let del_miss = change_bookmark(State(engine), Params(("nope".into(), "delete".into())), Payload(json!({}))).await;
+        assert_eq!(del_miss.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Control characters in a note (newlines, tabs, NUL, C1) are stripped on both
+    /// add and edit so a stored label stays a single clean line.
+    #[tokio::test]
+    async fn bookmark_note_strips_control_characters() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        let created: Value = serde_json::from_slice(&body_bytes(add_bookmark(
+            State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": "a\nb\tc\u{0}d\u{85}e" })),
+        ).await).await).unwrap();
+        assert_eq!(created["note"].as_str(), Some("abcde"), "controls stripped on add");
+        let bid = created["id"].as_str().unwrap().to_string();
+
+        change_bookmark(State(engine.clone()), Params((bid.clone(), "edit".into())),
+            Payload(json!({ "note": "x\r\ny" }))).await;
+        let stored: String = engine.db.lock().unwrap()
+            .query_row("SELECT note FROM bookmarks WHERE id=?1", params![bid], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "xy", "controls stripped on edit");
+    }
+
+    /// A file can hold at most [`MAX_BOOKMARKS`]; adding past the cap is refused
+    /// with 409 and stores no extra row, so one video can't grow the DB unbounded.
+    #[tokio::test]
+    async fn add_bookmark_enforces_per_file_cap() {
+        let (engine, id, _dirs) = engine_with_file("clip.mp4", "video", b"fake");
+        {
+            let db = engine.db.lock().unwrap();
+            for i in 0..MAX_BOOKMARKS {
+                db.execute(
+                    "INSERT INTO bookmarks(id,job_id,position,seconds,note,created_at,updated_at) VALUES(?1,?2,0,?3,'',0,0)",
+                    params![format!("b{i}"), id, i as f64],
+                ).unwrap();
+            }
+        }
+        let response = add_bookmark(State(engine.clone()), Params((id.clone(), "0".into())),
+            Payload(json!({ "seconds": 1.0, "note": "over" }))).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "adding past the cap is refused");
+        let count: i64 = engine.db.lock().unwrap()
+            .query_row("SELECT count(*) FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, MAX_BOOKMARKS, "no extra row is stored");
     }
 }
 

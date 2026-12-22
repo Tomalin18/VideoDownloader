@@ -70,6 +70,7 @@ fn connect() {
     eprintln!("public address: {origin}");
     let handle = video_relay::client::spawn(video_relay::client::Config {
         server, secret, access: var("RELAY_ACCESS"), license: var("RELAY_LICENSE"), local_port,
+        window: None,
     });
     let mut last = None;
     loop {
