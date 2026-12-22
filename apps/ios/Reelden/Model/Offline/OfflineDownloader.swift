@@ -120,6 +120,19 @@ enum OfflineFinalizer {
             store.update(id, .completed(bytes: bytes))
         }
     }
+
+    /// Adapter the background delegate calls: pulls the status and length headers
+    /// from the response, then applies. Separated and testable with a constructed
+    /// HTTPURLResponse, since the delegate itself can't run in a unit test.
+    static func apply(response: HTTPURLResponse?, id: String, staging: URL, moved: Bool, received: Int64,
+                      store: OfflineStore, clearResumeData: (String) -> Void, fileManager: FileManager = .default) {
+        apply(id: id, staging: staging, moved: moved, received: received,
+              statusCode: response?.statusCode ?? 0,
+              contentRange: response?.value(forHTTPHeaderField: "Content-Range"),
+              contentLength: response?.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) },
+              etag: response?.value(forHTTPHeaderField: "ETag"),
+              store: store, clearResumeData: clearResumeData, fileManager: fileManager)
+    }
 }
 
 final class OfflineDownloader: NSObject {
@@ -237,37 +250,22 @@ extension OfflineDownloader: URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // The temp file is deleted when this returns, so move it out now. The
-        // staging path is derived from the id alone (no mutable store state), so
-        // this is safe off the main queue; finalize runs on main.
+        // The temp file is deleted when this returns, so move it to the staging path
+        // (derived from the id alone, so this is safe off the main queue) now; the
+        // outcome (status/length checks, move or delete) is applied on main. A
+        // download task calls this even for a 4xx/5xx — the error page is the body —
+        // so the response's status gates whether the body is kept.
         guard let id = downloadTask.taskDescription else { return }
         let staging = store.stagingURL(for: id)
         let fm = FileManager.default
         try? fm.removeItem(at: staging)
         let moved = (try? fm.moveItem(at: location, to: staging)) != nil
-        let attrs = try? fm.attributesOfItem(atPath: staging.path)
-        let received = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        // The HTTP status and length headers decide the outcome. A download task
-        // calls this even for a 4xx/5xx — the error page is at `location` — so the
-        // status must gate whether the body is kept. On a 206 resume, the full
-        // length is in Content-Range, not Content-Length (which is the slice).
-        let http = downloadTask.response as? HTTPURLResponse
-        let statusCode = http?.statusCode ?? 0
-        let contentRange = http?.value(forHTTPHeaderField: "Content-Range")
-        let contentLength = http?.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) }
-        let etag = http?.value(forHTTPHeaderField: "ETag")
+        let received = ((try? fm.attributesOfItem(atPath: staging.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        let response = downloadTask.response as? HTTPURLResponse
         DispatchQueue.main.async {
-            self.finish(id: id, staging: staging, moved: moved, received: received,
-                        statusCode: statusCode, contentRange: contentRange,
-                        contentLength: contentLength, etag: etag)
+            OfflineFinalizer.apply(response: response, id: id, staging: staging, moved: moved, received: received,
+                                   store: self.store, clearResumeData: { self.clearResumeData(for: $0) })
         }
-    }
-
-    private func finish(id: String, staging: URL, moved: Bool, received: Int64,
-                        statusCode: Int, contentRange: String?, contentLength: Int64?, etag: String?) {
-        OfflineFinalizer.apply(id: id, staging: staging, moved: moved, received: received,
-                               statusCode: statusCode, contentRange: contentRange, contentLength: contentLength,
-                               etag: etag, store: store, clearResumeData: { self.clearResumeData(for: $0) })
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

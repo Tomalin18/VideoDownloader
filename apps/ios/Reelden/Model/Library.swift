@@ -300,9 +300,12 @@ final class AppModel {
     }
 
     /// The local file for a completed offline download on the current host, or nil.
+    /// Honours the runtime kill switch: with the toggle off, playback streams even
+    /// if a downloaded file is still on disk.
     func offlineFileURL(for video: Video) -> URL? {
         guard let origin = hosts.current?.origin else { return nil }
-        return offlineStore.completedFileURL(for: video, origin: origin)
+        return OfflinePolicy.playbackLocalURL(enabled: offlineEnabled,
+                                              completed: offlineStore.completedFileURL(for: video, origin: origin))
     }
 
     /// Starts downloading a video for offline playback on the current host.

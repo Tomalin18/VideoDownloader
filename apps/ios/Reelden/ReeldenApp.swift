@@ -30,7 +30,15 @@ struct ReeldenApp: App {
                 }
         }
         .onChange(of: phase) { _, phase in
-            if phase == .active { model.startPolling() } else { model.stopPolling() }
+            if phase == .active {
+                model.startPolling()
+                #if OFFLINE_DOWNLOADS
+                // Pick up any unfinished downloads after a relaunch or reconnection.
+                if model.offlineEnabled { model.downloader.resumeAll() }
+                #endif
+            } else {
+                model.stopPolling()
+            }
             // Pause every glow ring when the app leaves the foreground.
             glow.scenePaused = phase != .active
         }

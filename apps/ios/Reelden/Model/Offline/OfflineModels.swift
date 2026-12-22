@@ -104,6 +104,14 @@ enum OfflinePolicy {
     static func hasEnoughSpace(requiredBytes: Int64?, freeBytes: Int64, marginBytes: Int64 = defaultMargin) -> Bool {
         freeBytes >= (requiredBytes ?? 0) + marginBytes
     }
+
+    /// The local file to play, honouring the runtime kill switch: when offline
+    /// downloads are turned off, playback always streams (nil) even if a file is
+    /// still on disk, so toggling off fully disables the feature. (Removing the
+    /// `enabled` gate here makes the kill-switch test red.)
+    static func playbackLocalURL(enabled: Bool, completed: URL?) -> URL? {
+        enabled ? completed : nil
+    }
 }
 
 #endif

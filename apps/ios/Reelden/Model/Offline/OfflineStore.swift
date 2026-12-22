@@ -109,9 +109,14 @@ final class OfflineStore {
     /// offline and to show the "downloaded" state in the library.
     func completedFileURL(for video: Video, origin: String) -> URL? {
         let id = OfflineItem.makeID(origin: origin, jobId: video.job.id, position: video.position)
-        guard let item = items.first(where: { $0.id == id }), case .completed = item.state else { return nil }
+        guard let item = items.first(where: { $0.id == id }), case let .completed(bytes) = item.state else { return nil }
         let url = fileURL(for: item)
-        return fileManager.fileExists(atPath: url.path) ? url : nil
+        // Verify the file on disk still matches the size we recorded (and the host's
+        // expected total when known): a truncated/altered file is not a valid copy.
+        guard let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value, size == bytes else { return nil }
+        if let expected = item.expectedBytes, expected > 0, size != expected { return nil }
+        return url
     }
 
     /// The offline state of `video` on `origin`, or nil when it has no offline item.

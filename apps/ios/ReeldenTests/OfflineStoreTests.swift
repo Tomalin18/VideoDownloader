@@ -364,6 +364,67 @@ final class OfflineStoreTests: XCTestCase {
         XCTAssertEqual(Player.playbackAsset(localFile: local, streamed: streamed).url, local)
         XCTAssertEqual(Player.playbackAsset(localFile: nil, streamed: streamed).url, streamed.url)
     }
+
+    // MARK: QA 4b fixes (P2 kill switch, P3 size check & response adapter)
+
+    /// The runtime kill switch must fully disable playback-from-disk: with the
+    /// toggle off, a downloaded file is ignored and playback streams. (Removing the
+    /// `enabled` gate turns this red.)
+    func testPlaybackLocalURLRespectsEnabled() {
+        let url = URL(fileURLWithPath: "/tmp/x.mp4")
+        XCTAssertEqual(OfflinePolicy.playbackLocalURL(enabled: true, completed: url), url)
+        XCTAssertNil(OfflinePolicy.playbackLocalURL(enabled: false, completed: url))
+        XCTAssertNil(OfflinePolicy.playbackLocalURL(enabled: true, completed: nil))
+    }
+
+    func testCompletedFileURLNilWhenSizeMismatch() throws {
+        let store = OfflineStore(root: tempRoot())
+        let video = sampleVideo()
+        let item = try store.enqueue(video, origin: "https://a.example", etag: nil, expectedBytes: 4)
+        try Data(repeating: 1, count: 2).write(to: store.fileURL(for: item))  // truncated: 2 of 4
+        store.update(item.id, .completed(bytes: 4))
+        XCTAssertNil(store.completedFileURL(for: video, origin: "https://a.example"))
+    }
+
+    private func httpResponse(_ status: Int, _ headers: [String: String]) -> HTTPURLResponse {
+        HTTPURLResponse(url: URL(string: "https://a.example/files/j1/0")!, statusCode: status,
+                        httpVersion: "HTTP/1.1", headerFields: headers)!
+    }
+
+    func testApplyFromResponseCompletesOn200() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let staging = try stage(store, item.id, bytes: 4)
+        OfflineFinalizer.apply(response: httpResponse(200, ["Content-Length": "4", "ETag": "\"e\""]),
+                               id: item.id, staging: staging, moved: true, received: 4,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 4))
+        XCTAssertEqual(store.items.first?.etag, "\"e\"")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(for: item).path))
+    }
+
+    /// The adapter must read the real status (not assume success). (Hardcoding a
+    /// 2xx status turns this red.)
+    func testApplyFromResponseRejectsErrorStatus() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 4)
+        let staging = try stage(store, item.id, bytes: 20)
+        OfflineFinalizer.apply(response: httpResponse(403, ["Content-Length": "20"]),
+                               id: item.id, staging: staging, moved: true, received: 20,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .failed(reason: "unauthorized"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+    }
+
+    func testApplyFromResponseResumeUsesContentRange() throws {
+        let store = OfflineStore(root: tempRoot())
+        let item = try store.enqueue(sampleVideo(), origin: "https://a.example", etag: nil, expectedBytes: 500)
+        let staging = try stage(store, item.id, bytes: 500)
+        OfflineFinalizer.apply(response: httpResponse(206, ["Content-Range": "bytes 200-499/500", "Content-Length": "300"]),
+                               id: item.id, staging: staging, moved: true, received: 500,
+                               store: store, clearResumeData: { _ in })
+        XCTAssertEqual(store.items.first?.state, .completed(bytes: 500))
+    }
 }
 
 #endif

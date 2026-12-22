@@ -42,7 +42,9 @@ struct SettingsView: View {
             #if OFFLINE_DOWNLOADS
             Section {
                 Toggle("settings.offline", isOn: $offlineEnabled)
-                if offlineEnabled {
+                // Keep the manage/cleanup entry reachable when the toggle is off but
+                // downloads still exist, so orphaned files can always be deleted.
+                if offlineEnabled || !model.offlineStore.items.isEmpty {
                     NavigationLink {
                         OfflineView()
                     } label: {
