@@ -75,19 +75,48 @@ final class HostStore {
     /// When each host was last reached, for "上次連線…" copy (0.7.0).
     private(set) var lastSeen: [String: Date] = [:]
 
-    init() {
-        let saved = SharedStore.defaults.array(forKey: "hosts") as? [[String: String]] ?? []
+    private let defaults: UserDefaults
+    /// Where device sign-in tokens live (the Keychain in the app; a fake in tests).
+    private let tokens: TokenStoring
+
+    /// `defaults` and `tokens` are injectable so the migration is unit-testable;
+    /// the app uses the App Group defaults and the Keychain.
+    init(defaults: UserDefaults = SharedStore.defaults, tokens: TokenStoring = KeychainTokenStore()) {
+        self.defaults = defaults
+        self.tokens = tokens
+        let saved = defaults.array(forKey: "hosts") as? [[String: String]] ?? []
+        // Tokens now live in the Keychain. Older builds stored them inline in the
+        // App Group defaults; move any such token into the Keychain on first load,
+        // then rewrite the list without it so no plaintext token remains on disk.
+        var changed = false
         hosts = saved.compactMap { entry in
-            guard let origin = entry["origin"], let token = entry["token"] else { return nil }
+            guard let origin = entry["origin"] else { return nil }
+            if origin == Demo.origin {
+                // The demo host's token is a non-secret sentinel, derived not stored.
+                return Host(origin: origin, token: Demo.token)
+            }
+            if let legacy = entry["token"], !legacy.isEmpty {
+                tokens.setToken(legacy, forOrigin: origin)
+                changed = true
+            }
+            guard let token = tokens.token(forOrigin: origin), !token.isEmpty else {
+                // No recoverable token (never migrated, or the Keychain was cleared):
+                // drop the host so it is re-paired rather than kept half-signed-in.
+                changed = true
+                return nil
+            }
             return Host(origin: origin, token: token)
         }
-        let last = SharedStore.defaults.string(forKey: "lastHost")
+        let last = defaults.string(forKey: "lastHost")
         current = hosts.first { $0.origin == last } ?? hosts.first
-        if let rawStatuses = SharedStore.defaults.dictionary(forKey: "hostStatus") as? [String: String] {
+        if let rawStatuses = defaults.dictionary(forKey: "hostStatus") as? [String: String] {
             statuses = rawStatuses.compactMapValues(HostStatus.init(rawValue:))
         }
-        if let seen = SharedStore.defaults.dictionary(forKey: "hostLastSeen") as? [String: Double] {
+        if let seen = defaults.dictionary(forKey: "hostLastSeen") as? [String: Double] {
             lastSeen = seen.mapValues { Date(timeIntervalSince1970: $0) }
+        }
+        if changed {
+            persist()
         }
     }
 
@@ -108,6 +137,7 @@ final class HostStore {
         hosts.removeAll { $0.origin == host.origin }
         statuses[host.origin] = nil
         lastSeen[host.origin] = nil
+        if host.origin != Demo.origin { tokens.removeToken(forOrigin: host.origin) }
         if current?.origin == host.origin { current = hosts.first }
         persist()
     }
@@ -123,8 +153,11 @@ final class HostStore {
     }
 
     private func persist() {
-        let defaults = SharedStore.defaults
-        defaults.set(hosts.map { ["origin": $0.origin, "token": $0.token] }, forKey: "hosts")
+        // Tokens go to the Keychain; UserDefaults keeps only non-secret fields.
+        for host in hosts where host.origin != Demo.origin {
+            tokens.setToken(host.token, forOrigin: host.origin)
+        }
+        defaults.set(hosts.map { ["origin": $0.origin] }, forKey: "hosts")
         defaults.set(hosts.map(\.origin), forKey: "origins")
         defaults.set(current?.origin, forKey: "lastHost")
         defaults.set(statuses.mapValues(\.rawValue), forKey: "hostStatus")

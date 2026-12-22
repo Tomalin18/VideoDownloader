@@ -236,6 +236,61 @@ fn format_flags(audio: bool) -> Vec<&'static str> {
     }
 }
 
+/// Minimum acceptable yt-dlp release (`YYYY.MM.DD`). Chosen to include the fixes
+/// for the command-execution / arbitrary-write advisories the engine's hardening
+/// guards against (the latest of which shipped 2026.06.09: `--exec` execution and
+/// the aria2c external-downloader write, CVE-2026-50574; `--netrc-cmd` execution,
+/// CVE-2026-26331, was fixed earlier). Managed installs auto-update daily and are
+/// always well past this; the floor guards a user-pointed `VIDEO_YTDLP`.
+pub const MIN_YTDLP: (u16, u16, u16) = (2026, 6, 9);
+
+/// yt-dlp options that can execute commands or write arbitrary files. The engine
+/// never passes any of them — the argv is built entirely from fixed flags plus
+/// the download directory, the `--output` template and the URL — and the tests
+/// assert that invariant. `--ignore-config` additionally blocks any such option a
+/// config file might otherwise carry.
+#[cfg(test)]
+const DANGEROUS_FLAGS: &[&str] = &[
+    "--exec", "--exec-before-download", "--netrc", "--netrc-cmd", "--netrc-location",
+    "--downloader", "--external-downloader", "--downloader-args", "--external-downloader-args",
+    "--postprocessor-args",
+];
+
+/// The `YYYY.MM.DD` release parsed from a `yt-dlp --version` line, if present.
+fn ytdlp_version(line: &str) -> Option<(u16, u16, u16)> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"\b(\d{4})\.(\d{2})\.(\d{2})\b").unwrap());
+    let c = re.captures(line)?;
+    Some((c[1].parse().ok()?, c[2].parse().ok()?, c[3].parse().ok()?))
+}
+
+/// Whether a `yt-dlp --version` line parses to a release *older* than
+/// [`MIN_YTDLP`]. A line with no recognisable version yields `false`: the gate
+/// fails open, since real yt-dlp always prints a dated version and the engine
+/// never passes the dangerous options regardless of the version.
+pub fn ytdlp_below_min(line: &str) -> bool {
+    ytdlp_version(line).is_some_and(|v| v < MIN_YTDLP)
+}
+
+/// Builds the yt-dlp argument vector for one download. User-influenced values
+/// appear only in controlled positions and can never become a yt-dlp option:
+/// `template` is the `--output` value (the chosen name is `%`-escaped by
+/// [`named`], and has no path separators), and `url` is a positional argument
+/// after the `--` separator. No dangerous option is ever added (see
+/// [`DANGEROUS_FLAGS`]); `--print-to-file`/`before_dl` plus the ready marker are
+/// included only for the first attempt (`before_marker`).
+fn download_argv(directory: &Path, template: &str, audio: bool, before_marker: Option<&Path>, url: &str) -> Vec<OsString> {
+    let mut args = options(directory, template);
+    args.extend(format_flags(audio).into_iter().map(OsString::from));
+    if let Some(marker) = before_marker {
+        args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
+        args.push(marker.as_os_str().to_owned());
+    }
+    args.push("--".into());
+    args.push(url.into());
+    args
+}
+
 fn needs_browser(lines: &[String]) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
@@ -255,15 +310,21 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
         return false;
     }
     let Some(ytdlp) = tools.ytdlp() else { return false };
+    // Refuse an out-of-date yt-dlp, which may carry known command-execution /
+    // arbitrary-write advisories. Managed installs auto-update daily; this guards a
+    // user-pointed `VIDEO_YTDLP`. A probe that cannot read the version does not
+    // block (the engine never passes the dangerous options in any case).
+    if tool_version(&ytdlp).is_some_and(|v| ytdlp_below_min(&v)) {
+        on_line("ERROR: yt-dlp 版本過舊，請更新後再試");
+        diag.fixed("  yt-dlp 版本過舊");
+        return false;
+    }
     if std::fs::create_dir_all(directory).is_err() {
         return false;
     }
     let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
     let _ = std::fs::write(&marker, b"");
-    let mut args = options(directory, &named(name, NAME_SUFFIX));
-    args.extend(format_flags(audio).into_iter().map(OsString::from));
-    args.extend(["--print-to-file", "before_dl:ready"].map(OsString::from));
-    args.extend([marker.as_os_str().to_owned(), "--".into(), url.into()]);
+    let args = download_argv(directory, &named(name, NAME_SUFFIX), audio, Some(&marker), url);
     let mut seen = Vec::new();
     let (success, _) = step(tools, &ytdlp, &args, control, true, diag, &mut |line| {
         seen.push(line.to_string());
@@ -282,12 +343,20 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     let Some(media) = stdout.iter().rev().find(|line| !line.trim().is_empty()).filter(|_| found) else {
         return false;
     };
+    let media = media.trim();
+    // SSRF re-check: the detector watched network traffic in a real browser and
+    // could have been steered — by the page or an HTTP redirect — toward an
+    // internal address (loopback, link-local/metadata, private, CGNAT). Re-validate
+    // the media URL's resolved addresses before handing it back to yt-dlp.
+    if crate::net::safe_media_url(media).is_none() {
+        on_line("偵測到的影片來源不是公開網址，已停止。");
+        diag.fixed("  偵測到的來源不是公開網址");
+        return false;
+    }
     // Different players often share manifest names such as index.m3u8.
     let digest = hex::encode(Sha256::digest(url.as_bytes()));
     let template = named(name, &format!("[browser-{}].%(ext)s", &digest[..16]));
-    let mut args = options(directory, &template);
-    args.extend(format_flags(audio).into_iter().map(OsString::from));
-    args.extend(["--".into(), media.trim().into()]);
+    let args = download_argv(directory, &template, audio, None, media);
     step(tools, &ytdlp, &args, control, true, diag, on_line).0
 }
 
@@ -459,6 +528,14 @@ mod tests {
             eprintln!("skipping: ffmpeg not found");
             return;
         };
+        // download() now refuses a yt-dlp older than the enforced minimum, so skip
+        // this end-to-end check when the locally installed one is below the floor.
+        if let Some(ytdlp) = tools.ytdlp() {
+            if tool_version(&ytdlp).is_some_and(|v| ytdlp_below_min(&v)) {
+                eprintln!("skipping: installed yt-dlp is older than the enforced minimum {MIN_YTDLP:?}");
+                return;
+            }
+        }
 
         let dir = std::env::temp_dir().join(format!("reelden-muxed-{}", video_core::devices::token(8)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -512,6 +589,71 @@ mod tests {
             "expected an extracted .m4a, found {produced:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ytdlp_version_floor_is_enforced() {
+        // A release older than the floor is rejected.
+        assert!(ytdlp_below_min("2026.06.08"));
+        assert!(ytdlp_below_min("2025.12.31"));
+        assert!(ytdlp_below_min("2024.08.06"));
+        assert!(ytdlp_below_min("yt-dlp 2026.01.01 (stable)"));
+        // At or above the floor is accepted; a decorated or nightly line parses by date.
+        assert!(!ytdlp_below_min("2026.06.09"));
+        assert!(!ytdlp_below_min("2026.06.10"));
+        assert!(!ytdlp_below_min("2027.01.01"));
+        assert!(!ytdlp_below_min("2026.06.09.123456"));
+        // No recognisable version → fail open (not treated as below the floor).
+        assert!(!ytdlp_below_min("9.9.9"));
+        assert!(!ytdlp_below_min("unknown build"));
+        assert!(!ytdlp_below_min(""));
+    }
+
+    #[test]
+    fn argv_never_carries_dangerous_flags_or_user_options() {
+        // Inputs crafted to look like dangerous options. The name is sanitised by
+        // chosen_name; the URL is used verbatim but only ever positionally.
+        let name = chosen_name("--exec rm -rf ~").unwrap_or_default();
+        let url = "https://example.com/v?x=1&--exec=touch~/tmp/pwn&--netrc-cmd=evil";
+        let dir = Path::new("/tmp/reelden-argv-out");
+        let marker = Path::new("/tmp/reelden-argv-marker");
+        let template = named(Some(&name), NAME_SUFFIX);
+        let args = download_argv(dir, &template, false, Some(marker), url);
+
+        // No element is a dangerous option, in exact or `--flag=value` form.
+        for arg in &args {
+            let text = arg.to_string_lossy();
+            for bad in DANGEROUS_FLAGS {
+                assert!(
+                    text != *bad && !text.starts_with(&format!("{bad}=")),
+                    "argv must never contain {bad}, found {text:?}"
+                );
+            }
+        }
+        // Exactly one `--` separator, and the URL is the positional argument after it.
+        let sep = args.iter().position(|a| a == "--").expect("a -- separator is present");
+        assert!(args.iter().skip(sep + 1).all(|a| a != "--"), "only one -- separator");
+        assert_eq!(args[sep + 1].to_string_lossy(), url, "the URL is positional, after --");
+        // The chosen name reaches yt-dlp only inside the --output template value,
+        // with its % escaped — never as its own argument.
+        let out = args.iter().position(|a| a == "--output").expect("--output present");
+        assert!(
+            args[out + 1].to_string_lossy().starts_with(&name.replace('%', "%%")),
+            "the name is only ever the start of the --output template"
+        );
+        // Config reading is disabled, so a dangerous option cannot arrive via a config.
+        assert!(args.iter().any(|a| a == "--ignore-config"), "--ignore-config must be set");
+    }
+
+    #[test]
+    fn browser_fallback_argv_passes_media_url_positionally() {
+        // The browser-fallback media URL is likewise only ever positional after --.
+        let media = "https://93.184.216.34/index.m3u8";
+        let args = download_argv(Path::new("/tmp/o"), &named(None, "[browser-abcd].%(ext)s"), false, None, media);
+        // No ready marker / before_dl on the fallback run.
+        assert!(!args.iter().any(|a| a == "--print-to-file"), "fallback run omits before_dl");
+        let sep = args.iter().position(|a| a == "--").expect("a -- separator");
+        assert_eq!(args[sep + 1].to_string_lossy(), media);
     }
 
     #[cfg(unix)]

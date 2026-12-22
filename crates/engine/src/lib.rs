@@ -11,6 +11,7 @@ mod http;
 mod manage;
 pub mod media;
 mod net;
+mod ratelimit;
 pub mod retry;
 mod sync;
 pub mod push;
@@ -131,6 +132,8 @@ pub(crate) struct Engine {
     vapid: Option<push::Vapid>,
     /// One-time links moving a paired device to another address: nonce → (cookie, expiry).
     handoffs: Mutex<HashMap<String, (String, i64)>>,
+    /// Per-client rate limiting for the unauthenticated pairing endpoints.
+    pairing_limiter: Mutex<ratelimit::Limiter>,
 }
 
 /// A finished file that can be streamed.
@@ -377,6 +380,7 @@ impl Engine {
             library,
             stopping: AtomicBool::new(false),
             handoffs: Mutex::new(HashMap::new()),
+            pairing_limiter: Mutex::new(ratelimit::Limiter::pairing()),
             vapid: push::Vapid::open(&settings.state),
         })
     }
