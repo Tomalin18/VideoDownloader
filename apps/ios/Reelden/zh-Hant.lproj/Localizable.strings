@@ -98,6 +98,13 @@
 "player.quality.original" = "原始畫質";
 "player.quality.compact" = "省流量（720p）";
 "player.failed" = "無法播放這部影片。";
+"player.bookmarks" = "書籤";
+"player.bookmark_add" = "在目前時間加書籤";
+"player.bookmark_note" = "備註（可留空）";
+"player.bookmark_empty" = "還沒有書籤。播放時點左上角的書籤就能記下這一刻。";
+"player.bookmark_save" = "儲存";
+"player.bookmark_delete" = "刪除";
+"player.bookmark_done" = "完成";
 
 /* Downloads */
 "downloads.add" = "加入下載";

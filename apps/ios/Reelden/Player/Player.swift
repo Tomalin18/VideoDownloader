@@ -30,6 +30,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     private var lastSaved: Double = 0
 
     private var overlay: UIView?
+    private var bookmarkButton: UIView?
     /// Artwork shown behind the controls for an audio item (the player is otherwise black).
     private var audioArtwork: UIHostingController<AudioStage>?
     private let network = NWPathMonitor()
@@ -127,7 +128,25 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         guard controller.presentingViewController == nil, let top = Self.topController() else { return }
         controller.modalPresentationStyle = .fullScreen
         if overlay == nil { addOverlay() }
+        if bookmarkButton == nil { addBookmarkButton() }
         top.present(controller, animated: true)
+    }
+
+    /// A small always-visible button (top-leading) that opens the bookmarks list.
+    @MainActor
+    private func addBookmarkButton() {
+        let host = UIHostingController(rootView: BookmarkButton(player: self))
+        host.view.backgroundColor = .clear
+        host.sizingOptions = .intrinsicContentSize
+        host.view.translatesAutoresizingMaskIntoConstraints = false
+        controller.addChild(host)
+        controller.view.addSubview(host.view)
+        host.didMove(toParent: controller)
+        NSLayoutConstraint.activate([
+            host.view.leadingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            host.view.topAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.topAnchor, constant: 8),
+        ])
+        bookmarkButton = host.view
     }
 
     @MainActor
@@ -170,6 +189,28 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     private func showOverlay(_ visible: Bool) {
         overlay?.isHidden = !visible
         if visible, let overlay { overlay.superview?.bringSubviewToFront(overlay) }
+    }
+
+    // MARK: Bookmarks
+
+    /// The current playback position in seconds (0 when nothing is loaded yet).
+    var positionSeconds: Double {
+        let seconds = player.currentItem?.currentTime().seconds ?? 0
+        return seconds.isFinite ? max(0, seconds) : 0
+    }
+
+    /// Jumps to `seconds` (used when a bookmark is tapped).
+    @MainActor
+    func seek(to seconds: Double) {
+        player.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600))
+    }
+
+    /// Presents the bookmarks list over the player.
+    @MainActor
+    func presentBookmarks() {
+        guard let video, let api = model?.api else { return }
+        let sheet = UIHostingController(rootView: BookmarksSheet(player: self, api: api, video: video))
+        controller.present(sheet, animated: true)
     }
 
     @MainActor

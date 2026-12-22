@@ -74,7 +74,8 @@ fn download_cli(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
         let mut diag = video_engine::diagnostics::Diagnostics::new();
-        ok &= download::download(&tools, &url, None, &directory, audio, &control, &mut diag, &mut |line| println!("{line}"));
+        let proxy_policy = std::sync::Arc::new(video_engine::proxy::Policy::production());
+        ok &= download::download(&tools, &url, None, &directory, audio, proxy_policy, &control, &mut diag, &mut |line| println!("{line}"));
     }
     if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
