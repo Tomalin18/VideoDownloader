@@ -119,6 +119,24 @@ fn signal(pid: u32, _kill: bool) {
 
 /// Runs one step, forwarding each output line; returns success and stdout lines.
 /// The command and its exit code are recorded in `diag` for the job's diagnostic log.
+/// Proxy-related environment variables that must not reach a spawned network tool.
+/// Both cases are listed because the lower/upper-case forms are distinct keys.
+const PROXY_ENV_VARS: [&str; 8] = [
+    "http_proxy", "HTTP_PROXY",
+    "https_proxy", "HTTPS_PROXY",
+    "no_proxy", "NO_PROXY",
+    "all_proxy", "ALL_PROXY",
+];
+
+/// Removes every inherited proxy variable from `command`'s environment, so no child
+/// (yt-dlp, the ffmpeg it spawns, the Playwright detector) can be steered around the
+/// filtering proxy by a `no_proxy` bypass or a stray `http_proxy`.
+fn scrub_proxy_env(command: &mut Command) {
+    for key in PROXY_ENV_VARS {
+        command.env_remove(key);
+    }
+}
+
 fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, merge: bool, diag: &mut Diagnostics, on_line: &mut dyn FnMut(&str)) -> (bool, Vec<String>) {
     if control.canceled() {
         return (false, Vec::new());
@@ -127,6 +145,13 @@ fn step(tools: &Tools, program: &Path, args: &[OsString], control: &Control, mer
     let mut command = Command::new(program);
     command.args(args).env("PATH", &tools.path).env("PYTHONUNBUFFERED", "1")
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Strip every inherited proxy environment variable before spawning any network
+    // tool. yt-dlp is given --proxy explicitly, but a `no_proxy`/`NO_PROXY` in the
+    // user's shell or launchd environment would make it ignore --proxy and connect
+    // directly, defeating the SSRF filter; and http(s)_proxy/all_proxy could point a
+    // child at some other proxy. This covers yt-dlp (and the ffmpeg it may spawn) and
+    // the Playwright/detect-video.py detector, which all inherit this environment.
+    scrub_proxy_env(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -209,6 +234,11 @@ fn named(name: Option<&str>, rest: &str) -> String {
 fn options(directory: &Path, template: &str) -> Vec<OsString> {
     [
         "--ignore-config", "--no-playlist", "--no-overwrites", "--abort-on-unavailable-fragments",
+        // Force yt-dlp's native HLS/DASH downloader instead of FFmpegFD: ffmpeg is a
+        // separate process that does not honour yt-dlp's --proxy, so an HLS/live
+        // source fetched through FFmpegFD would bypass the SSRF filter. The native
+        // downloader makes every segment request through --proxy like any other.
+        "--hls-prefer-native",
         "--newline", "--progress-delta", "1", "--no-simulate", "--progress",
         "--print", "after_move:已下載：%(filepath)s",
         "--progress-template",
@@ -689,6 +719,158 @@ mod tests {
             .collect();
         assert!(produced.is_empty(), "a down proxy must leave no downloaded file (no direct bypass), found {produced:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A spawned network tool must not inherit any proxy environment variable — in
+    /// particular `no_proxy`/`NO_PROXY`, which would make yt-dlp ignore `--proxy` and
+    /// connect directly, defeating the SSRF filter. A fake child records its
+    /// environment; after `scrub_proxy_env` none of the variables survive, even when
+    /// the parent sets them all (including `no_proxy=*`).
+    #[test]
+    #[cfg(unix)]
+    fn proxy_env_is_stripped_from_spawned_tools() {
+        let (dir, script) = version_script("envdump", "#!/bin/sh\nenv > \"$1\"\n");
+        let dump = dir.join("env.txt");
+        let mut command = Command::new(&script);
+        command.arg(&dump);
+        // A hostile environment: every proxy variable set, including the bypass ones.
+        command
+            .env("no_proxy", "*").env("NO_PROXY", "*")
+            .env("http_proxy", "http://evil:9").env("HTTP_PROXY", "http://evil:9")
+            .env("https_proxy", "http://evil:9").env("HTTPS_PROXY", "http://evil:9")
+            .env("all_proxy", "socks5://evil:9").env("ALL_PROXY", "socks5://evil:9");
+        scrub_proxy_env(&mut command);
+        let status = command.status().unwrap();
+        assert!(status.success(), "fake tool should run");
+        let recorded = std::fs::read_to_string(&dump).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        for key in PROXY_ENV_VARS {
+            assert!(
+                !recorded.lines().any(|l| l.split('=').next() == Some(key)),
+                "spawned tool must not inherit {key}; recorded env:\n{recorded}"
+            );
+        }
+    }
+
+    /// End-to-end: an HLS source (playlist + segments) served over loopback must go
+    /// through the proxy. `--hls-prefer-native` routes every segment through yt-dlp's
+    /// native downloader (hence through `--proxy`) rather than FFmpegFD, which would
+    /// bypass the filter. With the production policy the loopback origin is refused,
+    /// so the HLS fetch fails (proving the playlist and its segments really traverse
+    /// the proxy, no bypass); with a loopback-allowing policy the same source
+    /// downloads cleanly (proving it is not falsely blocked). Gated on local
+    /// ffmpeg/ffprobe/yt-dlp; served over loopback.
+    #[test]
+    fn hls_is_downloaded_through_the_proxy() {
+        use std::collections::HashMap;
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let tools = Tools::detect(None, None);
+        if tools.missing().is_some() {
+            eprintln!("skipping: ffmpeg/ffprobe/yt-dlp not installed");
+            return;
+        }
+        let Some(ffmpeg) = tools.find("ffmpeg") else {
+            eprintln!("skipping: ffmpeg not found");
+            return;
+        };
+        if let Some(ytdlp) = tools.ytdlp() {
+            if tool_version(&ytdlp).is_some_and(|v| ytdlp_below_min(&v)) {
+                eprintln!("skipping: installed yt-dlp is older than the enforced minimum {MIN_YTDLP:?}");
+                return;
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("reelden-hls-{}", video_core::devices::token(8)));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let made = Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=15:duration=2",
+                   "-c:v", "libx264", "-g", "15", "-hls_time", "1", "-hls_list_size", "0", "-f", "hls"])
+            .arg(src.join("index.m3u8"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(made, "ffmpeg should produce an HLS playlist");
+
+        // Load every generated file so the loopback server can serve it by name.
+        let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+        for entry in std::fs::read_dir(&src).unwrap().filter_map(Result::ok) {
+            files.insert(entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap());
+        }
+        assert!(
+            files.contains_key("index.m3u8") && files.keys().any(|k| k.ends_with(".ts")),
+            "expected a playlist and at least one segment, got {:?}",
+            files.keys().collect::<Vec<_>>()
+        );
+
+        // A path-aware loopback HTTP/1.0 server returning each file by basename.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = [0u8; 2048];
+                let n = stream.read(&mut head).unwrap_or(0);
+                let req = String::from_utf8_lossy(&head[..n]);
+                let is_head = req.starts_with("HEAD");
+                let name = req.lines().next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .map(|p| p.trim_start_matches('/').split('?').next().unwrap_or("").to_string())
+                    .unwrap_or_default();
+                match files.get(&name) {
+                    Some(bytes) => {
+                        let ctype = if name.ends_with(".m3u8") { "application/vnd.apple.mpegurl" } else { "video/mp2t" };
+                        let header = format!(
+                            "HTTP/1.0 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        if stream.write_all(header.as_bytes()).is_ok() && !is_head {
+                            let _ = stream.write_all(bytes);
+                        }
+                    }
+                    None => {
+                        let _ = stream.write_all(b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/index.m3u8");
+        let control = Control::default();
+
+        // Production policy refuses the loopback origin, so the HLS fetch (playlist
+        // and segments, both via the native downloader through the proxy) must fail.
+        let mut diag = Diagnostics::new();
+        let out_blocked = dir.join("blocked");
+        let blocked = download(&tools, &url, Some("hls"), &out_blocked, false, Arc::new(crate::proxy::Policy::production()), &control, &mut diag, &mut |_| {});
+        assert!(!blocked, "HLS through the production proxy must fail on a loopback origin (filtered, not bypassed)");
+
+        // A loopback-allowing policy downloads the same source cleanly.
+        let mut diag = Diagnostics::new();
+        let out_ok = dir.join("ok");
+        let ok = download(&tools, &url, Some("hls"), &out_ok, false, Arc::new(crate::proxy::Policy::allowing_loopback()), &control, &mut diag, &mut |_| {});
+        assert!(ok, "HLS over loopback should download through the proxy with --hls-prefer-native");
+        let produced: Vec<_> = std::fs::read_dir(&out_ok)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!produced.is_empty(), "expected a downloaded HLS output, found {produced:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HLS/DASH must use yt-dlp's native downloader (which honours `--proxy`), not
+    /// FFmpegFD (a separate ffmpeg process that would bypass the filter).
+    #[test]
+    fn argv_forces_the_native_hls_downloader() {
+        let args = download_argv(Path::new("/tmp/out"), "t.%(ext)s", false, None, "http://127.0.0.1:9", "https://example.com/v");
+        assert!(
+            args.iter().any(|a| a == "--hls-prefer-native"),
+            "every download must force the native HLS downloader, got {args:?}"
+        );
     }
 
     #[test]

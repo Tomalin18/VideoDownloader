@@ -28,7 +28,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -36,6 +36,12 @@ use std::time::Duration;
 /// Largest request head (request line + headers) the proxy will read, so a client
 /// cannot make it buffer without bound.
 const MAX_HEAD: usize = 32 * 1024;
+/// Upper bound on simultaneously-served connections. yt-dlp opens only a handful at
+/// once; the cap stops a buggy or hostile local client from exhausting threads/sockets
+/// (the listener is loopback-only, so this is purely a local-DoS guard). Excess
+/// connections are closed immediately. Combined with the read/write idle timeout
+/// ([`IO_TIMEOUT`]), a slow-header (slowloris) client cannot tie the proxy up.
+const MAX_CONNECTIONS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const IO_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -109,6 +115,7 @@ impl Proxy {
         let port = listener.local_addr().ok()?.port();
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = shutdown.clone();
+        let active = Arc::new(AtomicUsize::new(0));
         let handle = thread::spawn(move || {
             for incoming in listener.incoming() {
                 if stop.load(Ordering::Acquire) {
@@ -116,9 +123,18 @@ impl Proxy {
                 }
                 match incoming {
                     Ok(client) => {
+                        // Refuse (close) once at the cap; the connection count is purely
+                        // a local-DoS guard (loopback-only listener).
+                        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            drop(client);
+                            continue;
+                        }
                         let policy = policy.clone();
+                        let active = active.clone();
                         thread::spawn(move || {
                             let _ = serve(client, &policy);
+                            active.fetch_sub(1, Ordering::AcqRel);
                         });
                     }
                     Err(_) => continue,
@@ -496,6 +512,58 @@ mod tests {
             assert!(policy.target(host, 443).is_some(), "public host {host} must pass the filter");
             assert!(policy.target(host, 80).is_some());
         }
+    }
+
+    /// Connections beyond the cap are closed immediately (a local-DoS guard). The
+    /// cap's worth of CONNECT tunnels are opened and held against a blocking origin;
+    /// one more connection must be dropped with a clean EOF and no response.
+    #[test]
+    fn connections_beyond_the_cap_are_closed() {
+        use std::sync::mpsc;
+        // An origin that accepts and holds every connection open (never replies), each
+        // kept alive via a channel, so the proxy's upstreams don't close and release a
+        // slot. (serve_tcp handles inline, so it cannot hold many at once.)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = listener.local_addr().unwrap().port();
+        let (keep_tx, keep_rx) = mpsc::channel::<TcpStream>();
+        thread::spawn(move || {
+            for s in listener.incoming() {
+                if let Ok(s) = s {
+                    let _ = keep_tx.send(s);
+                }
+            }
+        });
+
+        let proxy = Proxy::start_with(to_loopback(origin)).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let mut c = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\n").unwrap();
+            c.flush().unwrap();
+            // Reading the "200 Connection established" line is the sync point: the
+            // connection is now served and counted against the cap.
+            let mut b = [0u8; 8];
+            let n = c.read(&mut b).unwrap();
+            assert!(n > 0 && b.starts_with(b"HTTP/1.1"), "tunnel should be established");
+            held.push(c);
+        }
+
+        // One more connection: the proxy must drop it at once, before reading any
+        // request — a clean EOF with no response bytes. (We send nothing, so if it
+        // were not capped the proxy would instead block reading the request head and
+        // this read would time out, failing the assertion.)
+        let mut over = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        over.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = Vec::new();
+        let r = over.read_to_end(&mut buf);
+        assert!(
+            r.is_ok() && buf.is_empty(),
+            "a connection beyond the cap must be closed promptly with no response, got {r:?} / {} bytes",
+            buf.len()
+        );
+        drop(held);
+        drop(keep_rx);
     }
 
     /// Measurement, not a correctness gate (hence `#[ignore]`). Run with:
