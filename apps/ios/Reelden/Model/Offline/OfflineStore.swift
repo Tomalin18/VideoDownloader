@@ -107,6 +107,14 @@ final class OfflineStore {
         try? url.setResourceValues(values)
     }
 
+    /// Free space (bytes) on the volume holding `url`, for the real provider. Uses
+    /// the "important usage" figure, which reflects what iOS will actually free for
+    /// a non-purgeable write. Not unit-tested (depends on the real disk).
+    static func volumeFreeBytes(at url: URL) -> Int64 {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return Int64(values?.volumeAvailableCapacityForImportantUsage ?? 0)
+    }
+
     /// A stable, path-safe directory name for a host origin (FNV-1a, so it is the
     /// same across launches — unlike Swift's randomized `hashValue`).
     static func originDir(_ origin: String) -> String {

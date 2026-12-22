@@ -136,6 +136,37 @@ final class OfflineStoreTests: XCTestCase {
         let values = try root.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(values.isExcludedFromBackup, true)
     }
+
+    // MARK: Source URL & space guard (Task 4)
+
+    func testOfflineRequestUsesFilesForPlayableOriginal() {
+        let api = API(host: Host(origin: "https://a.example", token: "tok"))
+        let req = api.offlineDownloadRequest(sampleVideo(file: "clip.mp4"))
+        XCTAssertEqual(req.url?.path, "/files/j1/0")
+        XCTAssertNil(req.url?.query)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Cookie"), "__Host-video-device=tok")
+        XCTAssertEqual(req.httpMethod, "GET")
+    }
+
+    func testOfflineRequestUsesCompatForNonPlayable() {
+        let api = API(host: Host(origin: "https://a.example", token: "tok"))
+        let job = Job(id: "j9", title: "t", host: "h", status: "done", error: nil,
+                      files: ["movie.mkv"], folder: "f", progress: nil, variants: [["compat"]], watched: nil)
+        let video = Video(job: job, position: 0)
+        XCTAssertTrue(video.needsCompat)
+        let req = api.offlineDownloadRequest(video)
+        XCTAssertEqual(req.url?.path, "/stream/j9/0")
+        XCTAssertEqual(req.url?.query, "q=compat")
+    }
+
+    func testEnqueueRefusesWhenSpaceLow() {
+        let store = OfflineStore(root: tempRoot(), freeSpaceProvider: { 100 })
+        XCTAssertThrowsError(try store.enqueue(sampleVideo(), origin: "https://a.example",
+                                               etag: nil, expectedBytes: 1_000_000)) {
+            XCTAssertEqual($0 as? OfflineError, .insufficientSpace)
+        }
+        XCTAssertTrue(store.items.isEmpty)
+    }
 }
 
 #endif
