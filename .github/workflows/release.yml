@@ -44,7 +44,9 @@ jobs:
         with:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo install tauri-cli --version "^2" --locked
+      # Pinned exactly: the macOS universal bundle path is sensitive to tauri-cli
+      # behaviour, so the release toolchain must not float. Bump deliberately.
+      - run: cargo install tauri-cli --version "=2.13.1" --locked
       - name: App Store Connect API key for notarization
         if: runner.os == 'macOS'
         shell: bash
@@ -72,7 +74,10 @@ jobs:
             export MAC_SIGNING_IDENTITY="$APPLE_SIGNING_IDENTITY" MAC_KEYCHAIN="$KEYCHAIN"
           fi
           apps/ios/mac-build.sh
-      - uses: tauri-apps/tauri-action@v0
+      # Pinned to a commit SHA (v0.6.2) rather than the floating @v0 tag, so the
+      # bundling/upload behaviour of a release can't change under us without a
+      # deliberate bump.
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
