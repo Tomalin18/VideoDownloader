@@ -9,3 +9,10 @@ __pycache__/
 target/
 apps/host/gen/
 apps/mobile/gen/schemas/
+
+# UI guard tooling (Node / Playwright)
+node_modules/
+playwright-report/
+test-results/
+blob-report/
+.playwright/

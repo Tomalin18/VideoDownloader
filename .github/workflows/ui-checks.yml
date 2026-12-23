@@ -1,0 +1,145 @@
+name: UI guards
+
+# Front-end four-point guards (see docs/ui-guards.md). Kept in its own workflow
+# file so it never touches ci.yml / release.yml or their job names. The `changes`
+# job always runs and detects front-end edits; the two working jobs skip cleanly
+# on unrelated PRs. The final `ui-guards` gate always runs and is the single
+# check to mark "required" — it passes when the guards ran green OR were cleanly
+# skipped, and fails only when a guard that ran failed (PR #61 QA P3.8).
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ui-guards-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Path filter + diff base, computed once from git (no external action). All
+  # GitHub-context values are passed through env and quoted in shell (P3.5).
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      relevant: ${{ steps.detect.outputs.relevant }}
+      base: ${{ steps.detect.outputs.base }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+          else
+            base="$PUSH_BEFORE"
+          fi
+          # Fall back to the previous commit when base is missing/zero (e.g. a
+          # branch's first push); the style check treats an unknown base as
+          # report-only, so this never fails spuriously.
+          if ! git rev-parse --verify --quiet "$base" >/dev/null; then
+            base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          if git diff --name-only "$base"...HEAD \
+            | grep -Eq '^(crates/engine/web/|apps/host/ui/|tools/|tests/ui/|package\.json|package-lock\.json|\.github/workflows/ui-checks\.yml)'; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Rules 1/3/4: hard-coded-style lint + dev-text scan. Plain Node, ~seconds.
+  ui-rules:
+    needs: changes
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: 20
+      - name: Rule-module unit tests
+        run: |
+          node tools/ui/style-rules.test.mjs
+          node tools/ui/dev-text.test.mjs
+          node tools/ui/git-diff.test.mjs
+          node tools/ui/scan-coverage.test.mjs
+      - name: Hard-coded style (colours/inline-style fail on changed lines)
+        env:
+          BASE: ${{ needs.changes.outputs.base }}
+        run: node tools/check-hardcoded-style.mjs --base "$BASE"
+      - name: Development / placeholder text in user-visible strings
+        run: node tools/check-dev-text.mjs
+
+  # Rules 1/2: Playwright layout guards against the backend-free harness.
+  ui-browser:
+    needs: changes
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
+        with:
+          node-version: 20
+          cache: npm
+      # --ignore-scripts: no dependency lifecycle script runs during install;
+      # the browser is fetched by the explicit `playwright install` step below.
+      - run: npm ci --ignore-scripts
+      - name: Cache Playwright browsers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Layout guards (overflow + no-shift)
+        run: npm run test:ui
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+  # Single always-run gate: the check to mark "required". Green when the guards
+  # passed or were cleanly skipped; red only when a guard that ran failed.
+  ui-guards:
+    needs: [changes, ui-rules, ui-browser]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarise guard results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          RELEVANT: ${{ needs.changes.outputs.relevant }}
+          RULES: ${{ needs.ui-rules.result }}
+          BROWSER: ${{ needs.ui-browser.result }}
+        shell: bash
+        run: |
+          echo "changes=$CHANGES relevant=$RELEVANT ui-rules=$RULES ui-browser=$BROWSER"
+          if [ "$CHANGES" != "success" ]; then
+            echo "The changes gate did not succeed."; exit 1
+          fi
+          for r in "$RULES" "$BROWSER"; do
+            if [ "$r" = "failure" ] || [ "$r" = "cancelled" ]; then
+              echo "A UI guard job did not pass."; exit 1
+            fi
+          done
+          echo "UI guards OK (ran green or cleanly skipped)."

@@ -1,0 +1,17 @@
+{
+  "name": "reelden-ui-guards",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Front-end guard checks (hard-coded style lint, dev-text scan, Playwright layout tests) for the Reelden web surfaces. Not shipped; CI-only tooling.",
+  "type": "module",
+  "scripts": {
+    "test:unit": "node tools/ui/style-rules.test.mjs && node tools/ui/dev-text.test.mjs && node tools/ui/git-diff.test.mjs && node tools/ui/scan-coverage.test.mjs",
+    "check:style": "node tools/check-hardcoded-style.mjs",
+    "check:dev-text": "node tools/check-dev-text.mjs",
+    "check:rules": "npm run test:unit && npm run check:style && npm run check:dev-text",
+    "test:ui": "playwright test -c tests/ui/playwright.config.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}
