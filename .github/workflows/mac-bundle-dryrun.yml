@@ -1,0 +1,67 @@
+name: macOS bundle dry-run
+
+# Builds the macOS universal bundle all the way through the Tauri bundle stage,
+# but WITHOUT signing, notarization, or any secret. Its job is to catch breakage
+# in the universal-bundle packaging path before a real release — most importantly
+# the `beforeBundleCommand` helper guard in tauri.mac-helper.conf.json, which only
+# runs under `--target …` and therefore is NOT exercised by the plain
+# `cargo build`/`cargo test` in ci.yml. (A cwd mismatch there silently shipped no
+# macOS assets in a past release.)
+#
+# No secrets are referenced anywhere below, so this is safe to run on fork pull
+# requests. It is path-filtered to the files that can affect macOS packaging, so
+# it does not spend a macOS runner on every push.
+on:
+  push:
+    paths:
+      - 'apps/host/**'
+      - 'apps/ios/verify-helper.sh'
+      - 'apps/ios/verify-helper.test.sh'
+      - 'apps/ios/mac-build.sh'
+      - 'apps/ios/generate.sh'
+      - 'apps/ios/project.yml'
+      - '.github/workflows/mac-bundle-dryrun.yml'
+      - '.github/workflows/release.yml'
+  pull_request:
+    paths:
+      - 'apps/host/**'
+      - 'apps/ios/verify-helper.sh'
+      - 'apps/ios/verify-helper.test.sh'
+      - 'apps/ios/mac-build.sh'
+      - 'apps/ios/generate.sh'
+      - 'apps/ios/project.yml'
+      - '.github/workflows/mac-bundle-dryrun.yml'
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  mac-bundle:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.92
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      # Same pin as release.yml: keep the dry-run and the real release on the
+      # exact same tauri-cli, so this job actually guards what ships.
+      - run: cargo install tauri-cli --version "=2.13.1" --locked
+      - name: Packaging guard unit test
+        run: sh apps/ios/verify-helper.test.sh
+      - name: Native Mac library app (ad-hoc signed; no secrets)
+        run: |
+          brew install xcodegen
+          apps/ios/mac-build.sh
+      - name: Universal bundle dry-run (no signing, no notarization, no secrets)
+        working-directory: apps/host
+        # Only tauri.mac-helper.conf.json — NOT tauri.release.conf.json, which
+        # sets createUpdaterArtifacts and so would require the updater signing
+        # key. The base config signs ad-hoc (signingIdentity "-"), so no secret
+        # is needed and the beforeBundleCommand helper guard still runs.
+        run: cargo tauri build --target universal-apple-darwin --config tauri.mac-helper.conf.json

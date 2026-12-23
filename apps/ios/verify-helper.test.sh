@@ -117,4 +117,25 @@ h=$(make_helper 0.6.0)
 rootlink="$tmp/rootlink.app"; ln -s "$h" "$rootlink"
 sh "$script" "$rootlink" 0.6.0 >/dev/null 2>&1 || fail "bundle root reached via symlink should pass"
 
+# 16. cwd-independence (POSITIVE). The script is wired as a Tauri
+#     `beforeBundleCommand`, and the directory that hook runs from is NOT stable:
+#     a `--target …` build (e.g. universal-apple-darwin) runs it from a different
+#     cwd than a plain build, which is exactly what silently skipped this guard
+#     before. So the script must NOT depend on the caller's cwd: it locates the
+#     workspace Cargo.toml from its own path ($0), not from `.`/`$(pwd)`. Invoked
+#     from an unrelated directory with no explicit version, a well-formed helper
+#     whose version matches the workspace version must still PASS.
+wsver=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' "$dir/../../Cargo.toml")
+[ -n "$wsver" ] || fail "could not read workspace version for the cwd-independence test"
+h=$(make_helper "$wsver")
+( cd / && sh "$script" "$h" >/dev/null 2>&1 ) || fail "self-locating the workspace version from an unrelated cwd should pass"
+
+# 17. Mutation guard for #16. From the same unrelated cwd, a helper whose version
+#     does NOT match the workspace version must FAIL. This proves #16 passed
+#     because the script actually read and compared the workspace Cargo.toml
+#     version (self-located via $0) — not because the version check was skipped
+#     or tied to the caller's cwd.
+h=$(make_helper "$wsver-MISMATCH")
+if ( cd / && sh "$script" "$h" >/dev/null 2>&1 ); then fail "a mismatched version from an unrelated cwd should fail"; fi
+
 echo "verify-helper.test: all cases passed"
