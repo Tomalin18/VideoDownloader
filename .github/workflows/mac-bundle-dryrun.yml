@@ -12,24 +12,28 @@ name: macOS bundle dry-run
 # requests. It is path-filtered to the files that can affect macOS packaging, so
 # it does not spend a macOS runner on every push.
 on:
+  # Manual trigger so the dry-run can be re-run against a given ref (e.g. a
+  # release merge commit on main) even if the path filter below didn't match.
+  # No secrets are used, permissions stay read-only (see below).
+  workflow_dispatch:
   push:
     paths:
       - 'apps/host/**'
-      - 'apps/ios/verify-helper.sh'
-      - 'apps/ios/verify-helper.test.sh'
-      - 'apps/ios/mac-build.sh'
-      - 'apps/ios/generate.sh'
-      - 'apps/ios/project.yml'
+      # Any iOS source: the Mac helper binary and its version come from here.
+      - 'apps/ios/**'
+      # The version single-source and its lockfile: the helper version check
+      # (verify-helper.sh) compares against Cargo.toml's workspace version, so a
+      # version bump must re-run the bundle/guard path.
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/workflows/mac-bundle-dryrun.yml'
       - '.github/workflows/release.yml'
   pull_request:
     paths:
       - 'apps/host/**'
-      - 'apps/ios/verify-helper.sh'
-      - 'apps/ios/verify-helper.test.sh'
-      - 'apps/ios/mac-build.sh'
-      - 'apps/ios/generate.sh'
-      - 'apps/ios/project.yml'
+      - 'apps/ios/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/workflows/mac-bundle-dryrun.yml'
       - '.github/workflows/release.yml'
 
@@ -44,11 +48,14 @@ jobs:
   mac-bundle:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.92
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # Pinned by SHA; the toolchain version no longer comes from the ref name
+      # (which is now a SHA), so it is set explicitly to keep Rust 1.92.
+      - uses: dtolnay/rust-toolchain@8cab4547655b62d0ed0d7dbbfdf65b310593c75c # branch 1.92
         with:
+          toolchain: "1.92"
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Same pin as release.yml: keep the dry-run and the real release on the
       # exact same tauri-cli, so this job actually guards what ships.
       - run: cargo install tauri-cli --version "=2.13.1" --locked
