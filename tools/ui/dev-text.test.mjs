@@ -3,7 +3,7 @@
 //   node tools/ui/dev-text.test.mjs
 
 import assert from "node:assert/strict";
-import { scanString, stripPlaceholders, jsonStrings } from "./dev-text.mjs";
+import { scanString, stripPlaceholders, jsonStrings, invalidAllowlistEntries } from "./dev-text.mjs";
 
 const matches = (s) => scanString(s).map((f) => f.match.toLowerCase()).sort();
 
@@ -50,5 +50,28 @@ assert.deepEqual(
   ],
   "jsonStrings yields string leaves with dotted paths",
 );
+
+// Allowlist entries must carry a non-empty match AND reason (PR #61 QA P3.6).
+assert.deepEqual(
+  invalidAllowlistEntries([{ match: "待老闆確認", reason: "product copy, not a dev string" }]),
+  [],
+  "a valid entry with a reason is accepted",
+);
+assert.equal(
+  invalidAllowlistEntries([{ match: "x" }]).length,
+  1,
+  "an entry without a reason is rejected",
+);
+assert.equal(
+  invalidAllowlistEntries([{ match: "x", reason: "  " }]).length,
+  1,
+  "a blank reason is rejected",
+);
+assert.equal(
+  invalidAllowlistEntries([{ reason: "no match" }]).length,
+  1,
+  "an entry without a match is rejected",
+);
+assert.equal(invalidAllowlistEntries("nope").length, 1, "a non-array allowlist is rejected");
 
 console.log("dev-text.test.mjs: PASS");

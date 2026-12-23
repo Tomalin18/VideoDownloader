@@ -5,36 +5,39 @@
 - 顏色（error 類）：列出所有既有寫死色碼。只要之後**修改到這些行**又沒有改用 token，CI 就會擋。
 - 字級／間距／圓角（warning 類）：永遠只是警告，供日後收斂 token 時參考。
 
-重跑本檔：`node tools/check-hardcoded-style.mjs --baseline`。政策與理由見 [ui-guards.md](ui-guards.md)。
+掃描範圍是 glob（`crates/engine/web/` 與 `apps/host/ui/` 下所有 `*.css`、`*.html`），不是寫死清單，所以新增的前端檔會自動納入（PR #61 QA P2）。重跑本檔：`node tools/check-hardcoded-style.mjs --baseline`。政策與理由見 [ui-guards.md](ui-guards.md)。
 
 ## 總計
 
 | 類別 | 嚴重度 | 數量 |
 | --- | --- | --- |
-| color（寫死色碼） | error（僅對新增／修改行失敗） | 63 |
+| color（寫死色碼） | error（僅對新增／修改行失敗） | 50 |
 | font-size（寫死字級） | warning | 40 |
 | spacing（margin／padding／gap 寫死） | warning | 92 |
 | radius（border-radius 寫死） | warning | 26 |
-| **合計** | | **221** |
+| **合計** | | **208** |
 
 依檔案：
 
 | 檔案 | color | font-size | spacing | radius | 小計 |
 | --- | --- | --- | --- | --- | --- |
-| `crates/engine/web/static/app.css` | 58 | 38 | 80 | 22 | 198 |
+| `crates/engine/web/static/app.css` | 45 | 38 | 80 | 22 | 185 |
 | `apps/host/ui/host.css` | 5 | 2 | 12 | 4 | 23 |
 
-## 備註：並非每筆都「應該」換成色票
+## 色碼規則不誤報的情況（PR #61 QA P3.7）
 
-保守起見，lint 會抓**任何**色碼字面值，但其中有幾類本質上不是「可主題化的表面色」，日後收斂 token 時可排除或保留：
+下列**不**算寫死色碼，已從既有清單排除（63 → 50）：
 
-- CSS mask 技巧：`linear-gradient(#000 0 0)`（`#000` 只是 mask 的實心來源，與主題無關）。
-- 程序化 poster 色相：`hsl(var(--hue, …) …)`／`hsl(calc(var(--hue) + …) …)`（每部作品由名稱算出穩定色相）。
-- `var(--x, #fallback)`：已經走 token，只是帶了 fallback 色。
+- `var(--x, #hex)`：帶 fallback 的 token，仍是走 token。
+- `hsl(var(--hue) …)`／`rgb(var() …)`：由 token 驅動的色彩函式（poster 以名稱算出的色相）。
+- `mask`／`-webkit-mask` 的 `linear-gradient(#000 0 0)`：`#000` 是 mask 的 alpha 來源（結構用），與主題色無關。
+- 自訂屬性定義行 `--accent: #f2b95e`：token 本身。**但同一行若另含真實色碼**（如 `--accent: #f2b95e; background: #000;`）仍會抓到 `background` 的色碼——只豁免 token 宣告本身，不豁免整行。
 
-這些都已在 baseline 內、被 grandfather，不影響 CI；列此是提醒之後別把它們當成待辦色票硬換。
+HTML 註解（`<!-- … -->`）與 CSS 註解（`/* … */`）會先剝除，不誤判。
 
-## color 既有清單（完整 63 筆）
+命名色（如 `color: red`）目前掃描結果為 **0 筆**，lint 暫未強制命名色，待 Toma 決定是否納管（見 PR 說明）。
+
+## color 既有清單（完整 50 筆）
 
 | 檔案 | 行 | 內容（截斷） |
 | --- | --- | --- |
@@ -54,7 +57,6 @@
 | `crates/engine/web/static/app.css` | 106 | `dialog .remove-job[type=submit] { background: var(--danger); color: #210808; box-shadow...` |
 | `crates/engine/web/static/app.css` | 116 | `textarea:focus, select:focus, input:focus { outline: none; border-color: rgba(242, 185,...` |
 | `crates/engine/web/static/app.css` | 130 | `background: linear-gradient(180deg, rgba(255, 255, 255, .035), rgba(255, 255, 255, .01)...` |
-| `crates/engine/web/static/app.css` | 148 | `background: linear-gradient(150deg, hsl(var(--hue, 30) 38% 28%), hsl(calc(var(--hue, 30...` |
 | `crates/engine/web/static/app.css` | 152 | `border: 2px solid rgba(255, 255, 255, .25); border-top-color: var(--accent);` |
 | `crates/engine/web/static/app.css` | 155 | `.job:not([data-status=running]):not([data-status=saving]) .job-thumb::after { animation...` |
 | `crates/engine/web/static/app.css` | 165 | `padding: 4px 10px; border-radius: 999px; background: rgba(255, 255, 255, .05);` |
@@ -64,9 +66,6 @@
 | `crates/engine/web/static/app.css` | 177 | `progress::-webkit-progress-value { background: linear-gradient(90deg, #d0822f, var(--ac...` |
 | `crates/engine/web/static/app.css` | 178 | `progress::-moz-progress-bar { background: linear-gradient(90deg, #d0822f, var(--accent-...` |
 | `crates/engine/web/static/app.css` | 179 | `progress:indeterminate { background: linear-gradient(90deg, transparent, var(--accent) ...` |
-| `crates/engine/web/static/app.css` | 195 | `radial-gradient(120% 100% at 15% 0%, hsl(var(--hue, 30) 42% 34% / .85), transparent 62%),` |
-| `crates/engine/web/static/app.css` | 196 | `radial-gradient(90% 80% at 100% 100%, hsl(calc(var(--hue, 30) + 25) 35% 20% / .7), tran...` |
-| `crates/engine/web/static/app.css` | 197 | `linear-gradient(160deg, hsl(var(--hue, 30) 18% 13%), hsl(calc(var(--hue, 30) + 20) 20% ...` |
 | `crates/engine/web/static/app.css` | 200 | `.poster-art .initial { font-size: 2.2rem; font-weight: 700; letter-spacing: -.04em; col...` |
 | `crates/engine/web/static/app.css` | 203 | `display: grid; place-items: center; background: rgba(9, 9, 11, .55); color: var(--text);` |
 | `crates/engine/web/static/app.css` | 204 | `backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border: 1px solid rgba(...` |
@@ -80,22 +79,13 @@
 | `crates/engine/web/static/app.css` | 295 | `border-radius: var(--radius-lg); overflow: hidden; background: #000;` |
 | `crates/engine/web/static/app.css` | 296 | `border: 1px solid var(--line); box-shadow: 0 50px 100px -40px rgba(0, 0, 0, 1), 0 0 0 1...` |
 | `crates/engine/web/static/app.css` | 298 | `.watch-page video { display: block; width: 100%; max-height: 78vh; aspect-ratio: 16 / 9...` |
-| `crates/engine/web/static/app.css` | 311 | `radial-gradient(120% 100% at 15% 0%, hsl(var(--hue, 30) 42% 34% / .85), transparent 62%),` |
-| `crates/engine/web/static/app.css` | 312 | `radial-gradient(90% 80% at 100% 100%, hsl(calc(var(--hue, 30) + 25) 35% 20% / .7), tran...` |
-| `crates/engine/web/static/app.css` | 313 | `linear-gradient(160deg, hsl(var(--hue, 30) 18% 13%), hsl(calc(var(--hue, 30) + 20) 20% ...` |
 | `crates/engine/web/static/app.css` | 319 | `color: rgba(255, 255, 255, .38); pointer-events: none;` |
-| `crates/engine/web/static/app.css` | 335 | `.pair-app-hint { margin-top: 10px; font-size: .85rem; color: var(--muted, #9a9aa6); }` |
 | `crates/engine/web/static/app.css` | 339 | `border: 2px solid rgba(255, 255, 255, .2); border-top-color: var(--accent); animation: ...` |
 | `crates/engine/web/static/app.css` | 345 | `#pairing-qr { display: block; width: 100%; max-width: 260px; height: auto; margin: 4px ...` |
 | `crates/engine/web/static/app.css` | 383 | `.poster-progress { position: absolute; left: 10px; right: 10px; bottom: 8px; height: 3p...` |
 | `crates/engine/web/static/app.css` | 387 | `.poster-art::after { content: ""; position: absolute; inset: 0; background: linear-grad...` |
-| `crates/engine/web/static/app.css` | 401 | `.count.warn { color: var(--danger, #f87171); }` |
 | `crates/engine/web/static/app.css` | 419 | `border: 2px solid rgba(242, 185, 94, .5);` |
-| `crates/engine/web/static/app.css` | 428 | `-webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);` |
-| `crates/engine/web/static/app.css` | 430 | `mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);` |
 | `crates/engine/web/static/app.css` | 432 | `background: rgba(242, 185, 94, .16);` |
-| `crates/engine/web/static/app.css` | 437 | `-webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);` |
-| `crates/engine/web/static/app.css` | 439 | `mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);` |
 | `crates/engine/web/static/app.css` | 444 | `rgba(242, 185, 94, 0) 0deg,` |
 | `crates/engine/web/static/app.css` | 445 | `rgba(242, 185, 94, 1) 108deg,` |
 | `crates/engine/web/static/app.css` | 446 | `rgba(242, 185, 94, 0) 108deg 360deg);` |

@@ -12,28 +12,39 @@
 import { readFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, relative } from "node:path";
-import { scanString, jsonStrings } from "./ui/dev-text.mjs";
+import { scanString, jsonStrings, invalidAllowlistEntries } from "./ui/dev-text.mjs";
+import { walk } from "./ui/files.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const rel = (p) => relative(root, p);
 
 // --- targets -------------------------------------------------------------
-const JSON_FILES = ["crates/engine/web/zh-TW.json", "apps/host/ui/zh-TW.json"];
-const HTML_GLOBS = [
-  "crates/engine/web/templates/index.html",
-  "crates/engine/web/templates/watch.html",
-  "crates/engine/web/templates/pair.html",
-  "crates/engine/web/templates/devices.html",
-  "apps/host/ui/devices.html",
-  "apps/host/ui/pair.html",
-  "apps/host/ui/setup.html",
-];
+// Glob every *.html and *zh-TW.json under the two web surfaces, so a new file
+// is scanned automatically (PR #61 QA P2) instead of silently skipped.
+const WEB_DIRS = ["crates/engine/web", "apps/host/ui"];
+const JSON_FILES = WEB_DIRS.flatMap((d) => walk(join(root, d), (p) => p.endsWith("zh-TW.json")))
+  .map(rel)
+  .sort();
+const HTML_GLOBS = WEB_DIRS.flatMap((d) => walk(join(root, d), (p) => p.endsWith(".html")))
+  .map(rel)
+  .sort();
 
 // --- allowlist -----------------------------------------------------------
 const allowPath = join(root, "tools/ui/dev-text-allowlist.json");
 const allow = existsSync(allowPath)
   ? JSON.parse(readFileSync(allowPath, "utf8"))
   : [];
+// Every allowlist entry must carry a non-empty `match` and `reason` (PR #61 QA
+// P3.6), so an exception can never be added silently.
+const badAllow = invalidAllowlistEntries(allow);
+if (badAllow.length > 0) {
+  console.error(
+    `check-dev-text: ${badAllow.length} allowlist entry/entries missing a non-empty "match" and "reason". ` +
+      `Each entry in tools/ui/dev-text-allowlist.json needs { "match": "...", "reason": "why this visible string is intentional", "source"?: "file:loc" }.`,
+  );
+  console.error(JSON.stringify(badAllow, null, 2));
+  process.exit(2);
+}
 // An entry { match, source?, reason } suppresses a finding whose match (case-
 // insensitive) equals `match` and, if `source` is given, whose location
 // contains it.

@@ -22,8 +22,10 @@
 import { readFileSync, existsSync } from "node:fs";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { dirname, join, extname } from "node:path";
+import { dirname, join, extname, relative } from "node:path";
 import { classifyLine, ERROR_KINDS } from "./ui/style-rules.mjs";
+import { walk, hasExt } from "./ui/files.mjs";
+import { changedLinesByFile } from "./ui/git-diff.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const argv = process.argv.slice(2);
@@ -33,17 +35,13 @@ const opt = (name) => {
   return i !== -1 ? argv[i + 1] : undefined;
 };
 
-const TARGETS = [
-  "crates/engine/web/static/app.css",
-  "crates/engine/web/templates/index.html",
-  "crates/engine/web/templates/watch.html",
-  "crates/engine/web/templates/pair.html",
-  "crates/engine/web/templates/devices.html",
-  "apps/host/ui/host.css",
-  "apps/host/ui/devices.html",
-  "apps/host/ui/pair.html",
-  "apps/host/ui/setup.html",
-];
+// Glob every .css / .html under the two web surfaces, so a newly added file is
+// scanned automatically (PR #61 QA P2) rather than silently skipped.
+const WEB_DIRS = ["crates/engine/web", "apps/host/ui"];
+const isStyleFile = hasExt(".css", ".html", ".htm");
+const TARGETS = WEB_DIRS.flatMap((d) => walk(join(root, d), isStyleFile))
+  .map((p) => relative(root, p))
+  .sort();
 
 // --- changed-line map (git diff) ----------------------------------------
 function resolveRef(ref) {
@@ -62,54 +60,31 @@ function pickBase() {
   return null;
 }
 
-// Returns a Set of line numbers (in the working tree) that the branch added or
-// changed for `file`, or null when we have no diff base (report-only mode).
-function changedLines(file, base) {
-  if (!base) return null;
-  const set = new Set();
-  let out;
-  try {
-    out = execSync(`git diff --unified=0 ${base}...HEAD -- ${file}`, {
-      cwd: root,
-      encoding: "utf8",
-    });
-  } catch {
-    return set; // file not in diff range -> nothing changed
-  }
-  for (const line of out.split("\n")) {
-    const m = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
-    if (!m) continue;
-    const start = Number(m[1]);
-    const count = m[2] === undefined ? 1 : Number(m[2]);
-    for (let n = start; n < start + count; n++) set.add(n);
-  }
-  return set;
-}
-
-// --- CSS comment stripping (stateful across lines) ----------------------
-function stripCssComments(lines) {
-  let inComment = false;
+// Stateful comment stripping that preserves line numbers: replace commented
+// spans with spaces so `<!-- style="x" -->` / `/* #fff */` are never flagged.
+function stripSpans(lines, open, close) {
+  let inside = false;
   return lines.map((line) => {
     let out = "";
     let i = 0;
     while (i < line.length) {
-      if (inComment) {
-        const end = line.indexOf("*/", i);
+      if (inside) {
+        const end = line.indexOf(close, i);
         if (end === -1) {
           i = line.length;
         } else {
-          inComment = false;
-          i = end + 2;
+          inside = false;
+          i = end + close.length;
         }
       } else {
-        const start = line.indexOf("/*", i);
+        const start = line.indexOf(open, i);
         if (start === -1) {
           out += line.slice(i);
           i = line.length;
         } else {
           out += line.slice(i, start);
-          inComment = true;
-          i = start + 2;
+          inside = true;
+          i = start + open.length;
         }
       }
     }
@@ -125,13 +100,17 @@ const errorsOnChanged = []; // failing
 const baselineErrors = []; // pre-existing errors (not failing)
 const warnings = []; // font-size / spacing / radius
 
+// One whole-tree diff keeps rename pairing intact (PR #61 QA P3.1).
+const changedMap = changedLinesByFile(base, root, WEB_DIRS);
+
 for (const file of TARGETS) {
   const abs = join(root, file);
   if (!existsSync(abs)) continue;
   const ext = extname(file);
   let lines = readFileSync(abs, "utf8").split("\n");
-  if (ext === ".css") lines = stripCssComments(lines);
-  const changed = changedLines(file, base);
+  if (ext === ".css") lines = stripSpans(lines, "/*", "*/");
+  else if (ext === ".html" || ext === ".htm") lines = stripSpans(lines, "<!--", "-->");
+  const changed = changedMap ? changedMap.get(file) ?? new Set() : null;
 
   lines.forEach((line, i) => {
     const lineNo = i + 1;

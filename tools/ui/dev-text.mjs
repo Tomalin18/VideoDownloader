@@ -59,6 +59,21 @@ export function scanString(raw) {
   return findings;
 }
 
+// Allowlist entries must each carry a non-empty `match` and a non-empty
+// `reason`, so an exception can never be added silently (PR #61 QA P3.6).
+// Returns the offending entries (empty array = valid).
+export function invalidAllowlistEntries(entries) {
+  if (!Array.isArray(entries)) return [{ error: "allowlist must be a JSON array" }];
+  return entries.filter(
+    (a) =>
+      !a ||
+      typeof a.match !== "string" ||
+      !a.match ||
+      typeof a.reason !== "string" ||
+      !a.reason.trim(),
+  );
+}
+
 // Walk a parsed JSON value and yield every string leaf with a dotted path.
 export function* jsonStrings(value, path = "") {
   if (typeof value === "string") {

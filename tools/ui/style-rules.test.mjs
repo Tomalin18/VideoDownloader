@@ -30,6 +30,41 @@ assert.deepEqual(
   "rgba token definition is allowed",
 );
 
+// --- colour exemptions (PR #61 QA P3.7) ----------------------------------
+assert.deepEqual(
+  kinds(classifyCssLine("  color: var(--danger, #f87171);")),
+  [],
+  "a hex fallback inside var() is a token, not a raw colour",
+);
+assert.deepEqual(
+  kinds(classifyCssLine("  background: linear-gradient(150deg, hsl(var(--hue, 30) 38% 28%), hsl(calc(var(--hue, 30) + 20) 22% 11%));")),
+  [],
+  "hsl(var(--hue) …) is token-driven, not a raw colour",
+);
+assert.deepEqual(
+  kinds(classifyCssLine("  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);")),
+  [],
+  "a #000 mask alpha source is structural, not a colour",
+);
+assert.deepEqual(
+  kinds(classifyCssLine("  mask: linear-gradient(#000 0 0) content-box;")),
+  [],
+  "mask shorthand #000 is exempt",
+);
+// A real colour sharing a line with a token definition is still caught; only
+// the token declaration itself is exempt, not the whole line.
+assert.deepEqual(
+  kinds(classifyCssLine("  --accent: #f2b95e; background: #000000;")),
+  ["color"],
+  "a real colour on a token-definition line is not wholesale-exempt",
+);
+// A genuine hard-coded colour alongside a token-driven one is still caught.
+assert.deepEqual(
+  kinds(classifyCssLine("  background: linear-gradient(90deg, #d0822f, var(--accent-strong));")),
+  ["color"],
+  "a raw hex beside a var() is still a violation",
+);
+
 // --- font-size (warning) -------------------------------------------------
 assert.deepEqual(
   kinds(classifyCssLine("  font-size: 13px;")),
