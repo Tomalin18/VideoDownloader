@@ -218,6 +218,25 @@ fn checksum_for(sums: &str, asset: &str) -> Option<String> {
     })
 }
 
+/// Only invoked by the explicit desktop menu action. Never fetch models
+/// from the upload API or during engine startup.
+pub fn meeting_models(state: &Path) -> Result<(), &'static str> {
+    let tools = crate::download::Tools::detect(None, Some(state));
+    for name in ["whisper-cli", "ffmpeg"] {
+        crate::download::search(&tools.path, name).ok_or("tray.tools_missing")?;
+    }
+    let model = state.join("ggml-small.bin");
+    if !model.is_file() && std::env::var_os("VIDEO_WHISPER_MODEL").is_none() {
+        let part = state.join("ggml-small.bin.part");
+        download("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin", &part)
+            .and_then(|_| verify(&part, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"))
+            .and_then(|_| fs::rename(&part, &model).map_err(|e| e.to_string()))
+            .map_err(|_| "tray.model_failed")?;
+    }
+    crate::download::search(&tools.path, "codex").ok_or("tray.codex_missing")?;
+    Ok(())
+}
+
 fn curl() -> Command {
     let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
     command.args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--retry", "2",

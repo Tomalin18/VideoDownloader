@@ -1,5 +1,5 @@
 // Share sheet entry: choose a folder and send the page to the host, right here.
-// The app is never opened and nothing is downloaded on the phone. The host
+// Files are staged in the shared container for background upload. The host
 // address and device sign-in come from the app through the App Group
 // (see Sources/video-mobile/ShareBridge.swift).
 
@@ -85,6 +85,9 @@ final class ShareViewController: UIViewController {
     private let group = "group.app.reelden.mobile"
     private var defaults: UserDefaults? { UserDefaults(suiteName: group) }
 
+    private var attachment: (url: URL, name: String)?
+    private var mode = "file"
+    private var preparing = false
     private var shared: URL?
     private var hosts: [Host] = []
     private var host: Host?
@@ -366,6 +369,28 @@ final class ShareViewController: UIViewController {
     @MainActor
     private func load() async {
         let item = (extensionContext?.inputItems as? [NSExtensionItem])?.first
+        if let provider = item?.attachments?.first, let type = attachmentType(provider) {
+            spinner.startAnimating()
+            attachment = await copyFile(provider, type: type.identifier)
+            spinner.stopAnimating()
+            guard let attachment else { return fail(NSLocalizedString("transfer.error", comment: "")) }
+            hosts.removeAll { $0.isDemo }
+            if host?.isDemo == true { host = hosts.first }
+            guard host != nil else { return fail(NSLocalizedString("not_paired", comment: "")) }
+            hostButton.isHidden = hosts.count < 2
+            updateHostMenu()
+            titleLabel.text = NSLocalizedString("transfer.title", comment: "")
+            pageLabel.text = attachment.name
+            linkLabel.isHidden = true
+            nameBox?.isHidden = true
+            audioBox?.isHidden = true
+            sendButton.configuration?.title = NSLocalizedString("transfer.send", comment: "")
+            sendButton.isEnabled = true
+            let media = type.conforms(to: .audio) || type.conforms(to: .movie) ||
+                UTType(filenameExtension: (attachment.name as NSString).pathExtension)?.conforms(to: .audio) == true
+            updateModes(media)
+            return
+        }
         shared = await sharedURL()
         guard let shared else {
             return fail(text("no_link", "找不到影片網址。"))
@@ -459,7 +484,7 @@ final class ShareViewController: UIViewController {
             UIAction(title: candidate.name, state: candidate.origin == host.origin ? .on : .off) { [weak self] _ in
                 self?.host = candidate
                 self?.updateHostMenu()
-                Task { await self?.loadFolders() }
+                if self?.attachment == nil { Task { await self?.loadFolders() } }
             }
         })
         hostButton.configuration?.title = host.name
@@ -469,6 +494,29 @@ final class ShareViewController: UIViewController {
 
     @MainActor
     private func send() async {
+        if let attachment, let host {
+            guard !preparing else { return }
+            preparing = true
+            [sendButton, folderButton, hostButton].forEach { $0.isEnabled = false }
+            spinner.startAnimating()
+            do {
+                let job = try await Outbox.stage(attachment.url, name: attachment.name, mode: mode, origin: host.origin, token: host.token)
+                try await job.submit(token: host.token)
+                guard !job.paused else {
+                    preparing = false
+                    spinner.stopAnimating()
+                    return fail(NSLocalizedString("transfer.error", comment: ""))
+                }
+                defaults?.set(host.origin, forKey: "lastHost")
+                spinner.stopAnimating()
+                done()
+            } catch {
+                preparing = false
+                spinner.stopAnimating()
+                fail(NSLocalizedString("transfer.error", comment: ""))
+            }
+            return
+        }
         guard let host, let shared, let folder else { return }
         nameField.resignFirstResponder()
         // Snapshot the audio choice before the awaited request: the toggle stays
@@ -544,7 +592,7 @@ final class ShareViewController: UIViewController {
 
     private func done() {
         var config = sendButton.configuration
-        config?.title = text("added", "已加入下載")
+        config?.title = attachment == nil ? text("added", "已加入下載") : NSLocalizedString("transfer.queued", comment: "")
         config?.image = UIImage(systemName: "checkmark")
         config?.imagePadding = 8
         config?.baseBackgroundColor = Palette.success
@@ -571,7 +619,59 @@ final class ShareViewController: UIViewController {
         audioSwitch.setOn(!audioSwitch.isOn, animated: true)
     }
 
+    private func updateModes(_ media: Bool) {
+        let modes = media ? ["file", "transcript", "meeting"] : ["file"]
+        folderButton.menu = UIMenu(children: modes.map { value in
+            UIAction(title: NSLocalizedString("transfer." + value, comment: ""), state: value == mode ? .on : .off) { [weak self] _ in
+                self?.mode = value
+                self?.updateModes(media)
+            }
+        })
+        sendButton.configuration?.title = NSLocalizedString(mode == "meeting" ? "transfer.sendMeeting" : "transfer.send", comment: "")
+        folderButton.configuration?.title = NSLocalizedString("transfer." + mode, comment: "")
+        folderButton.isEnabled = true
+    }
+
+    private func attachmentType(_ provider: NSItemProvider) -> UTType? {
+        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+        // Some recorders advertise both a share URL and an audio representation.
+        if let audio = types.first(where: { $0.conforms(to: .audio) }) { return audio }
+        let file = types.contains(.fileURL)
+        if !file && types.contains(.url) { return nil }
+        return types.first {
+            $0.conforms(to: .data) && !$0.conforms(to: .url) &&
+            (!$0.conforms(to: .text) || file || provider.suggestedName != nil)
+        } ?? (file ? .fileURL : nil)
+    }
+
+    private func copyFile(_ provider: NSItemProvider, type: String) async -> (URL, String)? {
+        return await withCheckedContinuation { continuation in
+            let save: (URL?) -> Void = { url in
+                guard let url, let root = Outbox.root else { continuation.resume(returning: nil); return }
+                let copy = root.appendingPathComponent(UUID().uuidString)
+                do {
+                    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw URLError(.badURL) }
+                    guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) <= 16 * 1024 * 1024 * 1024 else {
+                        throw URLError(.dataLengthExceedsMaximum)
+                    }
+                    try FileManager.default.copyItem(at: url, to: copy)
+                    continuation.resume(returning: (copy, url.lastPathComponent))
+                } catch { continuation.resume(returning: nil) }
+            }
+            if type == UTType.fileURL.identifier {
+                provider.loadItem(forTypeIdentifier: type, options: nil) { value, _ in save(value as? URL) }
+            } else {
+                provider.loadFileRepresentation(forTypeIdentifier: type) { url, _ in save(url) }
+            }
+        }
+    }
+
     @objc private func cancelTapped() {
+        guard !preparing else { return }
+        if let attachment { try? FileManager.default.removeItem(at: attachment.url) }
         close()
     }
 

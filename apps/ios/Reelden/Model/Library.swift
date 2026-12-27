@@ -216,6 +216,11 @@ final class AppModel {
     @MainActor
     func forget(_ host: Host) async {
         generation += 1
+        #if os(iOS)
+        for file in Outbox.pending(host.origin, host.token) {
+            FileUpload.connect(file, token: host.token).cancel()
+        }
+        #endif
         hosts.remove(host)
         jobs = []
         folders = []

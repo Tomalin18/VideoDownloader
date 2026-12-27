@@ -5,6 +5,7 @@ import SwiftUI
 
 @main
 struct ReeldenApp: App {
+    @UIApplicationDelegateAdaptor(TransferDelegate.self) private var transfers
     @State private var model = AppModel()
     @State private var player = Player()
     @State private var glow = GlowClock()
@@ -32,6 +33,9 @@ struct ReeldenApp: App {
         .onChange(of: phase) { _, phase in
             if phase == .active {
                 model.startPolling()
+                for host in model.hosts.hosts where !host.isDemo {
+                    Task { await FileUpload.recover(host) }
+                }
                 #if OFFLINE_DOWNLOADS
                 // Reconcile the on-disk files first (so cleanup never races a resume
                 // over a staging file), then pick up unfinished downloads.

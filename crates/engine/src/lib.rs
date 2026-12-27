@@ -112,6 +112,7 @@ struct Queue {
 }
 
 pub(crate) struct Engine {
+    transfers: http::transfers::Store,
     layout: Layout,
     locale: Value,
     public_url: Option<String>,
@@ -458,6 +459,7 @@ impl Engine {
         let media = Media::searching(tools.path.clone(), &settings.state);
         let managed = tools::Manager::new(&settings.state, tools.path.clone());
         Ok(Self {
+            transfers: http::transfers::Store::open(&settings.state).map_err(|_| engine_error("state_unwritable"))?,
             media,
             prepared: Mutex::new(HashSet::new()),
             layout,
@@ -1092,6 +1094,8 @@ pub fn launch(settings: Settings) -> Result<Instance, String> {
         let engine = engine.clone();
         workers.push(std::thread::Builder::new().name(format!("video-worker-{index}")).spawn(move || engine.worker()).unwrap());
     }
+    let processor = engine.clone();
+    workers.push(std::thread::Builder::new().name("file-transfers".into()).spawn(move || http::transfers::work(processor)).unwrap());
     let transcoder = engine.clone();
     workers.push(std::thread::Builder::new().name("video-transcoder".into()).spawn(move || transcoder.transcoder()).unwrap());
     let remover = engine.clone();

@@ -18,6 +18,7 @@ struct HomeView: View {
     /// True while the large `hostHeader` is still on screen. While it is, the
     /// inline title is hidden from VoiceOver so the host name isn't announced
     /// twice; once the header scrolls off, the inline title takes over.
+    @Environment(TransferCenter.self) private var center
     @State private var headerVisible = true
 
     private var isLoading: Bool { model.connection == .connecting }
@@ -58,6 +59,7 @@ struct HomeView: View {
         // is on screen, so the name isn't read twice.
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .primaryAction) { AddMenu() }
             if let host = model.hosts.current {
                 ToolbarItem(placement: .principal) { inlineTitle(host) }
             }
@@ -132,25 +134,63 @@ struct HomeView: View {
     @ViewBuilder
     private var content: some View {
         VStack(alignment: .leading, spacing: 26) {
-            if model.videos.isEmpty && model.downloading.isEmpty {
-                empty
-            }
-            if !model.continueWatching.isEmpty {
-                shelf("home.continue", model.continueWatching)
-            }
-            let active = model.downloading.filter(\.isActive)
-            if !active.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("home.downloading").font(.title3.bold()).padding(.horizontal)
-                    ForEach(active.prefix(3)) { job in
-                        JobRow(job: job).padding(.horizontal)
-                    }
+            let active = model.downloading.filter(\.isActive).count + center.active.count + (center.importing ? 1 : 0)
+            let failed = model.downloading.filter { !$0.isActive }.count + center.failed.count
+            let resume = model.continueWatching
+            if model.videos.isEmpty && active + failed == 0 { empty }
+            if !resume.isEmpty {
+                Text("home.continue").font(.title3.bold()).padding(.horizontal).padding(.bottom, -16)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(resume) { video in
+                            PlayButton(video: video) { ResumeCover(video: video) }
+                                .containerRelativeFrame(.horizontal)
+                        }
+                    }.scrollTargetLayout()
                 }
+                .contentMargins(.horizontal, 16, for: .scrollContent)
+                .scrollTargetBehavior(.viewAligned)
+            }
+            if active + failed > 0 {
+                Button {
+                    center.showAll()
+                    model.tab = 2
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: failed > 0 ? "exclamationmark.circle" : "arrow.down.circle")
+                            .foregroundStyle(failed > 0 ? Theme.danger : Theme.accent)
+                        Text(activity(active, failed)).font(.subheadline.weight(.medium))
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.secondary)
+                    }
+                    .padding().background(Theme.surface, in: .rect(cornerRadius: 16))
+                }.buttonStyle(.plain).padding(.horizontal)
             }
             if !model.recent.isEmpty {
-                shelf("home.recent", model.recent)
+                VStack(spacing: 12) {
+                    Button { model.tab = 1 } label: {
+                        HStack {
+                            Text("home.recent").font(.title3.bold())
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(Theme.secondary)
+                        }.frame(minHeight: 44).contentShape(.rect)
+                    }.buttonStyle(.plain)
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 16) {
+                        ForEach(Array(model.recent.enumerated()), id: \.element.id) { index, video in
+                            PlayButton(video: video) { VideoCard(video: video, width: nil, order: index) }
+                        }
+                    }
+                }.padding(.horizontal)
             }
         }
+    }
+
+    private func activity(_ active: Int, _ failed: Int) -> String {
+        let running = String(format: NSLocalizedString("home.active.count", comment: ""), active)
+        let errors = String(format: NSLocalizedString("home.failed.count", comment: ""), failed)
+        if active == 0 { return errors }
+        if failed == 0 { return running }
+        return String(format: NSLocalizedString("home.activity.both", comment: ""), running, errors)
     }
 
     // MARK: Host switcher menu
@@ -238,20 +278,6 @@ struct HomeView: View {
         UIAccessibility.post(notification: .announcement, argument: text)
     }
 
-    private func shelf(_ title: LocalizedStringKey, _ videos: [Video]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.title3.bold()).padding(.horizontal)
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 14) {
-                    ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
-                        PlayButton(video: video) { VideoCard(video: video, order: index) }
-                    }
-                }
-                .padding(.horizontal)
-            }
-        }
-    }
-
     private var empty: some View {
         VStack(spacing: 12) {
             Image(systemName: "sparkles.tv").font(.system(size: 44)).foregroundStyle(Theme.secondary)
@@ -263,6 +289,36 @@ struct HomeView: View {
     }
 }
 
+private struct ResumeCover: View {
+    let video: Video
+
+    var body: some View {
+        Thumbnail(video: video, badge: .full)
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(video.title).font(.headline).lineLimit(2)
+                            if let watched = video.watched {
+                                Text(String(format: NSLocalizedString("home.playback", comment: ""),
+                                            timecode(watched.seconds), timecode(watched.duration)))
+                                    .font(.caption.monospacedDigit())
+                            }
+                        }
+                        Spacer()
+                        Image(systemName: video.isPlayable ? "play.circle.fill" : "hourglass")
+                            .font(.largeTitle).accessibilityHidden(true)
+                    }
+                    if let fraction = video.fraction { WatchBar(fraction: fraction) }
+                }
+                .foregroundStyle(.white).padding()
+                .background(LinearGradient(colors: [.clear, .black.opacity(0.85)], startPoint: .top, endPoint: .bottom))
+            }
+            .clipShape(.rect(cornerRadius: 16))
+            .preparingLabel(!video.isPlayable, title: video.title)
+    }
+}
+
 /// Carries whether the large host-title header is still on screen, so the inline
 /// title can be hidden from VoiceOver until the header scrolls away.
 private struct HeaderVisibleKey: PreferenceKey {
@@ -270,43 +326,25 @@ private struct HeaderVisibleKey: PreferenceKey {
     static func reduce(value: inout Bool, nextValue: () -> Bool) { value = nextValue() }
 }
 
-/// Grey placeholders shown while a newly selected host loads: two shelves of
-/// cards and two download rows. The shimmer is dropped under Reduce Motion.
 struct HomeSkeleton: View {
     var body: some View {
-        VStack(alignment: .leading, spacing: 26) {
-            shelf
-            VStack(alignment: .leading, spacing: 10) {
-                SkeletonBar(width: 120, height: 22).padding(.horizontal)
+        VStack(alignment: .leading, spacing: 16) {
+            SkeletonBar(width: 120, height: 22)
+            SkeletonBlock(cornerRadius: 16).aspectRatio(16 / 9, contentMode: .fit)
+            SkeletonBlock(cornerRadius: 16).frame(height: 52)
+            SkeletonBar(width: 120, height: 22)
+            HStack {
                 ForEach(0..<2, id: \.self) { _ in
-                    SkeletonBlock(cornerRadius: 12).frame(height: 56).padding(.horizontal)
+                    SkeletonBlock(cornerRadius: 10).aspectRatio(16 / 9, contentMode: .fit)
                 }
             }
-            shelf
         }
+        .padding(.horizontal)
         .accessibilityElement()
         .accessibilityLabel(Text("home.loading"))
     }
-
-    private var shelf: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SkeletonBar(width: 120, height: 22).padding(.horizontal)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 14) {
-                    ForEach(0..<3, id: \.self) { _ in
-                        VStack(alignment: .leading, spacing: 8) {
-                            SkeletonBlock(cornerRadius: 10).frame(width: 150, height: 84)
-                            SkeletonBar(width: 110, height: 12)
-                        }
-                    }
-                }
-                .padding(.horizontal)
-            }
-        }
-    }
 }
 
-/// A rounded grey block with a left-to-right shimmer (static under Reduce Motion).
 struct SkeletonBlock: View {
     var cornerRadius: CGFloat = 8
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

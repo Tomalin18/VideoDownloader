@@ -6,7 +6,6 @@ struct RootView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        @Bindable var model = model
         ZStack {
             Theme.background.ignoresSafeArea()
             switch model.connection {
@@ -20,7 +19,7 @@ struct RootView: View {
                 // .ready, and .connecting (initial load or a host switch): keep the
                 // tabs so the home screen shows its title menu over a skeleton
                 // instead of replacing everything with a full-screen spinner.
-                tabs
+                HostTabs().id(model.hosts.current)
             }
         }
         .sheet(isPresented: Binding(get: { model.pairingLink != nil && model.connection != .unpaired },
@@ -28,19 +27,34 @@ struct RootView: View {
             PairingView(dismissible: true)
         }
     }
+}
 
-    private var tabs: some View {
+private struct HostTabs: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var phase
+    @State private var transfers = TransferCenter()
+
+    var body: some View {
         @Bindable var model = model
         return TabView(selection: $model.tab) {
             NavigationStack { HomeView() }
                 .tabItem { Label("tab.home", systemImage: "house.fill") }.tag(0)
             NavigationStack { LibraryView() }
                 .tabItem { Label("tab.library", systemImage: "square.grid.2x2.fill") }.tag(1)
-            NavigationStack { DownloadsView() }
+            NavigationStack { DownloadsView() }.id(transfers.listID)
                 .tabItem { Label("tab.downloads", systemImage: "arrow.down.circle.fill") }.tag(2)
-                .badge(model.downloading.filter(\.isActive).count)
+                .badge(model.downloading.filter(\.isActive).count + transfers.active.count)
             NavigationStack { SettingsView() }
                 .tabItem { Label("tab.settings", systemImage: "gearshape.fill") }.tag(3)
+        }
+        .environment(transfers)
+        .alert("transfer.error", isPresented: $transfers.showError) { Button("transfer.close") {} }
+        .task(id: phase == .active ? (model.tab == 2 ? 2 : 1) : 0) {
+            guard phase == .active, let api = model.api, !api.host.isDemo else { return }
+            while !Task.isCancelled {
+                await transfers.reload(api)
+                try? await Task.sleep(for: .seconds(transfers.active.isEmpty && model.tab != 2 ? 30 : 4))
+            }
         }
     }
 }

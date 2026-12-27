@@ -5,7 +5,7 @@ import SwiftUI
 /// Large card for the home shelves.
 struct VideoCard: View {
     let video: Video
-    var width: CGFloat = 240
+    var width: CGFloat? = 240
     /// Layout order, so only the first few visible preparing cards animate.
     var order = 0
 

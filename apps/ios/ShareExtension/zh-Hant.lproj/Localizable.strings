@@ -31,3 +31,14 @@
 "demo.folder.unfiled" = "未整理";
 "demo.folder.scenery" = "風景";
 "demo.folder.intro" = "入門";
+
+"transfer.title" = "傳送到電腦";
+"transfer.send" = "傳送";
+"transfer.queued" = "已加入傳輸";
+"transfer.file" = "僅傳送檔案";
+"transfer.transcript" = "產生逐字稿";
+"transfer.meeting" = "產生會議紀錄（Codex）";
+"transfer.sendMeeting" = "送出逐字稿至 OpenAI";
+"transfer.error" = "無法準備檔案，請確認空間充足且檔案不超過 16 GB。";
+"transfer.done" = "檔案處理完成";
+"transfer.failed" = "檔案處理失敗";

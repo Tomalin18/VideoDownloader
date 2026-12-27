@@ -1,48 +1,167 @@
-// Downloads: what the computer is fetching, with cancel / retry / remove, and adding links.
-
 import SwiftUI
+import UserNotifications
 
 struct DownloadsView: View {
     @Environment(AppModel.self) private var model
-    @State private var adding = false
+    @Environment(TransferCenter.self) private var center
+    @State private var notifications = false
+    @State private var expanded = false
 
     var body: some View {
+        @Bindable var center = center
+        let files = center.filter != .media && model.api?.host.isDemo == false
+        let media = center.filter != .files
+        let jobs = media ? model.downloading : []
+        let videos = media ? model.videos : []
+        let complete = files ? center.items.filter { $0.status == "done" } : []
         List {
-            if !model.diskReady {
+            if model.api?.host.isDemo == false {
+                Picker("downloads.filter", selection: $center.filter) {
+                    Text("downloads.all").tag(DownloadFilter.all)
+                    Text("downloads.media").tag(DownloadFilter.media)
+                    Text("downloads.files").tag(DownloadFilter.files)
+                }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
+            }
+            if media && !model.diskReady {
                 Label("downloads.disk", systemImage: "externaldrive.badge.exclamationmark")
                     .foregroundStyle(Theme.danger)
             }
-            if model.downloading.isEmpty {
-                Text("downloads.empty").foregroundStyle(Theme.secondary)
-            }
-            ForEach(model.downloading) { job in
-                JobRow(job: job)
-                    .swipeActions {
-                        if job.isActive {
-                            Button("downloads.cancel", role: .destructive) { change(job, "cancel") }
-                        } else {
-                            Button("downloads.remove", role: .destructive) { change(job, "remove") }
-                            Button("downloads.retry") { change(job, "retry") }.tint(Theme.accent)
+            if files && center.offline { Label("transfer.offline", systemImage: "wifi.slash") }
+            group("downloads.active", jobs.filter(\.isActive), files ? center.active : [], files && center.importing)
+            group("downloads.attention", jobs.filter { !$0.isActive }, files ? center.failed : [], false)
+            if !complete.isEmpty || !videos.isEmpty {
+                Section("downloads.completed") {
+                    fileRows(Array(complete.prefix(expanded ? complete.count : 3)))
+                    ForEach(videos.prefix(expanded ? videos.count : 3)) { video in
+                        PlayButton(video: video) {
+                            HStack {
+                                Image(systemName: video.isAudio ? "music.note" : "film").foregroundStyle(Theme.accent)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(video.title).font(.subheadline.weight(.medium)).lineLimit(2)
+                                    Text(video.isPlayable ? "downloads.saved" : "library.preparing")
+                                        .font(.caption).foregroundStyle(Theme.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.secondary)
+                            }.contentShape(.rect).padding(.vertical, 4)
                         }
                     }
+                    if complete.count > 3 || videos.count > 3 {
+                        Button(expanded ? "downloads.less" : "downloads.more") { expanded.toggle() }
+                    }
+                }
+            } else if jobs.isEmpty && (!files || (center.active.isEmpty && center.failed.isEmpty && !center.importing && !center.offline)) {
+                ContentUnavailableView("downloads.none", systemImage: "tray").listRowBackground(Color.clear)
             }
         }
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle("tab.downloads")
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button { adding = true } label: { Image(systemName: "plus") }
-                    .accessibilityLabel(Text("downloads.add"))
+            if files && !notifications {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("transfer.notify", systemImage: "bell") { requestNotifications() }
+                }
+            }
+            ToolbarItem(placement: .primaryAction) { AddMenu() }
+        }
+        .onChange(of: center.filter) { expanded = false }
+        .task {
+            notifications = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .authorized
+        }
+        .refreshable {
+            async let refresh: Void = model.refresh()
+            if let api = model.api { await center.reload(api) }
+            await refresh
+        }
+    }
+
+    @ViewBuilder
+    private func group(_ title: LocalizedStringKey, _ jobs: [Job], _ files: [Transfer], _ preparing: Bool) -> some View {
+        if preparing || !jobs.isEmpty || !files.isEmpty {
+            Section(title) {
+                if preparing { ProgressView("transfer.preparing") }
+                fileRows(files)
+                ForEach(jobs) { job in
+                    HStack {
+                        Image(systemName: job.isActive ? "arrow.down.circle" : "exclamationmark.circle")
+                            .foregroundStyle(job.isActive ? Theme.accent : Theme.danger)
+                        JobRow(job: job)
+                    }
+                    .swipeActions(allowsFullSwipe: false) {
+                        if job.isActive {
+                            Button("downloads.cancel", systemImage: "xmark", role: .destructive) { change(job, "cancel") }.labelStyle(.iconOnly)
+                        } else {
+                            Button("downloads.remove", systemImage: "trash", role: .destructive) { change(job, "remove") }.labelStyle(.iconOnly)
+                            Button("downloads.retry", systemImage: "arrow.clockwise") { change(job, "retry") }.tint(Theme.accent).labelStyle(.iconOnly)
+                        }
+                    }
+                }
             }
         }
-        .sheet(isPresented: $adding) { AddView() }
-        .refreshable { await model.refresh() }
+    }
+
+    @ViewBuilder
+    private func fileRows(_ items: [Transfer]) -> some View {
+        if let api = model.api {
+            ForEach(items) { item in
+                let file = center.pending[item.id]
+                let finished = item.status == "done"
+                Group {
+                    if item.mode != "file" && (finished || item.status == "failed") {
+                        NavigationLink { TransferResults(api: api, id: item.id) } label: { fileLabel(item, file) }
+                    } else {
+                        fileLabel(item, file)
+                    }
+                }
+                .swipeActions(allowsFullSwipe: false) {
+                    if !finished {
+                        Button("downloads.cancel", systemImage: "xmark", role: .destructive) { center.act(api, item, cancel: true) }.labelStyle(.iconOnly)
+                    }
+                    if item.status == "failed" && item.reason != "checksum" || file != nil && ["waiting","uploading"].contains(item.status) {
+                        Button("downloads.retry", systemImage: "arrow.clockwise") { center.act(api, item, cancel: false) }.tint(Theme.accent).labelStyle(.iconOnly)
+                    }
+                }
+            }
+        }
+    }
+
+    private func fileLabel(_ item: Transfer, _ file: Outbox?) -> some View {
+        let doneKey = item.mode == "meeting" ? "minutes.md" : item.mode == "transcript" ? "transcript.txt" : "done"
+        let state = item.status == "done" ? doneKey : file?.paused == true ? "paused" : file?.hash.isEmpty == true ? "preparing" : item.status
+        return HStack {
+            Image(systemName: item.mode == "file" ? "arrow.up.doc" : item.status == "done" ? "doc.text" : "waveform")
+                .foregroundStyle(Theme.accent)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(item.name).font(.subheadline.weight(.medium)).lineLimit(2)
+                HStack {
+                    Text(LocalizedStringKey("transfer." + state))
+                    Spacer()
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
+                }.font(.caption).foregroundStyle(Theme.secondary)
+                if item.status == "uploading" { ProgressView(value: Double(item.received), total: Double(max(1, item.size))) }
+                if let reason = item.reason { Text(LocalizedStringKey("transfer.reason." + reason)).font(.caption).foregroundStyle(Theme.danger) }
+            }
+        }.padding(.vertical, 4)
+    }
+
+    private func requestNotifications() {
+        Task {
+            let service = UNUserNotificationCenter.current()
+            if await service.notificationSettings().authorizationStatus == .denied {
+                if let url = URL(string: UIApplication.openSettingsURLString) { await UIApplication.shared.open(url) }
+            } else {
+                notifications = (try? await service.requestAuthorization(options: [.alert, .sound])) == true
+            }
+        }
     }
 
     private func change(_ job: Job, _ action: String) {
         Task {
-            try? await model.api?.change(job, action)
+            do { try await model.api?.change(job, action) } catch { center.showError = true }
             await model.refresh()
         }
     }
@@ -148,6 +267,7 @@ struct DiagnosticsSheet: View {
 
 /// Add a link: URL, optional file name, folder.
 struct AddView: View {
+    @Environment(TransferCenter.self) private var center
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var url = ""
@@ -228,6 +348,7 @@ struct AddView: View {
                 SharedStore.defaults.set(folder, forKey: "lastFolder")
                 SharedStore.defaults.set(audio, forKey: "lastAudioOnly")
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
+                center.filter = .all
                 await model.refresh()
                 dismiss()
             } catch {

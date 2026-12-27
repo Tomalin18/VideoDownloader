@@ -54,7 +54,7 @@ pub fn host_settings(state: &std::path::Path, config: &HostConfig, detector: Opt
         extra_origins: config.origins().into_iter().skip(1).collect(),
         trusted_proxy: Some(loopback),
         detector,
-        lan: false,
+        lan: config.lan,
         lan_port: 8443,
     })
 }

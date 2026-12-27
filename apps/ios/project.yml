@@ -14,6 +14,10 @@ settings:
     MARKETING_VERSION: ${REELDEN_VERSION}
     CURRENT_PROJECT_VERSION: ${REELDEN_BUILD}
     TARGETED_DEVICE_FAMILY: "1,2"
+packages:
+  MarkdownUI:
+    url: https://github.com/gonzalezreal/swift-markdown-ui.git
+    exactVersion: 2.4.1
 schemes:
   Reelden:
     build:
@@ -73,6 +77,7 @@ targets:
         com.apple.security.application-groups: [group.app.reelden.mobile]
     dependencies:
       - target: ShareExtension
+      - package: MarkdownUI
   ReeldenTests:
     type: bundle.unit-test
     platform: iOS
@@ -95,6 +100,8 @@ targets:
       # Shared Keychain token store, so the extension reads the same device
       # sign-in token the app wrote (App Group keychain access group).
       - path: Reelden/Model/Keychain.swift
+      - path: Reelden/Transfers/FileUpload.swift
+      - path: Reelden/Model/LanAccess.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.reelden.mobile.share
@@ -112,6 +119,9 @@ targets:
             NSExtensionActivationRule:
               NSExtensionActivationSupportsWebURLWithMaxCount: 1
               NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsFileWithMaxCount: 1
+              NSExtensionActivationSupportsMovieWithMaxCount: 1
+              NSExtensionActivationSupportsImageWithMaxCount: 1
     entitlements:
       path: ShareExtension/ShareExtension.entitlements
       properties:

@@ -23,6 +23,8 @@ use crate::media::Variant;
 use crate::{files, net, Engine};
 use video_core::devices::{self, Device, Role, COOKIE};
 
+pub(crate) mod transfers;
+
 type Shared = Arc<Engine>;
 
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
@@ -45,6 +47,7 @@ fn device_cookie(token: &str, expires_at: i64) -> Option<HeaderValue> {
 
 pub fn router(engine: Shared) -> Router {
     Router::new()
+        .merge(transfers::routes())
         .route("/", get(index))
         .route("/api/labels", get(labels))
         .route("/api/jobs", get(list_jobs).post(add_jobs))

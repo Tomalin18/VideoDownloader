@@ -495,15 +495,21 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         app, "autostart", label("tray.autostart"), true,
         app.autolaunch().is_enabled().unwrap_or(false), None::<&str>,
     )?;
+    let lan = CheckMenuItem::with_id(app, "lan", label("tray.lan"), true,
+        app.state::<Host>().config().lan, None::<&str>)?;
+    let models = MenuItem::with_id(app, "models", label("tray.models"), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[
         &status,
         &PredefinedMenuItem::separator(app)?,
         &MenuItem::with_id(app, "library", label("tray.library"), true, None::<&str>)?,
+        &MenuItem::with_id(app, "inbox", label("tray.inbox"), true, None::<&str>)?,
         &MenuItem::with_id(app, "open_web", label("tray.open_web"), true, None::<&str>)?,
         &MenuItem::with_id(app, "pair", label("tray.pair"), true, None::<&str>)?,
         &MenuItem::with_id(app, "devices", label("tray.devices"), true, None::<&str>)?,
         &MenuItem::with_id(app, "setup", label("tray.setup"), true, None::<&str>)?,
         &PredefinedMenuItem::separator(app)?,
+        &models,
+        &lan,
         &autostart,
         &MenuItem::with_id(app, "restart", label("tray.restart"), true, None::<&str>)?,
         &MenuItem::with_id(app, "quit", label("tray.quit"), true, None::<&str>)?,
@@ -516,6 +522,31 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "library" => show_main(app),
+            "inbox" => {
+                let inbox = app.state::<Host>().state.join("Inbox");
+                if std::fs::create_dir_all(&inbox).is_ok() {
+                    let _ = app.opener().open_path(inbox.to_string_lossy(), None::<&str>);
+                }
+            }
+            "lan" => {
+                let host = app.state::<Host>();
+                let enabled = !host.config().lan;
+                let _ = host.update(|config| config.lan = enabled);
+                let _ = lan.set_checked(host.config().lan);
+            }
+            "models" => {
+                let app = app.clone();
+                let item = models.clone();
+                let _ = item.set_enabled(false);
+                let _ = item.set_text(label("tray.installing"));
+                std::thread::spawn(move || {
+                    let message = video_engine::tools::meeting_models(&app.state::<Host>().state)
+                        .err().unwrap_or("tray.ready");
+                    let _ = item.set_text(label("tray.models"));
+                    let _ = item.set_enabled(true);
+                    app.dialog().message(label(message)).show(|_| {});
+                });
+            }
             "open_web" => { let _ = open_library_web(app); }
             "pair" | "devices" | "setup" => { let _ = show_window(app, event.id().as_ref()); }
             "restart" => app.state::<Host>().engine.restart(),

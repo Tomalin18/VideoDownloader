@@ -20,6 +20,8 @@ pub struct HostConfig {
     /// Connection service; when set, its origin is the primary address.
     #[serde(default)]
     pub relay: Option<RelayConfig>,
+    #[serde(default)]
+    pub lan: bool,
 }
 
 /// Host registration on the connection service.
