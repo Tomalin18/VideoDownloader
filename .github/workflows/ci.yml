@@ -81,6 +81,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - name: Project documents and shared version
+        run: python3 tools/check-project.py
       - name: Glow preparing-ring reattach regression test
         run: node crates/engine/web/tests/glow-reattach.test.mjs
       - name: Download failure reason/retry presentation test

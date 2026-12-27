@@ -18,11 +18,7 @@
 
 <h3 align="center"><a href="https://github.com/Tomalin18/VideoDownloader/releases/latest"><ins>下載 Reelden</ins></a> &nbsp;·&nbsp; <a href="docs/PRD.md"><ins>產品規劃 →</ins></a></h3>
 
-## 0.6.1 更新
-
-- YouTube 間歇性 403 會自動重試，下載失敗時提供更清楚的原因。
-- 可複製不含隱私的診斷；為保護隱私只保存已知格式的錯誤，其餘顯示「N 行未保存」。
-- iPhone 可直接切換已配對的主機。
+[版本紀錄](CHANGELOG.md) · [開發狀態](STATUS.md) · [架構](HANDOFF.md) · [協作入口](AGENTS.md)
 
 ## 功能
 
@@ -138,32 +134,37 @@
 
 ## 從原始碼建置
 
-需要 Rust 1.92 以上與 Tauri CLI（`cargo install tauri-cli --version "^2"`）。
+Rust 1.92 以上；主機另需 Tauri CLI 2（發版固定 2.13.1），Apple 端需 Xcode 與 XcodeGen。管理檢查用 Python 3.11+，網頁規則用 Node 20+。
 
 ```sh
-# 測試
-cargo test --workspace
-
-# 只跑引擎（不含 App 外殼）
-VIDEO_STATE=/tmp/video-dev cargo run -p video-engine
-
-# 主機 App
-cd apps/host && cargo tauri dev
-
-# iPhone App 與 Mac 片庫視窗：產生 Xcode 專案後用 Xcode 開啟 apps/ios/Reelden.xcodeproj
+# 在 repo 根目錄執行
+python3 tools/check-project.py
+cargo build --workspace --locked
+cargo test --workspace --locked
+npm run check:rules
 apps/ios/generate.sh
-
-# 主機 App 連同 Mac 原生片庫視窗打包（先建置片庫視窗）
-apps/ios/mac-build.sh && cd apps/host && cargo tauri build --bundles app --config tauri.mac-helper.conf.json
 ```
 
-版本號只寫在工作區 `Cargo.toml`（`[workspace.package] version`）：Mac／Windows 主機 App 與 iPhone App 都用這個版本。
+Xcode 開啟 apps/ios/Reelden.xcodeproj，iPhone 選 Reelden，Mac 片庫選 ReeldenMac。用既有 XCTest 驗證；缺 ffmpeg 時部分媒體測試會略過。原生打包見 [發布流程](docs/RELEASE.md)。
 
-開發時請設定獨立的 `VIDEO_STATE`，避免動到正式的下載佇列與裝置資料。
+### 隔離啟動獨立引擎
+
+以下使用新的暫存目錄與獨立埠，請保留所有環境設定。正式預設會指向 /Volumes/TomaSSD/Videos 與 8765。主機外殼另有自己的設定精靈，測試時也只選隔離片庫。
+
+```sh
+(
+  set -eu
+  root=$(mktemp -d)
+  mkdir -p "$root/library" "$root/state"
+  export VIDEO_STATE="$root/state" VIDEO_LIBRARY="$root/library" VIDEO_VOLUME="$root/library"
+  export VIDEO_PORT=8766 VIDEO_BIND=127.0.0.1
+  cargo run --locked -p video-engine
+)
+```
 
 ## 發版
 
-推送 `v*` 標籤後，GitHub Actions 會建置 macOS（Universal，已簽章並公證）、Windows 安裝檔與 Relay 執行檔，並產生自動更新資訊，存成 Release 草稿。發佈草稿後，已安裝的主機 App 會在 6 小時內自動更新（設定視窗也可手動「檢查更新」）。iPhone App 以 `apps/ios/generate.sh` 產生專案後封存上傳 TestFlight，步驟見 docs/RELEASE.md。詳見 [docs/RELEASE.md](docs/RELEASE.md)。
+平台打包、簽章、公證、更新、TestFlight 與回滾見 [發布流程](docs/RELEASE.md)。
 
 ## 使用規範
 

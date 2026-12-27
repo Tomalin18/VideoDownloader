@@ -1,4 +1,4 @@
-# Reelden 交接｜架構現況（0.6.1）
+# Reelden 交接｜架構索引
 
 > 本文描述目前 `main` 上的 Rust + SwiftUI 架構，取代先前的 Flask 版交接。所有內容取自實際程式與文件；不確定或待人工驗收的項目標註「待確認」。產品方向、競品與收費假設見 [docs/PRD.md](docs/PRD.md)。
 
@@ -9,14 +9,14 @@
 ## 產品形態
 
 - **主機 App**（`apps/host`，Tauri 2，macOS／Windows）：常駐選單列／系統匣，內嵌 Rust 引擎，負責首次設定、監管服務、遠端連線與配對確認。
-- **iPhone App**（`apps/ios/Reelden`，SwiftUI＋AVKit）：原生片庫、播放器、分享選單收藏、掃碼配對、多主機切換。發行走 TestFlight（實際上架／可測狀態見下方「進度與未完成事項」）。
+- **iPhone App**（`apps/ios/Reelden`，SwiftUI＋AVKit）：原生片庫、播放器、分享選單收藏、掃碼配對、多主機切換。發行走 TestFlight（實際上架／可測狀態見 [STATUS](STATUS.md)）。
 - **Mac 原生片庫視窗**（`apps/ios/Mac`，SwiftUI，macOS 14 以上）：與 iPhone 共用模型，打包進主機 App 的 `Contents/Helpers`，由選單列 App 自動登入開啟；更舊系統改開內嵌網頁片庫。
 - **Android 過渡版**（`apps/mobile`，Tauri 2）：僅開啟網頁版，尚無原生版（原生 Kotlin＋Media3 待排程，待確認）。
 - **內建網頁片庫**：引擎自帶，手機瀏覽器或加入主畫面即可使用，不需安裝 App。
 
 ## 模組（Rust workspace）
 
-工作區定義於根目錄 `Cargo.toml`，版本統一由 `[workspace.package] version` 提供（目前 0.6.1，Mac／Windows／iPhone 共用同一版本號）。edition 2021、rust-version 1.92。
+工作區定義於根目錄 `Cargo.toml`，版本統一由 `[workspace.package] version` 提供（Mac／Windows／iPhone 共用同一版本號）。edition 2021、rust-version 1.92。
 
 | Crate / 目錄 | 套件名 | 職責 |
 |---|---|---|
@@ -75,27 +75,9 @@
 ## 設定與狀態位置
 
 - 主機 App 設定寫在 `host.json`（`video-core::config`），使用者不手動編輯——由設定精靈與配對視窗產生。
-- 獨立引擎以 `VIDEO_*` 環境變數設定（見 `.env.example`）：`VIDEO_LIBRARY`／`VIDEO_VOLUME`、`VIDEO_BIND`、`VIDEO_PORT`、`VIDEO_STATE`、`VIDEO_PUBLIC_URL`、`VIDEO_EXTRA_ORIGINS`、`VIDEO_HOSTS`、`VIDEO_PEERS`、`VIDEO_TRUSTED_PROXY`，工具路徑覆寫 `VIDEO_YTDLP`／`VIDEO_BROWSER_PYTHON`／`VIDEO_DETECTOR`。預設值：未設 `VIDEO_VOLUME` 時為 `/Volumes/TomaSSD`、未設 `VIDEO_LIBRARY` 時片庫即該磁碟的 `Videos`（`VIDEO_LIBRARY` 會覆蓋 `VIDEO_VOLUME`）、未設 `VIDEO_PORT` 時為 `8765`（`crates/engine/src/lib.rs` 的 `Settings::from_env`、`crates/engine/src/files.rs` 的 `Layout::new`）。**開發務必完整隔離：另設獨立且預先建立的 `VIDEO_LIBRARY`、獨立 `VIDEO_PORT`、獨立 `VIDEO_STATE`。只設 `VIDEO_STATE` 不夠——正式磁碟掛載且 8765 空閒時，開發引擎會接管正式影片，之後的管理（`manage.rs`）與資料夾同步（`sync.rs` 會建立實體資料夾）會改動磁碟上的正式檔案。** 具體範例見 [AGENTS.md](AGENTS.md) 建置一節。
+- 獨立引擎以 `VIDEO_*` 環境變數設定（見 `.env.example`）：`VIDEO_LIBRARY`／`VIDEO_VOLUME`、`VIDEO_BIND`、`VIDEO_PORT`、`VIDEO_STATE`、`VIDEO_PUBLIC_URL`、`VIDEO_EXTRA_ORIGINS`、`VIDEO_HOSTS`、`VIDEO_PEERS`、`VIDEO_TRUSTED_PROXY`，工具路徑覆寫 `VIDEO_YTDLP`／`VIDEO_BROWSER_PYTHON`／`VIDEO_DETECTOR`。預設值：未設 `VIDEO_VOLUME` 時為 `/Volumes/TomaSSD`、未設 `VIDEO_LIBRARY` 時片庫即該磁碟的 `Videos`（`VIDEO_LIBRARY` 會覆蓋 `VIDEO_VOLUME`）、未設 `VIDEO_PORT` 時為 `8765`（`crates/engine/src/lib.rs` 的 `Settings::from_env`、`crates/engine/src/files.rs` 的 `Layout::new`）。**開發務必完整隔離：另設獨立且預先建立的 `VIDEO_LIBRARY`、獨立 `VIDEO_PORT`、獨立 `VIDEO_STATE`。只設 `VIDEO_STATE` 不夠——正式磁碟掛載且 8765 空閒時，開發引擎會接管正式影片，之後的管理（`manage.rs`）與資料夾同步（`sync.rs` 會建立實體資料夾）會改動磁碟上的正式檔案。** 具體範例見 [README](README.md) 隔離啟動一節。
 - SQLite 佇列與 `devices.sqlite3` 相容舊 Python 版；媒體快取在 `<state>/media`、受管工具在 `<state>/tools`。
 
-## 進度與未完成事項
+## 延伸閱讀
 
-進度詳見 [docs/PRD.md](docs/PRD.md) 第 10 節「進度（2026-12-21，0.5.0）」。摘要：
-
-- **已完成並待使用者實機驗收**：M0–M2、M5（核心流程、片庫、續看、播放品質量測）；M3 Relay 與主機通道、獨立子網域、Pro 授權與用量計量、直連優先；M4 Windows 交叉編譯與 CI（macOS／Windows／Linux）、iPhone App（Tauri 版，模擬器走完整流程）、Web Push；M6 yt-dlp／ffmpeg 自動安裝更新、App 自動更新、簽章公證發佈、Stripe 訂閱；M7 iPhone 原生 App（SwiftUI）P0、片庫管理；M8 Mac 原生片庫；M9 自訂分類與硬碟同步。
-- **未完成／待確認**：
-  - 需部署 Relay 才能驗證 M3（網域、wildcard 憑證、主機設定，見 [docs/RELAY.md](docs/RELAY.md)）。
-  - Windows 實機驗收（Homebrew 的 Wine 已停用，需實機或 CI）。
-  - iPhone TestFlight 狀態（分開看，避免照搬互相矛盾的舊進度）：
-    - 歷史文件記載曾上傳（`docs/PRD.md` 的 M7 寫 0.2.0 已上傳 TestFlight、M8 記 Developer ID 簽章與公證已驗證）。
-    - 2026-12-22 查詢 App Store Connect：上一版 0.6.0（202612211427）為 `VALID`；0.6.1 尚未上傳。下一次原生 iPhone／Mac 建置版本由 `Cargo.toml` 帶入，組建號由 `apps/ios/generate.sh` 以 UTC 時間戳產生；上傳後仍需另查處理狀態。
-    - 仍待：Apple Developer 帳號與發布流程的實機驗收。
-  - 原生 App 的 APNs 推播：未完成（M4／M7 P1）。
-  - iPhone 原生 App 其餘 P1：睡眠定時、手勢、離線下載、字幕。
-  - Android 原生版（Kotlin＋Media3）待排程。
-  - 手機實際起播時間、卡頓、跨網路表現仍待使用者驗收（待確認）。
-  - 收費前的營運面：方案權限、付款成功／失敗、取消、退款、換機恢復、用量上限、客服、服務條款與隱私（見 PRD 第 10、12 節）。
-
-## 協作約定
-
-開工先讀本文、[AGENTS.md](AGENTS.md)、[docs/PRD.md](docs/PRD.md) 與相關 docs，核對目前分支與部署版本。前端文案放語系檔（`crates/engine/web/zh-TW.json`、`apps/ios/.../Localizable.strings`），沿用既有元件與回饋位置。可跑既有自動化測試，前端操作驗收交給使用者。未經要求不新增測試檔、報告或操作紀錄。回報繁中、結論優先、最多五句。**不可擅自做的事見 [AGENTS.md](AGENTS.md)。**
+[工作接續](STATUS.md) · [歷史里程碑](docs/PRD.md) · [後續方向](ROADMAP.md) · [協作規範](AGENTS.md)

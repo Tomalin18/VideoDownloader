@@ -1,0 +1,19 @@
+# Reelden 變更紀錄
+
+以公開版本為界。測試與部署證據見 [STATUS](STATUS.md)，放行流程見 [RELEASE](docs/RELEASE.md)。
+
+## Unreleased
+
+- 工作樹測試範圍（尚未整合）：分塊傳檔、錄音轉逐字稿、Codex 會議整理、Markdown 閱讀及逐段複製提示詞，首頁續播與下載分類改版。
+- 開發管理：增補接續與設計索引，修正引擎隔離指令，加入文件、共用版本與發版標籤檢查。
+
+## 0.7.1 - 2026-12-23
+
+- 自 0.7.0 標籤後修復 Mac universal 打包路徑並新增 Web UI 檢查。
+- 0.7.0 標籤包含 LAN 優先、連線品質、書籤、章節、跨裝置進度及下載工具防護。離線下載程式受編譯旗標限制。
+- [公開版本](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.7.1) · [完整差異](https://github.com/Tomalin18/VideoDownloader/compare/v0.6.1...v0.7.1)
+
+## 0.6.1 - 2026-12-22
+
+- YouTube 間歇性 403 自動重試，失敗原因與白名單診斷，iPhone 切換已配對主機。
+- [更早發布](https://github.com/Tomalin18/VideoDownloader/releases)

@@ -13,9 +13,18 @@ permissions:
 #   TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)           signs update packages
 #   APPLE_CERTIFICATE(_PASSWORD), APPLE_SIGNING_IDENTITY,
 #   APPLE_API_ISSUER, APPLE_API_KEY, APPLE_API_KEY_PATH_BASE64   Developer ID + notarization
-#   WINDOWS_CERTIFICATE(_PASSWORD)                 Authenticode (optional)
+#   Windows Authenticode is not wired in this workflow.
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: python3 tools/check-project.py --tag "$GITHUB_REF_NAME"
+
   host:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -93,6 +102,7 @@ jobs:
           includeUpdaterJson: true
 
   relay:
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
