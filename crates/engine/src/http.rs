@@ -24,6 +24,7 @@ use crate::{files, net, Engine};
 use video_core::devices::{self, Device, Role, COOKIE};
 
 pub(crate) mod transfers;
+pub(crate) mod feeds;
 
 type Shared = Arc<Engine>;
 
@@ -48,6 +49,7 @@ fn device_cookie(token: &str, expires_at: i64) -> Option<HeaderValue> {
 pub fn router(engine: Shared) -> Router {
     Router::new()
         .merge(transfers::routes())
+        .merge(feeds::routes())
         .route("/", get(index))
         .route("/api/labels", get(labels))
         .route("/api/jobs", get(list_jobs).post(add_jobs))
@@ -434,21 +436,14 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     let Ok(kind) = requested_kind(&payload) else {
         return error(StatusCode::BAD_REQUEST, "invalid");
     };
-    let mut urls: Vec<&str> = Vec::new();
-    for url in text.split_whitespace() {
-        if !urls.contains(&url) {
-            urls.push(url);
-        }
-    }
-    if urls.is_empty() {
-        return error(StatusCode::BAD_REQUEST, "invalid");
-    }
-    if urls.len() > 30 {
-        return error(StatusCode::BAD_REQUEST, "too_many");
-    }
-    let Ok(parsed) = urls.iter().map(|url| net::parse_url(url).map(|address| (*url, address))).collect::<Result<Vec<_>, _>>() else {
-        return error(StatusCode::BAD_REQUEST, "invalid");
+    let parsed = match crate::source::links(text, true) {
+        Ok(links) => links,
+        Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
+    let parsed = crate::source::expand_batch(parsed).await;
+    if parsed.iter().any(crate::source::requires_picker) {
+        return error(StatusCode::BAD_REQUEST, "playlist_required");
+    }
     if !engine.layout.disk_ready() {
         return error(StatusCode::CONFLICT, "disk");
     }
@@ -473,26 +468,20 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     let Ok(tx) = db.transaction() else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid");
     };
-    for (url, address) in parsed {
-        let _ = tx.execute(
-            "INSERT INTO jobs(id,url,title,host,status,folder,name,kind) VALUES(?1,?2,?3,?4,'queued',?5,?6,?7)",
-            params![
-                devices::token(16),
-                url,
-                name.clone().unwrap_or_else(|| net::provisional_title(&address)),
-                address.host_str().unwrap_or(""),
-                folder,
-                name,
-                kind
-            ],
-        );
+    let mut added = 0;
+    for address in &parsed {
+        match feeds::enqueue(&tx, address, &folder, kind, name.as_deref()) {
+            Ok(true) => added += 1,
+            Ok(false) => (),
+            Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid"),
+        }
     }
     if tx.commit().is_err() {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid");
     }
     // Echo the created kind so clients can confirm an audio-only request was
     // honoured; older hosts omit it, which the client reads as "host too old".
-    (StatusCode::CREATED, Json(json!({ "ok": true, "kind": kind }))).into_response()
+    (StatusCode::CREATED, Json(json!({ "ok": true, "kind": kind, "added": added, "skipped": parsed.len() - added }))).into_response()
 }
 
 fn outcome(result: crate::manage::Outcome) -> Response {
@@ -591,6 +580,12 @@ async fn change_job(State(engine): State<Shared>, Params((job_id, action)): Para
         ("retry", "canceled" | "failed") => {
             if !engine.layout.disk_ready() {
                 return error(StatusCode::CONFLICT, "disk");
+            }
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM jobs a JOIN jobs b
+                ON a.source_key=b.source_key AND a.kind=b.kind AND a.folder=b.folder
+                WHERE a.id=? AND b.status IN ('queued','running','saving','done'))",
+                [&job_id], |r| r.get::<_,bool>(0)).unwrap_or(true) {
+                return error(StatusCode::CONFLICT, "duplicate");
             }
             queue.progress.remove(&job_id);
             let _ = db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?1", params![job_id]);

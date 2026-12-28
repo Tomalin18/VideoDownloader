@@ -16,6 +16,7 @@ pub mod proxy;
 mod ratelimit;
 pub mod retry;
 mod sync;
+mod source;
 pub mod push;
 pub mod supervisor;
 pub mod tools;
@@ -374,6 +375,7 @@ impl Engine {
                  CREATE TABLE IF NOT EXISTS categories (name TEXT PRIMARY KEY COLLATE NOCASE);
                  CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
             )?;
+            http::feeds::setup(&db)?;
             let unfiled: Option<String> = db.query_row("SELECT value FROM meta WHERE key='unfiled'", [], |r| r.get(0)).optional()?;
             if unfiled.is_none() {
                 // Libraries from before custom categories keep their original ones.
@@ -747,10 +749,13 @@ impl Engine {
                 let mut stored = diagnostics::MessageLog::new();
                 let mut withheld: usize = 0;
                 let mut files: Vec<String> = Vec::new();
+                let mut duration = None;
                 let sponsorblock = self.sponsorblock_enabled();
                 let proxy_policy = std::sync::Arc::new(proxy::Policy::production());
                 let success = download::download(&self.tools, url, name.as_deref(), &directory, audio, sponsorblock, proxy_policy, &control, &mut diag, &mut |line| {
-                    if let Some(current) = read_progress(line) {
+                    if let Some(raw) = line.strip_prefix("SOURCE_DURATION ") {
+                        duration = raw.parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0);
+                    } else if let Some(current) = read_progress(line) {
                         self.queue.lock().unwrap().progress.insert(job_id.to_string(), current);
                     } else if let Some(path) = line.strip_prefix("已下載：") {
                         let path = Path::new(path);
@@ -775,6 +780,18 @@ impl Engine {
                     }
                 });
                 if success && !files.is_empty() {
+                    for file in &files {
+                        let expected = if files.len() == 1 { duration } else { None };
+                        let damaged = self.media.probe(&directory.join(file))
+                            .is_some_and(|p| p.incomplete(expected, audio));
+                        if damaged {
+                            reason = "incomplete_media";
+                            diag.fixed("  影音長度不符");
+                            // Never reuse a known truncated output as a completed download.
+                            let _ = std::fs::remove_file(directory.join(file));
+                            return retry::Step::Retry(reason);
+                        }
+                    }
                     final_files = files;
                     return retry::Step::Done;
                 }
@@ -1094,6 +1111,8 @@ pub fn launch(settings: Settings) -> Result<Instance, String> {
         let engine = engine.clone();
         workers.push(std::thread::Builder::new().name(format!("video-worker-{index}")).spawn(move || engine.worker()).unwrap());
     }
+    let feeds = engine.clone();
+    workers.push(std::thread::Builder::new().name("channel-updates".into()).spawn(move || http::feeds::poll(feeds)).unwrap());
     let processor = engine.clone();
     workers.push(std::thread::Builder::new().name("file-transfers".into()).spawn(move || http::transfers::work(processor)).unwrap());
     let transcoder = engine.clone();

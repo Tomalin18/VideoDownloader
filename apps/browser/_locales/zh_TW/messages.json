@@ -1,0 +1,11 @@
+{
+  "name": {"message":"分享至 Reelden"},
+  "description": {"message":"把目前分頁、影片或連結送到 Reelden，選擇下載裝置和資料夾。"},
+  "address": {"message":"Reelden 片庫網址"},
+  "invalid": {"message":"請輸入 HTTPS 片庫首頁網址。"},
+  "unsupported": {"message":"這個分頁無法分享。"},
+  "save": {"message":"儲存"},
+  "saved": {"message":"已儲存"},
+  "open": {"message":"選擇資料夾"},
+  "settings": {"message":"設定片庫"}
+}

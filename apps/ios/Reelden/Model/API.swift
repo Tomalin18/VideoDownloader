@@ -212,6 +212,10 @@ struct API {
         // normal video download; it omits `kind` from the response. Surface that as
         // an error instead of a silent video download (the caller's message tells the
         // user to update the host and remove the video it created). See confirmsAudio.
+        if let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           result["added"] as? Int == 0 {
+            throw APIError(code: "duplicate", status: 201)
+        }
         if audio, !API.confirmsAudio(data) {
             throw APIError(code: "audio_unsupported", status: 201)
         }

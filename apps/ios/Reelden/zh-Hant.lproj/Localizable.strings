@@ -323,3 +323,23 @@
 "home.failed.count" = "%ld 項失敗";
 "home.activity.both" = "%@ · %@";
 "home.playback" = "%@ / %@";
+
+"series.pick" = "播放清單與頻道";
+"series.feeds" = "我的訂閱";
+"series.subscribe" = "訂閱新影片";
+"series.unsubscribe" = "取消訂閱";
+"series.failed" = "更新失敗";
+"series.prev" = "上一頁";
+"series.next" = "下一頁";
+"series.all" = "本頁全選";
+"series.none" = "取消全選";
+"series.empty" = "尚未訂閱頻道或播放清單。";
+"error.playlist_empty" = "找不到可下載的集數。";
+"error.playlist_failed" = "無法讀取播放清單，請稍後再試。";
+"error.feed_exists" = "已訂閱或已達 30 筆上限。";
+"error.incomplete_media" = "影片或音訊長度不完整，請重新下載。";
+"series.whole" = "下載全部";
+"series.confirm" = "將整份清單加入下載？最多 500 部，重複項目會略過。";
+"error.series_limit" = "清單超過 500 部，請分頁選集。";
+"error.duplicate" = "這個資料夾已有相同下載。";
+"error.playlist_required" = "請使用「播放清單與頻道」選集或訂閱。";

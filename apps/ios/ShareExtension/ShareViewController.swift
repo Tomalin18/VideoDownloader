@@ -583,6 +583,11 @@ final class ShareViewController: UIViewController {
                 // queued a normal video; it omits `kind`. Leave the warning on the
                 // card's status label (fail() does not close the sheet) and tell the
                 // user a video was created (see audioUnsupportedWarningNeeded / add).
+                if let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   result["added"] as? Int == 0 {
+                    spinner.stopAnimating()
+                    return done(duplicate: true)
+                }
                 if audioUnsupportedWarningNeeded(requestedAudio: requestedAudio, responseBody: data) {
                     fail(text("audio_unsupported",
                               "這台電腦上的 Reelden 需要更新才能只下載音訊。這次已改成下載整部影片，可到下載清單移除；請更新電腦上的 Reelden 後再試。"))
@@ -596,7 +601,10 @@ final class ShareViewController: UIViewController {
                 return done()
             case 401: fail(text("signed_out", "這支手機的配對已失效，請打開 Reelden 重新配對。"))
             case 409: fail(text("disk_missing", "電腦上的影片硬碟沒有接上。"))
-            case 400: fail(text("unsupported", "這個網址無法加入下載。"))
+            case 400:
+                let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let key = result?["error"] as? String == "playlist_required" ? "playlist_required" : "unsupported"
+                fail(NSLocalizedString(key, comment: ""))
             default: fail(text("host_error", "電腦暫時無法回應，請稍後再試。"))
             }
         } catch {
@@ -606,9 +614,10 @@ final class ShareViewController: UIViewController {
         folderButton.isEnabled = true
     }
 
-    private func done() {
+    private func done(duplicate: Bool = false) {
         var config = sendButton.configuration
         config?.title = attachment == nil ? text("added", "已加入下載") : NSLocalizedString("transfer.queued", comment: "")
+        if duplicate { config?.title = NSLocalizedString("duplicate", comment: "") }
         config?.image = UIImage(systemName: "checkmark")
         config?.imagePadding = 8
         config?.baseBackgroundColor = Palette.success

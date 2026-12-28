@@ -1,0 +1,5 @@
+:root { color-scheme: light dark; font: menu; }
+body { min-width: 18rem; margin: 1rem; }
+input, button { box-sizing: border-box; width: 100%; min-height: 2.75rem; margin-block-start: .5rem; font: inherit; }
+p { overflow-wrap: anywhere; }
+button { cursor: pointer; }

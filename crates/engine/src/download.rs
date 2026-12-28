@@ -215,7 +215,7 @@ fn named(name: Option<&str>, rest: &str) -> String {
 
 fn options(directory: &Path, template: &str) -> Vec<OsString> {
     [
-        "--ignore-config", "--no-playlist", "--no-overwrites", "--abort-on-unavailable-fragments",
+        "--ignore-config", "--no-playlist", "--playlist-end", "1", "--no-overwrites", "--abort-on-unavailable-fragments",
         // Force yt-dlp's native HLS/DASH downloader instead of FFmpegFD: ffmpeg is a
         // separate process that does not honour yt-dlp's --proxy, so an HLS/live
         // source fetched through FFmpegFD would bypass the SSRF filter. The native
@@ -307,6 +307,10 @@ fn download_argv(directory: &Path, template: &str, audio: bool, sponsorblock: bo
     // filtering proxy, which address-checks every destination (see proxy.rs).
     args.extend(["--proxy", proxy].map(OsString::from));
     args.extend(format_flags(audio).into_iter().map(OsString::from));
+    if !audio {
+        args.extend(crate::source::video_flags(url).into_iter().map(OsString::from));
+    }
+    args.extend(["--print", "before_dl:SOURCE_DURATION %(duration)s"].map(OsString::from));
     if sponsorblock {
         args.extend(sponsorblock_flags().into_iter().map(OsString::from));
     }
@@ -319,12 +323,12 @@ fn download_argv(directory: &Path, template: &str, audio: bool, sponsorblock: bo
     args
 }
 
-fn needs_browser(lines: &[String]) -> bool {
+fn needs_browser(line: &str) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
         Regex::new(r"^ERROR: .*([Uu]nsupported URL|No video formats found|No formats found|Unable to extract)").unwrap()
     });
-    lines.iter().any(|line| pattern.is_match(line))
+    pattern.is_match(line)
 }
 
 /// Downloads `url` into `directory`. yt-dlp runs first; if it cannot find a
@@ -362,41 +366,39 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
     let _ = std::fs::write(&marker, b"");
     let args = download_argv(directory, &named(name, NAME_SUFFIX), audio, sponsorblock, Some(&marker), &proxy_url, url);
-    let mut seen = Vec::new();
+    let mut browser_needed = false;
     let (success, _) = step(tools, &ytdlp, &args, control, true, diag, &mut |line| {
-        seen.push(line.to_string());
+        browser_needed |= needs_browser(line);
         on_line(line);
     });
     let started = std::fs::metadata(&marker).map(|m| m.len() > 0).unwrap_or(false);
     let _ = std::fs::remove_file(&marker);
-    if success || started || !needs_browser(&seen) {
+    if success || started || !browser_needed {
         return success;
     }
     let Some(detector) = tools.detector.clone() else {
         return false;
     };
     on_line("改用 Playwright 偵測影片來源。");
-    let (found, stdout) = step(tools, &tools.python, &[detector.into_os_string(), url.into()], control, false, diag, on_line);
-    let Some(media) = stdout.iter().rev().find(|line| !line.trim().is_empty()).filter(|_| found) else {
-        return false;
-    };
-    let media = media.trim();
-    // SSRF re-check: the detector watched network traffic in a real browser and
-    // could have been steered — by the page or an HTTP redirect — toward an
-    // internal address (loopback, link-local/metadata, private, CGNAT). Re-validate
-    // the media URL's resolved addresses before handing it back to yt-dlp.
-    if crate::net::safe_media_url(media).is_none() {
-        on_line("偵測到的影片來源不是公開網址，已停止。");
-        diag.fixed("  偵測到的來源不是公開網址");
-        return false;
+    let (found, stdout) = step(tools, &tools.python, &[detector.into_os_string(), url.into(), proxy_url.as_str().into()], control, false, diag, on_line);
+    if !found { return false; }
+    for media in stdout.iter().take(3) {
+        let media = media.trim();
+        if control.canceled() { return false; }
+        if crate::net::safe_media_url(media).is_none() {
+            diag.fixed("  偵測到的來源不是公開網址");
+            continue;
+        }
+        let digest = hex::encode(Sha256::digest(format!("{url}\n{media}")));
+        let template = named(name, &format!("[browser-{}].%(ext)s", &digest[..16]));
+        let args = download_argv(directory, &template, audio, false, Some(&marker), &proxy_url, media);
+        let ok = step(tools, &ytdlp, &args, control, true, diag, on_line).0;
+        let started = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        // A partially downloaded stream must only resume from its own URL.
+        if ok || started { return ok; }
     }
-    // Different players often share manifest names such as index.m3u8.
-    let digest = hex::encode(Sha256::digest(url.as_bytes()));
-    let template = named(name, &format!("[browser-{}].%(ext)s", &digest[..16]));
-    // The browser fallback downloads a direct media URL; segment data would not
-    // apply, so chapter marking is never requested here.
-    let args = download_argv(directory, &template, audio, false, None, &proxy_url, media);
-    step(tools, &ytdlp, &args, control, true, diag, on_line).0
+    false
 }
 
 /// First line of `<program> --version` (or ffmpeg's `-version`), for the log.

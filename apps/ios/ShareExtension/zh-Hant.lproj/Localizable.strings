@@ -42,3 +42,5 @@
 "transfer.error" = "無法準備檔案，請確認空間充足且檔案不超過 16 GB。";
 "transfer.done" = "檔案處理完成";
 "transfer.failed" = "檔案處理失敗";
+"duplicate" = "已在資料夾或佇列中";
+"playlist_required" = "請在 Reelden App 的「播放清單與頻道」選集或訂閱。";

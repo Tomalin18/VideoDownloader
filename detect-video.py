@@ -1,6 +1,7 @@
 """Find a media URL requested by the page's player in a fresh browser session."""
 
 from pathlib import Path
+import re
 import sys
 from time import monotonic
 from urllib.parse import urlsplit
@@ -43,19 +44,42 @@ def media_priority(response):
     return 0
 
 
-def find_media(url):
+def candidate_score(response, priority, playing):
+    """Prefer the active player and adaptive manifests over clips and fragments."""
+    path = urlsplit(response.url).path.lower()
+    if re.search(r"(?:^|[/_.-])(ads?|preroll|trailer|teaser|preview|sample|promo|segment|init)(?:[/_.-]|$)", path):
+        return -1
+    score = 30 * priority
+    if priority == 2 and ("master" in path or path.endswith(".mpd")):
+        score += 25
+    if response.url in playing:
+        score += 45
+    resolution = re.search(r"(?:^|[/_-])(2160|1440|1080|720|480|360|240)p?\b", path)
+    if resolution:
+        score += int(resolution.group(1)) / 100
+    if priority == 1:
+        size = response.headers.get("content-range", "").split("/")[-1] or response.headers.get("content-length", "")
+        if size.isdigit():
+            score += min(20, int(size) / 1_000_000)
+    return score
+
+
+def find_media(url, proxy):
     candidates = {}
+    playing = set()
+    first_seen = None
 
     def observe(response):
         priority = media_priority(response)
-        if priority:
-            candidates.setdefault(response.url, priority)
+        if priority and len(candidates) < 64 and candidate_score(response, priority, playing) >= 0:
+            candidates.setdefault(response.url, (response, priority))
 
     with sync_playwright() as playwright:
         chromium = playwright.chromium
         options = {} if Path(chromium.executable_path).exists() else {"channel": "chrome"}
+        options["proxy"] = {"server": proxy, "bypass": "<-loopback>"}
         with chromium.launch(**options) as browser:
-            page = browser.new_page(accept_downloads=False)
+            page = browser.new_page(accept_downloads=False, service_workers="block")
             page.on("response", observe)
             page.add_init_script("""(() => {
                 document.addEventListener('encrypted', () => {
@@ -89,17 +113,29 @@ def find_media(url):
                         continue
                     if protected:
                         sys.exit("播放器使用加密媒體，已停止偵測。")
+                    try:
+                        playing.update(frame.evaluate("""() => Array.from(document.querySelectorAll("video"))
+                            .filter(v => !v.paused && v.readyState >= 2).map(v => v.currentSrc)"""))
+                    except Error:
+                        pass
                 if candidates:
-                    return max(candidates, key=candidates.get)
+                    first_seen = first_seen or monotonic()
+                    if monotonic() - first_seen >= 2.5:
+                        break
                 page.wait_for_timeout(350)
-    return None
+            if candidates:
+                ranked = sorted(candidates, key=lambda u: candidate_score(*candidates[u], playing), reverse=True)
+                return ranked[:3]
+    return []
 
 
 if __name__ == "__main__":
     try:
-        media_url = find_media(sys.argv[1])
+        if len(sys.argv) != 3 or not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/?", sys.argv[2]):
+            sys.exit("缺少安全下載代理。")
+        media_url = find_media(sys.argv[1], sys.argv[2])
     except Error as error:
         sys.exit(f"Playwright 偵測失敗：{str(error).splitlines()[0]}")
     if not media_url:
         sys.exit("Playwright 未偵測到可交給 yt-dlp 的影片來源。")
-    print(media_url)
+    print(*media_url, sep="\n")

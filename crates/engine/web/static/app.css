@@ -257,6 +257,14 @@ dialog {
 dialog[open] { animation: rise .25s var(--ease); }
 dialog::backdrop { background: rgba(0, 0, 0, .6); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
 dialog form, .pairing-content { padding: 24px; margin: 0; }
+#series-dialog { width: min(100% - 32px, 560px); }
+#series-dialog .dialog-actions { flex-wrap: wrap; }
+#series-items { max-height: 42dvh; overflow: auto; }
+#series-items > * { display: flex; align-items: center; gap: 10px; min-height: 44px; overflow-wrap: anywhere; }
+#series-items input { flex: none; width: 18px; accent-color: var(--accent); }
+#series-items button { flex: none; margin-left: auto; }
+#series-destination, #series-status { color: var(--text-2); overflow-wrap: anywhere; }
+#submit > .actions { margin-top: 10px; }
 dialog h2 { font-size: 1.15rem; margin-bottom: 18px; }
 dialog label + select, dialog label + input { margin-bottom: 14px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }

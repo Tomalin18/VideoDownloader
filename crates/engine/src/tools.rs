@@ -34,6 +34,7 @@ fn exe(name: &str) -> String {
 pub struct Status {
     pub ytdlp: bool,
     pub ffmpeg: bool,
+    pub deno: bool,
     /// Tool being installed or updated right now.
     pub busy: Option<String>,
     pub error: Option<String>,
@@ -60,6 +61,7 @@ impl Manager {
     fn refresh(&self) {
         let mut status = self.status.lock().unwrap();
         status.ytdlp = std::env::var_os("VIDEO_YTDLP").is_some() || search(&self.path, "yt-dlp").is_some();
+        status.deno = search(&self.path, "deno").is_some();
         status.ffmpeg = search(&self.path, "ffmpeg").is_some() && search(&self.path, "ffprobe").is_some();
     }
 
@@ -86,7 +88,9 @@ impl Manager {
         self.refresh();
         let mut errors = Vec::new();
         let status = self.status();
-        if !status.ytdlp && !stopping.load(Ordering::SeqCst) {
+        // Prefer the publisher bundle (includes EJS) over unverified pip
+        // environments. Explicitly configured executables still win.
+        if !self.dir.join(exe("yt-dlp")).is_file() && std::env::var_os("VIDEO_YTDLP").is_none() && !stopping.load(Ordering::SeqCst) {
             self.set_busy(Some("yt-dlp"));
             if let Err(e) = self.install_ytdlp() {
                 errors.push(format!("yt-dlp: {e}"));
@@ -101,6 +105,12 @@ impl Manager {
             self.set_busy(Some("ffmpeg"));
             if let Err(e) = self.install_ffmpeg() {
                 errors.push(format!("ffmpeg: {e}"));
+            }
+        }
+        if !stopping.load(Ordering::SeqCst) && (!status.deno || !self.dir.join(".deno-2.9.10").is_file()) {
+            self.set_busy(Some("deno"));
+            if let Err(e) = self.install_deno() {
+                errors.push(format!("deno: {e}"));
             }
         }
         self.set_busy(None);
@@ -144,6 +154,36 @@ impl Manager {
         fs::rename(&partial, self.dir.join(exe("yt-dlp"))).map_err(|e| e.to_string())?;
         self.mark("yt-dlp");
         Ok(())
+    }
+
+    // Pinned upstream release digests, independent of the archive download.
+    fn install_deno(&self) -> Result<(), String> {
+        let (asset, digest) = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => ("deno-aarch64-apple-darwin.zip", "ca251cc3a3e5372d6e3e45fe897f618b85b810996d23397d5c07c2581e7d0b85"),
+            ("windows", "aarch64") => ("deno-aarch64-pc-windows-msvc.zip", "e596785f62cff5b634258f31b09bb13dc4ed5d545e8a6daad387d48821ca009f"),
+            ("linux", "aarch64") => ("deno-aarch64-unknown-linux-gnu.zip", "1bd35139f9c0834e9b79d251584109cbe645954262f6378de313dae527d98e2c"),
+            ("macos", "x86_64") => ("deno-x86_64-apple-darwin.zip", "23cf3f22b41bed39eb3b417f75420125241a6813f82d2e13c582b3d7da54f26c"),
+            ("windows", "x86_64") => ("deno-x86_64-pc-windows-msvc.zip", "a450f28de01bcad49005eb4a1963883e871c19a0a1f642292882e5d079f3482d"),
+            ("linux", "x86_64") => ("deno-x86_64-unknown-linux-gnu.zip", "8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63"),
+            _ => return Err("unsupported_platform".into()),
+        };
+        let work = self.dir.join(".deno-work");
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        let archive = work.join(asset);
+        let result = (|| {
+            download(&format!("https://github.com/denoland/deno/releases/download/v2.9.10/{asset}"), &archive)?;
+            verify(&archive, digest)?;
+            if cfg!(target_os = "linux") {
+                if !run(Command::new("unzip").arg("-o").arg(&archive).arg("-d").arg(&work), Duration::from_secs(120)) {
+                    return Err("extract_failed".into());
+                }
+            } else { extract(&archive, &work)?; }
+            install_binary(&work.join(exe("deno")), &self.dir.join(exe("deno")))?;
+            fs::write(self.dir.join(".deno-2.9.10"), b"").map_err(|e| e.to_string())
+        })();
+        let _ = fs::remove_dir_all(&work);
+        result
     }
 
     fn install_ffmpeg(&self) -> Result<(), String> {

@@ -38,6 +38,10 @@
           <label class="audio-toggle"><input type="checkbox" id="audio-only"> {{ t.audio_only }}</label>
           <button type="submit" disabled>{{ t.add }}</button>
         </div>
+        <div class="actions">
+          <button id="pick-episodes" type="button" disabled>{{ t.playlist }}</button>
+          <button id="show-feeds" type="button" disabled>{{ t.feeds }}</button>
+        </div>
         <p id="feedback" role="status"></p>
       </form>
     </section>
@@ -74,6 +78,25 @@
       <ol id="library" hidden></ol>
     </section>
   </main>
+  <dialog id="series-dialog" aria-labelledby="series-title">
+    <form id="series-form">
+      <h2 id="series-title">{{ t.playlist }}</h2>
+      <p id="series-destination"></p>
+      <p id="series-status" role="status"></p>
+      <div id="series-items"></div>
+      <div class="dialog-actions">
+        <button type="button" id="series-back" hidden>{{ t.prev_page }}</button>
+        <button type="button" id="series-next" hidden>{{ t.next_page }}</button>
+        <button type="button" id="series-whole" hidden>{{ t.series_whole }}</button>
+        <button type="button" id="series-all" hidden>{{ t.select_page }}</button>
+      </div>
+      <div class="dialog-actions">
+        <button type="button" id="series-close">{{ t.cancel }}</button>
+        <button type="button" id="series-subscribe" hidden>{{ t.subscribe_new }}</button>
+        <button type="submit" id="series-add" hidden>{{ t.add }}</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="host-dialog" aria-labelledby="host-title">
     <form id="add-host">
       <h2 id="host-title">{{ t.add_host }}</h2>

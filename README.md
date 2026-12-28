@@ -169,3 +169,9 @@ Xcode 開啟 apps/ios/Reelden.xcodeproj，iPhone 選 Reelden，Mac 片庫選 Ree
 ## 使用規範
 
 本工具僅供下載你有權保存的內容。請遵守各網站的服務條款與當地著作權法規；本專案不提供 DRM 破解，也不支援公開分享或散布影片。
+
+### Chrome / Edge 分享至 Reelden
+
+在 Chrome 或 Edge 的擴充功能頁開啟開發人員模式，選「載入未封裝項目」，指定 [apps/browser](apps/browser) 中含有 manifest.json 的資料夾。若使用 ZIP 請先解壓縮。在擴充功能設定中儲存已配對的 HTTPS 片庫首頁，請勿填入配對連結。
+
+開啟影片後點工具列圖示，或右鍵分享頁面、影片或連結。在片庫確認主機與資料夾，再送出單片或選「播放清單與頻道」。擴充功能只開啟草稿，不讀取網站 Cookie。主機須包含本次更新。

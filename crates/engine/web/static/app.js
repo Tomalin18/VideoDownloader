@@ -112,7 +112,7 @@ function restoreDownload() {
   const draft = new URLSearchParams(location.hash.slice(1));
   history.replaceState(null, "", location.pathname + location.search);
   input.value = draft.get("download").slice(0, input.maxLength);
-  audioOnly.checked = draft.get("audio") === "1";
+  if (draft.has("audio")) audioOnly.checked = draft.get("audio") === "1";
 }
 
 saveHost.addEventListener("change", () => {
@@ -745,6 +745,137 @@ function folderOptions(names) {
   }).filter(group => group.children.length > 0);
 }
 
+function skippedNotice(result) {
+  return result.skipped ? labels.skipped_duplicates.replace("{count}", result.skipped) : "";
+}
+
+const pickEpisodes = document.querySelector("#pick-episodes");
+const showFeeds = document.querySelector("#show-feeds");
+const seriesDialog = document.querySelector("#series-dialog");
+const seriesItems = document.querySelector("#series-items");
+const seriesStatus = document.querySelector("#series-status");
+const seriesAdd = document.querySelector("#series-add");
+const wholeSeries = document.querySelector("#series-whole");
+const selectPage = document.querySelector("#series-all");
+const prevPage = document.querySelector("#series-back");
+const nextPage = document.querySelector("#series-next");
+const subscribe = document.querySelector("#series-subscribe");
+let seriesVersion = 0;
+let series;
+const selectedLinks = () => [...seriesItems.querySelectorAll("input:checked")].map(node => node.value);
+
+function updateSelection() {
+  const count = selectedLinks().length;
+  seriesAdd.disabled = count === 0;
+  selectPage.textContent = count === seriesItems.childElementCount ? labels.deselect_page : labels.select_page;
+}
+
+async function loadSeries(page) {
+  const version = ++seriesVersion;
+  const {feeds, url} = series;
+  series.page = page;
+  seriesItems.replaceChildren();
+  seriesStatus.textContent = labels.series_loading;
+  for (const button of [seriesAdd, wholeSeries, selectPage, prevPage, nextPage, subscribe]) button.hidden = true;
+  try {
+    const data = feeds ? await api("/api/subscriptions") : await api("/api/playlist", {url, page});
+    if (version !== seriesVersion) return;
+    seriesStatus.textContent = "";
+    if (feeds) {
+      if (!data.feeds.length) seriesStatus.textContent = labels.feeds_empty;
+      for (const feed of data.feeds) {
+        const row = document.createElement("div");
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.textContent = labels.unsubscribe;
+        remove.addEventListener("click", () => changeSeries("/api/subscriptions/" + feed.id + "/remove", {}));
+        row.append([feed.url, feed.folder, feed.kind === "audio" && labels.audio_only,
+          feed.failed && labels.feed_error].filter(Boolean).join(" · "), remove);
+        seriesItems.append(row);
+      }
+      return;
+    }
+    for (const entry of data.entries) {
+      const row = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.value = entry.url;
+      row.append(check, entry.title || entry.url);
+      seriesItems.append(row);
+    }
+    if (!data.entries.length) seriesStatus.textContent = labels.playlist_empty;
+    prevPage.hidden = page === 0;
+    nextPage.hidden = !data.more;
+    wholeSeries.hidden = !data.more && page === 0;
+    seriesAdd.hidden = subscribe.hidden = selectPage.hidden = !data.entries.length;
+    updateSelection();
+  } catch (error) {
+    if (version === seriesVersion) seriesStatus.textContent = labels[error.message] ?? labels.connection;
+  }
+}
+
+function openSeries(feeds) {
+  if (switching || submitting || !labels) return;
+  if (!feeds && (!input.reportValidity() || submit.disabled)) return;
+  series = {feeds, url: input.value, folder: saveFolder.value, audio: audioOnly.checked};
+  document.querySelector("#series-title").textContent = feeds ? labels.feeds : labels.playlist;
+  document.querySelector("#series-destination").textContent = feeds ? location.host :
+    [location.host, series.folder, series.audio && labels.audio_only].filter(Boolean).join(" · ");
+  seriesDialog.showModal();
+  loadSeries(0);
+}
+
+async function changeSeries(path, body) {
+  if (series.busy) return;
+  series.busy = true;
+  seriesStatus.textContent = labels.series_loading;
+  const controls = [...seriesDialog.querySelectorAll("input,button")];
+  controls.forEach(node => { node.disabled = true; });
+  try {
+    const result = await api(path, body);
+    if (series.feeds) await loadSeries(0);
+    else {
+      remember(folderKey, series.folder);
+      feedback.textContent = path === "/api/subscriptions" ? labels.subscribed : skippedNotice(result);
+      seriesDialog.close();
+      refresh();
+    }
+  } catch (error) {
+    seriesStatus.textContent = labels[error.message] ?? labels.connection;
+  } finally {
+    series.busy = false;
+    controls.forEach(node => { node.disabled = false; });
+    updateSelection();
+  }
+}
+
+seriesDialog.addEventListener("cancel", event => { if (series.busy) event.preventDefault(); });
+seriesDialog.addEventListener("close", () => { ++seriesVersion; });
+document.querySelector("#series-close").addEventListener("click", () => seriesDialog.close());
+pickEpisodes.addEventListener("click", () => openSeries(false));
+showFeeds.addEventListener("click", () => openSeries(true));
+seriesItems.addEventListener("change", updateSelection);
+selectPage.addEventListener("click", () => {
+  const all = selectedLinks().length === seriesItems.childElementCount;
+  for (const check of seriesItems.querySelectorAll("input")) check.checked = !all;
+  updateSelection();
+});
+prevPage.addEventListener("click", () => loadSeries(series.page - 1));
+nextPage.addEventListener("click", () => loadSeries(series.page + 1));
+wholeSeries.addEventListener("click", () => {
+  const {url, folder, audio} = series;
+  if (confirm(labels.series_confirm)) changeSeries("/api/playlist/all", {url, folder, audio});
+});
+subscribe.addEventListener("click", () => {
+  const {url, folder, audio} = series;
+  changeSeries("/api/subscriptions", {url, folder, audio});
+});
+document.querySelector("#series-form").addEventListener("submit", event => {
+  event.preventDefault();
+  const {folder, audio} = series;
+  if (!series.feeds && selectedLinks().length) changeSeries("/api/jobs", {urls: selectedLinks().join("\n"), folder, audio});
+});
+
 async function refresh() {
   const version = ++requestVersion;
   try {
@@ -768,6 +899,8 @@ async function refresh() {
       folderCategory.value = data.categories.includes(category) ? category : defaultCategory();
     }
     submit.disabled = !disk || submitting || !names.includes(saveFolder.value);
+    pickEpisodes.disabled = submit.disabled;
+    showFeeds.disabled = submitting;
     const active = jobs.filter(job => job.status !== "done");
     transfers.hidden = active.length === 0;
     jobsCount.textContent = active.length ? String(active.length) : "";
@@ -807,10 +940,10 @@ form.addEventListener("submit", async event => {
   const folder = saveFolder.value;
   submit.disabled = true;
   try {
-    await api("/api/jobs", {urls: input.value, folder, audio: audioOnly.checked});
+    const result = await api("/api/jobs", {urls: input.value, folder, audio: audioOnly.checked});
     remember(folderKey, folder);
     input.value = "";
-    feedback.textContent = "";
+    feedback.textContent = skippedNotice(result);
   } catch (error) {
     feedback.textContent = labels[error.message] ?? labels.connection;
   } finally {

@@ -79,6 +79,8 @@ pub struct Probe {
     pub web_friendly: bool,
     /// A real video stream (not just attached cover art). Audio-only files are false.
     pub has_video: bool,
+    pub has_audio: bool,
+    pub track_drift: Option<f64>,
     pub bitrate: Option<u64>,
     pub height: Option<u64>,
     pub duration: Option<f64>,
@@ -95,6 +97,17 @@ pub struct Media {
 
 fn number(value: &Value) -> Option<f64> {
     value.as_f64().or_else(|| value.as_str()?.parse().ok())
+}
+
+impl Probe {
+    /// Some containers have no per-stream duration. Only assert damage
+    /// when measured streams disagree or a reference duration is available.
+    pub fn incomplete(&self, expected: Option<f64>, audio_only: bool) -> bool {
+        let tolerance = (expected.or(self.duration).unwrap_or(0.0) * 0.02).clamp(3.0, 30.0);
+        (!self.has_video && !self.has_audio) || (audio_only && !self.has_audio)
+            || self.duration.zip(expected).is_some_and(|(actual, source)| actual + tolerance < source)
+            || self.track_drift.is_some_and(|drift| drift > tolerance)
+    }
 }
 
 impl Media {
@@ -193,6 +206,9 @@ impl Media {
         Some(Probe {
             web_friendly: container_ok && video_ok && audio_ok,
             has_video: video.is_some(),
+            has_audio: audio.is_some(),
+            track_drift: video.and_then(|v| number(&v["duration"]))
+                .zip(audio.and_then(|a| number(&a["duration"]))).map(|(v,a)| (v-a).abs()),
             bitrate: number(&info["format"]["bit_rate"]).map(|b| b as u64),
             height: video.and_then(|v| v["height"].as_u64()),
             duration: number(&info["format"]["duration"]),
@@ -299,14 +315,19 @@ fn media_command(program: &Path) -> Command {
 }
 
 /// Runs to completion within `limit`, returning stdout on success; killed otherwise.
-fn run_for(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+pub(crate) fn run_for(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
     use std::io::Read;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
     let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buffer = Vec::new();
-        let _ = stdout.read_to_end(&mut buffer);
-        buffer
+        stdout.take(8 * 1024 * 1024 + 1).read_to_end(&mut buffer).ok()?;
+        (buffer.len() <= 8 * 1024 * 1024).then_some(buffer)
     });
     let deadline = Instant::now() + limit;
     let status = loop {
@@ -320,7 +341,7 @@ fn run_for(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
             }
         }
     };
-    let output = reader.join().ok()?;
+    let output = reader.join().ok()??;
     status.filter(|s| s.success()).map(|_| output)
 }
 

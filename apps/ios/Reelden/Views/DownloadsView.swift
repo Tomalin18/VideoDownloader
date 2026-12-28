@@ -312,6 +312,7 @@ struct AddView: View {
                         ProgressView()
                     }
                 }
+                if let api = model.api { SeriesActions(api: api, url: url, folder: folder, audio: audio) }
                 if let message {
                     Text(message).foregroundStyle(Theme.danger)
                 }
