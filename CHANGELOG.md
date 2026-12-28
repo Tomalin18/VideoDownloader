@@ -9,6 +9,7 @@
 - 網頁、iPhone 與 Mac 支援播放清單選集、整份加入及訂閱新片，Chrome／Edge 可分享網址至片庫草稿。
 - 解析分享文字和短網址，按平台選擇格式、嵌入可用字幕，改善公開網頁影音來源排序，自動準備 Deno 與含 EJS 的 yt-dlp。
 - 依來源、資料夾及影音模式略過重複項目，完成前檢查片長及影音軌差異。
+- [公開版本](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.3) · [完整差異](https://github.com/Tomalin18/VideoDownloader/compare/v0.7.1...v0.8.3)
 
 ## 0.8.2 - 2026-12-29
 
