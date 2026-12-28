@@ -11,7 +11,8 @@ let pollingPair = false;
 // (apps/host/src/main.rs show_library) and signs itself in without asking.
 const hostWindow = window.__REELDEN_HOST__;
 // Fragments stay outside HTTP/access logs; remove the invitation before any API call.
-const incomingPairing = location.hash.slice(1)
+const [invitation, draft] = location.hash.slice(1).split("&download=", 2);
+const incomingPairing = invitation
   || (hostWindow && !sessionStorage.getItem("video-pairing") ? hostWindow.invite.split("#")[1] ?? "" : "");
 const invitationLink = `${location.origin}/pair#${incomingPairing}`;
 history.replaceState(null, "", location.pathname);
@@ -20,7 +21,7 @@ try {
     const [id, token] = incomingPairing.split(".");
     const bytes = crypto.getRandomValues(new Uint8Array(32));
     const claim = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
-    sessionStorage.setItem("video-pairing", JSON.stringify({id, token, claim}));
+    sessionStorage.setItem("video-pairing", JSON.stringify({id, token, claim, draft}));
   }
   pairingState = JSON.parse(sessionStorage.getItem("video-pairing") ?? "null");
 } catch {
@@ -39,7 +40,7 @@ async function pollPairing() {
     const result = await deviceApi("/api/pairing/status", {id: pairingState.id, claim: pairingState.claim});
     if (result.status === "approved") {
       sessionStorage.removeItem("video-pairing");
-      location.replace("/");
+      location.replace(pairingState.draft ? "/#download=" + pairingState.draft : "/");
       return;
     }
     pairFeedback.textContent = pairingLabels.pairing_waiting;

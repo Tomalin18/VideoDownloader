@@ -32,7 +32,8 @@
         <label for="urls">{{ t.urls }}</label>
         <textarea id="urls" rows="3" required maxlength="64000" placeholder="{{ t.placeholder }}" spellcheck="false" autocapitalize="off"></textarea>
         <div class="composer-bar">
-          <div class="field"><label for="save-folder">{{ t.folder }}</label><select id="save-folder" disabled></select></div>
+          <div class="field destination"><label for="save-host">{{ t.download_host }}</label><select id="save-host" disabled autocomplete="off"></select></div>
+          <div class="field"><label for="save-folder">{{ t.folder }}</label><select id="save-folder" disabled autocomplete="off"></select></div>
           <button id="new-folder" type="button" disabled aria-label="{{ t.new_folder }}"><svg class="icon plus" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="label-text">{{ t.new_folder }}</span></button>
           <label class="audio-toggle"><input type="checkbox" id="audio-only"> {{ t.audio_only }}</label>
           <button type="submit" disabled>{{ t.add }}</button>
@@ -73,6 +74,17 @@
       <ol id="library" hidden></ol>
     </section>
   </main>
+  <dialog id="host-dialog" aria-labelledby="host-title">
+    <form id="add-host">
+      <h2 id="host-title">{{ t.add_host }}</h2>
+      <label for="host-address">{{ t.host_address }}</label>
+      <input id="host-address" type="url" required autocomplete="off" spellcheck="false" autocapitalize="off">
+      <div class="dialog-actions">
+        <button id="close-host" type="button">{{ t.cancel }}</button>
+        <button type="submit">{{ t.switch_host }}</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="folder-dialog" aria-labelledby="folder-dialog-title">
     <form id="create-folder">
       <h2 id="folder-dialog-title">{{ t.new_folder }}</h2>

@@ -23,7 +23,11 @@ private func text(_ key: String, _ value: String) -> String {
 private struct Host {
     let origin: String
     let token: String
-    var name: String { URL(string: origin)?.host ?? origin }
+    var name: String {
+        guard let url = URL(string: origin), let host = url.host else { return origin }
+        return host + (url.port.map { ":\($0)" } ?? "")
+    }
+    var folderKey: String { "share.folder." + origin }
     // Matches Demo.origin in the app; the share sheet answers locally and never dials it.
     var isDemo: Bool { origin == "https://demo.reelden.app" }
 }
@@ -93,6 +97,7 @@ final class ShareViewController: UIViewController {
     private var host: Host?
     private var folder: String?
     private var unfiled: String?
+    private var folderLoad: Task<Void, Never>?
 
     private let dim = UIView()
     private let card = UIView()
@@ -260,7 +265,7 @@ final class ShareViewController: UIViewController {
         style(menuButton: hostButton, symbol: "desktopcomputer")
         folderButton.configuration?.title = text("loading", "讀取資料夾…")
         folderButton.isEnabled = false
-        hostButton.isHidden = hosts.count < 2
+        hostButton.isHidden = true
 
         var send = UIButton.Configuration.filled()
         send.baseBackgroundColor = Palette.accent
@@ -285,11 +290,11 @@ final class ShareViewController: UIViewController {
         spinner.color = Palette.secondary
         spinner.hidesWhenStopped = true
 
-        let stack = UIStackView(arrangedSubviews: [header, pageBox, audioBox, nameBox, folderButton, hostButton, sendButton, statusLabel])
+        let stack = UIStackView(arrangedSubviews: [header, pageBox, audioBox, nameBox, hostButton, folderButton, sendButton, statusLabel])
         stack.axis = .vertical
         stack.spacing = 14
         stack.setCustomSpacing(18, after: header)
-        stack.setCustomSpacing(20, after: hostButton)
+        stack.setCustomSpacing(20, after: folderButton)
         stack.translatesAutoresizingMaskIntoConstraints = false
         // The content scrolls inside the card, so an extra row (or a large Dynamic
         // Type size) can never push the top rows off-screen or under the keyboard;
@@ -377,7 +382,6 @@ final class ShareViewController: UIViewController {
             hosts.removeAll { $0.isDemo }
             if host?.isDemo == true { host = hosts.first }
             guard host != nil else { return fail(NSLocalizedString("not_paired", comment: "")) }
-            hostButton.isHidden = hosts.count < 2
             updateHostMenu()
             titleLabel.text = NSLocalizedString("transfer.title", comment: "")
             pageLabel.text = attachment.name
@@ -405,41 +409,50 @@ final class ShareViewController: UIViewController {
             return fail(text("not_paired", "請先打開 Reelden App 連上你的電腦，之後就能在這裡直接加入下載。"))
         }
         updateHostMenu()
-        await loadFolders()
+        loadFolders()
     }
 
-    @MainActor
-    private func loadFolders() async {
+    private func loadFolders() {
         guard let host else { return }
+        folderLoad?.cancel()
+        folder = nil
+        unfiled = nil
+        folderButton.menu = nil
+        folderButton.configuration?.title = NSLocalizedString("loading", comment: "")
         folderButton.isEnabled = false
         sendButton.isEnabled = false
         status(nil)
-        if host.isDemo {
-            let list = DemoShare.list(defaults)
-            unfiled = list.unfiled
-            let remembered = defaults?.string(forKey: "lastFolder")
-            folder = list.folders.contains(remembered ?? "") ? remembered : list.unfiled
-            updateFolderMenu(list)
-            sendButton.isEnabled = true
-            return
-        }
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request(host, path: "/api/folders"))
-            switch (response as? HTTPURLResponse)?.statusCode ?? 0 {
-            case 200:
-                let list = try JSONDecoder().decode(Folders.self, from: data)
+        folderLoad = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let list: Folders
+                if host.isDemo {
+                    list = DemoShare.list(defaults)
+                } else {
+                    let (data, response) = try await URLSession.shared.data(for: request(host, path: "/api/folders"))
+                    guard !Task.isCancelled else { return }
+                    switch (response as? HTTPURLResponse)?.statusCode {
+                    case 200: list = try JSONDecoder().decode(Folders.self, from: data)
+                    case 401: return folderError("signed_out")
+                    default: return folderError("host_error")
+                    }
+                }
+                guard !Task.isCancelled else { return }
                 unfiled = list.unfiled
-                let remembered = defaults?.string(forKey: "lastFolder")
-                folder = list.folders.contains(remembered ?? "") ? remembered : list.unfiled
+                let remembered = defaults?.string(forKey: host.folderKey)
+                folder = remembered.flatMap { list.folders.contains($0) ? $0 : nil } ?? list.unfiled
                 updateFolderMenu(list)
                 sendButton.isEnabled = true
-                if !list.disk { status(text("disk", "電腦上的影片硬碟沒有接上，下載會先排隊。"), color: Palette.secondary) }
-            case 401: fail(text("signed_out", "這支手機的配對已失效，請打開 Reelden 重新配對。"))
-            default: fail(text("host_error", "電腦暫時無法回應，請稍後再試。"))
+                if !list.disk { status(NSLocalizedString("disk", comment: ""), color: Palette.secondary) }
+            } catch {
+                if !Task.isCancelled { folderError("offline") }
             }
-        } catch {
-            fail(text("offline", "連不到你的電腦。確認電腦已開機、Reelden 正在執行。"))
         }
+    }
+
+    private func folderError(_ key: String) {
+        folderButton.configuration?.title = NSLocalizedString("save_to", comment: "")
+        fail(NSLocalizedString(key, comment: ""))
     }
 
     private func request(_ host: Host, path: String) -> URLRequest {
@@ -479,12 +492,13 @@ final class ShareViewController: UIViewController {
     }
 
     private func updateHostMenu() {
-        guard hosts.count > 1, let host else { return }
-        hostButton.menu = UIMenu(title: text("host", "傳到哪台電腦"), children: hosts.map { candidate in
+        guard let host else { return }
+        hostButton.isHidden = false
+        hostButton.menu = UIMenu(title: NSLocalizedString("host", comment: ""), children: hosts.map { candidate in
             UIAction(title: candidate.name, state: candidate.origin == host.origin ? .on : .off) { [weak self] _ in
                 self?.host = candidate
                 self?.updateHostMenu()
-                if self?.attachment == nil { Task { await self?.loadFolders() } }
+                if self?.attachment == nil { self?.loadFolders() }
             }
         })
         hostButton.configuration?.title = host.name
@@ -517,7 +531,9 @@ final class ShareViewController: UIViewController {
             }
             return
         }
-        guard let host, let shared, let folder else { return }
+        guard sendButton.isEnabled, sendButton.isUserInteractionEnabled, let host, let shared, let folder else { return }
+        hostButton.isEnabled = false
+        defer { hostButton.isEnabled = sendButton.isUserInteractionEnabled }
         nameField.resignFirstResponder()
         // Snapshot the audio choice before the awaited request: the toggle stays
         // interactive during the send, so reading it live when the response returns
@@ -543,7 +559,7 @@ final class ShareViewController: UIViewController {
                 folderButton.isEnabled = true
                 return
             }
-            defaults?.set(folder, forKey: "lastFolder")
+            defaults?.set(folder, forKey: host.folderKey)
             defaults?.set(host.origin, forKey: "lastHost")
             defaults?.set(requestedAudio, forKey: "lastAudioOnly")
             spinner.stopAnimating()
@@ -574,7 +590,7 @@ final class ShareViewController: UIViewController {
                     folderButton.isEnabled = true
                     return
                 }
-                defaults?.set(folder, forKey: "lastFolder")
+                defaults?.set(folder, forKey: host.folderKey)
                 defaults?.set(host.origin, forKey: "lastHost")
                 defaults?.set(requestedAudio, forKey: "lastAudioOnly")
                 return done()

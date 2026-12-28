@@ -351,6 +351,7 @@ body.audio .watch-page video { grid-row: 2; aspect-ratio: auto; height: auto; ma
   main { padding-top: 18px; }
   .composer { padding: 16px; border-radius: 18px; }
   .composer-bar .field { flex: 1 1 0; }
+  .composer-bar .destination { flex-basis: 100%; }
   #new-folder { width: 44px; padding: 0; flex: none; }
   #new-folder .label-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   /* Audio toggle on its own full-width row with a 44px tap target; submit below it. */

@@ -6,6 +6,10 @@
 - 畫面只保留操作、結果與可行動的錯誤。避免重複提示或內部狀態。網頁文案放 crates/engine/web/zh-TW.json、apps/host/ui/zh-TW.json，原生與分享擴充各用 zh-Hant.lproj/Localizable.strings。網頁樣式及 CI 覆蓋見 [UI guards](ui-guards.md)。
 - 操作前明確告知雲端資料用途。載入、空白、離線、失敗彼此區分；換主機立即清掉前一台內容。沿用原生 TabView、NavigationStack、List、Menu、Picker、swipeActions。
 
+## 下載目的地
+
+- 網頁沿用 select 與 dialog，Safari 分享卡片沿用 UIButton 與 UIMenu。裝置在資料夾前，只有一台也顯示。切換時清空舊清單，讀取完成前不可送出，各主機分開記住上次成功送出的資料夾。
+
 ## iPhone 0.8 介面
 
 - 首頁／片庫／下載／設定四分頁。首頁用主機標題切換，橫滑續播封面與進度、一列動態摘要、最近加入雙欄。無活動隱藏摘要；點摘要回下載全部，點最近加入標題到片庫。播放沿用 PlayButton 與 Thumbnail。

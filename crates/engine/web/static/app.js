@@ -23,6 +23,7 @@ const folders = document.querySelector("#folders");
 const folderNav = document.querySelector("#folder-nav");
 const folderTitle = document.querySelector("#folder-title");
 const backCategory = document.querySelector("#back-category");
+const saveHost = document.querySelector("#save-host");
 const saveFolder = document.querySelector("#save-folder");
 const newFolder = document.querySelector("#new-folder");
 const folderDialog = document.querySelector("#folder-dialog");
@@ -59,6 +60,93 @@ const rows = new Map();
 const AUDIO_KEY = "audio-only";
 audioOnly.checked = localStorage.getItem(AUDIO_KEY) === "1";
 audioOnly.addEventListener("change", () => localStorage.setItem(AUDIO_KEY, audioOnly.checked ? "1" : "0"));
+// Each library has a separate first-party pairing cookie. Switch the page
+// itself so folders, disk status, folder creation and jobs stay on one origin.
+function remember(key, value) {
+  // Storage quota errors must not turn a successful submission into a retry.
+  try { localStorage.setItem(key, value); } catch {}
+}
+
+const hostsKey = "download-hosts";
+const folderKey = "download-folder";
+const hostDialog = document.querySelector("#host-dialog");
+const hostAddress = document.querySelector("#host-address");
+let switching = false;
+
+function hostLink(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.origin === location.origin) return null;
+    if (url.pathname === "/pair" && !url.search && /^#[0-9a-f]{32}\.[0-9a-f]{64}$/.test(url.hash)) return url;
+    if (url.pathname === "/") return new URL(url.origin);
+  } catch {}
+  return null;
+}
+
+function savedHosts() {
+  const saved = (localStorage.getItem(hostsKey) ?? "").split("\n");
+  return saved.filter(origin => hostLink(origin)?.origin === origin);
+}
+
+function renderHosts() {
+  saveHost.replaceChildren(new Option(location.host, location.origin),
+    ...savedHosts().map(origin => new Option(new URL(origin).host, origin)),
+    new Option(labels.add_host, ""));
+  saveHost.value = location.origin;
+  saveHost.disabled = submitting || switching;
+}
+
+function switchToHost(url) {
+  if (submitting || switching) return;
+  switching = true;
+  saveHost.disabled = submit.disabled = newFolder.disabled = saveFolder.disabled = true;
+  saveFolder.replaceChildren();
+  // Never store invitations or send draft URLs as query parameters.
+  const draft = new URLSearchParams({download: input.value, audio: audioOnly.checked ? "1" : "0"});
+  url.hash = url.hash ? url.hash + "&" + draft : draft.toString();
+  location.assign(url.href);
+}
+
+function restoreDownload() {
+  if (!location.hash.startsWith("#download=")) return;
+  const draft = new URLSearchParams(location.hash.slice(1));
+  history.replaceState(null, "", location.pathname + location.search);
+  input.value = draft.get("download").slice(0, input.maxLength);
+  audioOnly.checked = draft.get("audio") === "1";
+}
+
+saveHost.addEventListener("change", () => {
+  const target = hostLink(saveHost.value);
+  if (target) return switchToHost(target);
+  saveHost.value = location.origin;
+  hostAddress.value = "";
+  hostAddress.setCustomValidity("");
+  hostDialog.showModal();
+});
+hostAddress.addEventListener("input", () => hostAddress.setCustomValidity(""));
+document.querySelector("#close-host").addEventListener("click", () => hostDialog.close());
+document.querySelector("#add-host").addEventListener("submit", event => {
+  event.preventDefault();
+  const target = hostLink(hostAddress.value);
+  if (!target) {
+    hostAddress.setCustomValidity(labels.invalid_host);
+    hostAddress.reportValidity();
+    return;
+  }
+  remember(hostsKey, [...new Set([target.origin, ...savedHosts()])].join("\n"));
+  hostAddress.value = "";
+  hostDialog.close();
+  switchToHost(target);
+});
+window.addEventListener("pageshow", event => {
+  if (!event.persisted || !labels) return;
+  switching = false;
+  selectionSignature = "";
+  renderHosts();
+  refresh();
+});
+restoreDownload();
+
 // Inside the phone app: offer going back to its start page to pair another host.
 if (/\bVideoDownloaderApp\//.test(navigator.userAgent)) {
   const switchHost = document.querySelector("#switch-host");
@@ -661,25 +749,25 @@ async function refresh() {
   const version = ++requestVersion;
   try {
     const data = await api("/api/jobs");
-    if (version !== requestVersion) return;
+    if (version !== requestVersion || switching) return;
     const {jobs, folders: names, disk} = data;
     renderSpace(data.space);
     latest = data;
     if (!disk) feedback.textContent = labels.disk;
     else if ([labels.disk, labels.connection].includes(feedback.textContent)) feedback.textContent = "";
-    submit.disabled = !disk || submitting;
     saveFolder.disabled = !disk;
     newFolder.disabled = !disk;
     const signature = JSON.stringify([names, data.categories]);
     if (signature !== selectionSignature) {
       selectionSignature = signature;
-      const previous = saveFolder.value;
+      const previous = saveFolder.value || localStorage.getItem(folderKey);
       saveFolder.replaceChildren(...folderOptions(names));
-      saveFolder.value = names.includes(previous) ? previous : unfiledPath();
+      saveFolder.value = names.includes(previous) ? previous : names.includes(unfiledPath()) ? unfiledPath() : names[0] ?? "";
       const category = folderCategory.value;
       folderCategory.replaceChildren(...data.categories.map(name => new Option(name, name)));
       folderCategory.value = data.categories.includes(category) ? category : defaultCategory();
     }
+    submit.disabled = !disk || submitting || !names.includes(saveFolder.value);
     const active = jobs.filter(job => job.status !== "done");
     transfers.hidden = active.length === 0;
     jobsCount.textContent = active.length ? String(active.length) : "";
@@ -703,7 +791,7 @@ async function refresh() {
     // Sweep glow hosts dropped by this render's replaceChildren / row.remove paths.
     scheduleGlows();
   } catch {
-    if (version !== requestVersion) return;
+    if (version !== requestVersion || switching) return;
     feedback.textContent = labels.connection;
     submit.disabled = true;
     saveFolder.disabled = true;
@@ -713,17 +801,21 @@ async function refresh() {
 
 form.addEventListener("submit", async event => {
   event.preventDefault();
-  if (!labels || submitting || !input.value.trim()) return;
+  if (!labels || submit.disabled || switching || submitting || !input.value.trim() || !latest.folders.includes(saveFolder.value)) return;
   submitting = true;
+  saveHost.disabled = true;
+  const folder = saveFolder.value;
   submit.disabled = true;
   try {
-    await api("/api/jobs", {urls: input.value, folder: saveFolder.value, audio: audioOnly.checked});
+    await api("/api/jobs", {urls: input.value, folder, audio: audioOnly.checked});
+    remember(folderKey, folder);
     input.value = "";
     feedback.textContent = "";
   } catch (error) {
     feedback.textContent = labels[error.message] ?? labels.connection;
   } finally {
     submitting = false;
+    saveHost.disabled = false;
     await refresh();
   }
 });
@@ -959,6 +1051,7 @@ async function setupNotifications() {
 async function start() {
   try {
     labels = await api("/api/labels");
+    renderHosts();
     prefillShared();
     setupNotifications();
   } catch {

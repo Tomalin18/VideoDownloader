@@ -1,8 +1,13 @@
 # 工作接續
 
-核對於 2026-12-28。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
+核對於 2026-12-29。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
-## 檔案傳輸與首頁改版 · feat/file-transfers
+## 0.8.2 · feat/device-folder-download
+
+- 候選版包含 feat/file-transfers 到 e332d7a 及網頁與 Safari 分享的下載目的地選單。Rust 隔離測試 173 通過、1 忽略，iOS XCTest 119 通過，Web 既有三項測試通過。實機畫面由使用者驗收。
+- iOS 0.8.2（202612281658）已封存，主程式與分享擴充版本、簽章核對通過。接續核對 TestFlight、main/dev、v0.8.2 Release、更新通道及 Mac 安裝版本。
+
+## 0.8.1 發版前狀態 · feat/file-transfers
 
 - 2026-12-27 核對本機與 GitHub 的 main、dev 均為 40be5c1（v0.7.1）。dev 已快轉 105 個提交。區網設計 PR 標明勿合併，與已整合 LAN 實作分開處理。
 - 0.8.1 於 feat/file-transfers 本機提交 03d5bfc（26 檔），管理規範為 ae0dbec，兩者尚未推送或整合。接續從 apps/ios/Reelden/Transfers、Views/AddMenu.swift、crates/engine/src/http/transfers.rs 與同名子目錄開始。隔離執行 cargo test --workspace --locked，173 通過、1 忽略，暫存差異 Gitleaks 掃描通過。
