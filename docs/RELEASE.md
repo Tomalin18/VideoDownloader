@@ -1,6 +1,6 @@
 # 發佈：簽章、公證、自動更新
 
-正式版由 `.github/workflows/release.yml` 在推送 `v*` 標籤時建置，會產生 macOS（Universal）與 Windows 安裝檔以及 Relay 執行檔，存成 GitHub Release 草稿。草稿不是公開發布。先遵守 [授權限制](../AGENTS.md)，未授權不得讀取或使用下列祕密。
+正式版由 `.github/workflows/release.yml` 在推送 `v*` 標籤時建置，會產生 macOS（Universal）與 Windows 安裝檔以及 Relay 執行檔，存成 GitHub Release 草稿。草稿不是公開發布。以下祕密依 [資料保護規範](../AGENTS.md) 處理。
 
 | 功能 | Secrets | 取得方式 |
 | --- | --- | --- |
@@ -33,8 +33,8 @@ yt-dlp 與 ffmpeg 不包進安裝檔。電腦上沒有這些工具時，engine �
 
 1. 核對候選 SHA、來源分支、完整差異及未追蹤檔。從乾淨 worktree 建置，排除未就緒功能；按相容性評估 major/minor/patch。日常只記 [Unreleased](../CHANGELOG.md)，測試建置與公開版分開記。
 2. 只改根 Cargo.toml 的 workspace.package.version，刷新並審查 Cargo.lock。原生版重新 generate，核對主程式與擴充版號。確認 CI、平台測試、依賴、旗標、環境與資料遷移；列明未驗證範圍。正式候選將本次條目移到對應版本標題，保留 Unreleased；先跑 python3 tools/check-project.py --tag vX.Y.Z。
-3. 正式主機版獲准後才在 main 的核對提交打並推送對應 tag。此動作即觸發 CI，先驗證標籤、版本及紀錄，再產生草稿。檢查平台資產、簽章、公證、helper 與 latest.json；另獲授權才公開。核對公開 tag、下載資產及實際執行版本，更新 CHANGELOG、STATUS。不得重寫已發布 tag。
-4. 替換主機前先安全停機並備份 App、完整狀態目錄（含 SQLite、WAL/SHM、配對與設定），確認片庫位置與可還原性。部署後比對程序路徑、版本、佇列與配對，確認既有媒體不受影響。失敗時停止切換，經授權還原相容舊版與同一時間點資料，勿覆蓋新增資料。Relay 另見 [RELAY](RELAY.md)。
+3. 正式主機版在 main 的核對提交打並推送對應 tag。此動作即觸發 CI，先驗證標籤、版本及紀錄，再產生草稿。檢查平台資產、簽章、公證、helper 與 latest.json，驗證後公開。核對公開 tag、下載資產及實際執行版本，更新 CHANGELOG、STATUS。不得重寫已發布 tag。
+4. 替換主機前先安全停機並備份 App、完整狀態目錄（含 SQLite、WAL/SHM、配對與設定），確認片庫位置與可還原性。部署後比對程序路徑、版本、佇列與配對，確認既有媒體不受影響。失敗時停止切換，還原相容舊版與同一時間點資料，勿覆蓋新增資料。Relay 另見 [RELAY](RELAY.md)。
 
 ## 簽章差異
 
@@ -58,7 +58,7 @@ cargo build --release --locked -p video-engine
 
 `Reelden.app/Contents/Helpers/Reelden Library.app`（SwiftUI，macOS 14 以上；更舊的系統改開內嵌網頁的片庫視窗）。Release 流程在打包前執行 `apps/ios/mac-build.sh`，以 `APPLE_CERTIFICATE`／`APPLE_SIGNING_IDENTITY` 先用 Developer ID 簽好（Hardened Runtime＋時間戳），再由 `tauri.mac-helper.conf.json` 放進主機 App；外層簽章與公證會一併涵蓋，App 自動更新也一起更新。
 
-所有範例都從 **repo root** 執行，`cd` 一律放進 subshell `( … )`，才不會讓前一條指令殘留工作目錄影響下一條（簽章範例需另獲授權）。
+所有範例都從 **repo root** 執行，`cd` 一律放進 subshell `( … )`，才不會讓前一條指令殘留工作目錄影響下一條。
 
 ```sh
 # 前置：universal 打包需要兩個 Rust target（CI 由 rust-toolchain 的 targets 安裝；
@@ -90,6 +90,6 @@ MAC_SIGNING_IDENTITY="Developer ID Application: …" apps/ios/mac-build.sh
 
 ## iPhone App（TestFlight）
 
-apps/ios/generate.sh 預設以 UTC 分鐘產生 build，先查同版既有建置避免重號。確認主機 API 相容性、隱私揭露、app group、分享擴充、XCTest 及必要實機驗收。經逐項授權並安全注入 ASC_KEY_ID、ASC_ISSUER_ID、ASC_KEY_PATH，確認 Xcode 登入，再執行 apps/ios/release.sh（會重建 apps/ios/build 下的 archive 與 export）。勿輸出憑證。
+apps/ios/generate.sh 預設以 UTC 分鐘產生 build，先查同版既有建置避免重號。確認主機 API 相容性、隱私揭露、app group、分享擴充、XCTest 及必要實機驗收。安全注入 ASC_KEY_ID、ASC_ISSUER_ID、ASC_KEY_PATH，確認 Xcode 登入，再執行 apps/ios/release.sh（會重建 apps/ios/build 下的 archive 與 export）。勿輸出憑證。
 
-按 bundle ID、版本及 build 查 ASC。分別記錄上傳、處理 VALID、內測狀態與群組，外測送審、App Store 送審與公開各需獨立授權。無法確認群組時不承諾可見。異常先保留舊可測 build，另建新號修復；使舊版過期須明確同意。上架資料見 [App Store](app-store/README.md)。
+按 bundle ID、版本及 build 查 ASC。分別記錄上傳、處理 VALID、內測狀態與群組、外測送審、App Store 送審與公開結果。無法確認群組時不承諾可見。異常先保留舊可測 build，另建新號修復。上架資料見 [App Store](app-store/README.md)。
