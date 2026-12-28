@@ -68,6 +68,17 @@ pub(crate) fn setup(db: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Already queued, running or downloaded to this folder in this mode.
+pub(super) fn known(db: &Connection, url: &Url, folder: &str, kind: &str) -> bool {
+    db.query_row(
+        "SELECT 1 FROM jobs WHERE source_key=?1 AND folder=?2 COLLATE NOCASE AND kind=?3
+        AND status IN ('queued','running','saving','done')",
+        params![source::identity(url), folder, kind],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 // Called inside the same transaction as the deduplication check.
 pub(super) fn enqueue(
     db: &Connection,

@@ -343,3 +343,12 @@
 "error.series_limit" = "清單超過 500 部，請分頁選集。";
 "error.duplicate" = "這個資料夾已有相同下載。";
 "error.playlist_required" = "請使用「播放清單與頻道」選集或訂閱。";
+"error.blocked" = "網站拒絕自動存取，無法下載。";
+"error.unsupported" = "找不到可下載的影片格式。";
+"error.login" = "需要登入，或有年齡、地區限制。";
+"error.protected" = "影片使用 DRM 保護。";
+"error.removed" = "影片是私人或已移除。";
+"error.not_found" = "找不到影片。";
+"error.download_failed" = "這個網址無法下載。";
+"error.some_rejected" = "部分網址無法下載，其餘已加入。";
+"add.checking" = "正在確認能否下載…";

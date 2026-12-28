@@ -285,6 +285,7 @@ struct AddDownloadView: View {
                 }
             }
             if let api = model.api { SeriesActions(api: api, url: url, folder: folder, audio: audio) }
+            if sending { Text("add.checking").foregroundStyle(Theme.secondary) }
             if let message {
                 Text(message).foregroundStyle(Theme.danger)
             }

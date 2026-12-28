@@ -566,9 +566,12 @@ final class ShareViewController: UIViewController {
             return done()
         }
         var request = request(host, path: "/api/jobs")
+        // The host tries the link before accepting it.
+        request.timeoutInterval = 45
+        status(NSLocalizedString("checking", comment: ""), color: Palette.secondary)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        var body: [String: Any] = ["urls": shared.absoluteString, "folder": folder]
+        var body: [String: Any] = ["urls": shared.absoluteString, "folder": folder, "check": true]
         if let name = nameField.text?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             body["name"] = name
         }
@@ -605,6 +608,11 @@ final class ShareViewController: UIViewController {
                 let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
                 let key = result?["error"] as? String == "playlist_required" ? "playlist_required" : "unsupported"
                 fail(NSLocalizedString(key, comment: ""))
+            case 422:
+                let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let key = "reason." + (result?["error"] as? String ?? "")
+                let message = NSLocalizedString(key, comment: "")
+                fail(message == key ? NSLocalizedString("reason.download_failed", comment: "") : message)
             default: fail(text("host_error", "電腦暫時無法回應，請稍後再試。"))
             }
         } catch {
@@ -615,6 +623,7 @@ final class ShareViewController: UIViewController {
     }
 
     private func done(duplicate: Bool = false) {
+        status(nil)
         var config = sendButton.configuration
         config?.title = attachment == nil ? text("added", "已加入下載") : NSLocalizedString("transfer.queued", comment: "")
         if duplicate { config?.title = NSLocalizedString("duplicate", comment: "") }

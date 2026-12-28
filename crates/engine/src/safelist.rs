@@ -73,6 +73,10 @@ fn canonical(body: &str) -> Option<String> {
     if let Some(code) = http_code(body) {
         return Some(http_message(code));
     }
+    if let Some(code) = body.strip_prefix("瀏覽器無法開啟影片頁面（HTTP ").and_then(|s| s.strip_suffix("）。"))
+        .filter(|s| s.len() == 3).and_then(|s| s.parse::<u16>().ok()).filter(|c| (100..=599).contains(c)) {
+        return Some(format!("Browser: {}", http_message(code)));
+    }
     rules().iter().find(|r| r.re.is_match(body)).map(|r| r.canon.to_string())
 }
 

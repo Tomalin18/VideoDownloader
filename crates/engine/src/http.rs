@@ -440,7 +440,7 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
         Ok(links) => links,
         Err(code) => return error(StatusCode::BAD_REQUEST, code),
     };
-    let parsed = crate::source::expand_batch(parsed).await;
+    let mut parsed = crate::source::expand_batch(parsed).await;
     if parsed.iter().any(crate::source::requires_picker) {
         return error(StatusCode::BAD_REQUEST, "playlist_required");
     }
@@ -449,11 +449,6 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     }
     let unfiled = Value::String(engine.unfiled().to_string());
     let Some(folder) = payload.get("folder").unwrap_or(&unfiled).as_str() else {
-        return error(StatusCode::BAD_REQUEST, "invalid_folder");
-    };
-    let mut db = engine.db.lock().unwrap();
-    let registered: Option<String> = db.query_row("SELECT name FROM folders WHERE name=?1", params![folder], |r| r.get(0)).optional().ok().flatten();
-    let Some(folder) = registered else {
         return error(StatusCode::BAD_REQUEST, "invalid_folder");
     };
     // Optional file name; only for a single link, since several videos can't share one name.
@@ -465,6 +460,28 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     if name.is_some() && parsed.len() > 1 {
         return error(StatusCode::BAD_REQUEST, "invalid_name");
     }
+    // `check` is opt-in: apps released before it give up after a few seconds.
+    let mut rejected = Vec::new();
+    if payload.get("check") == Some(&Value::Bool(true)) {
+        let fresh: Vec<_> = {
+            let db = engine.db.lock().unwrap();
+            if db.query_row("SELECT 1 FROM folders WHERE name=?1", params![folder], |_| Ok(())).is_err() {
+                return error(StatusCode::BAD_REQUEST, "invalid_folder");
+            }
+            parsed.iter().filter(|url| !feeds::known(&db, url, folder, kind)).cloned().collect()
+        };
+        rejected = check_links(&engine, fresh, kind == "audio").await;
+        parsed.retain(|url| !rejected.iter().any(|(bad, _)| bad == url));
+    }
+    let refused: Vec<Value> = rejected.iter().map(|(url, code)| json!({ "url": url.as_str(), "error": code })).collect();
+    if let (true, Some((_, code))) = (parsed.is_empty(), rejected.first()) {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": code, "rejected": refused }))).into_response();
+    }
+    let mut db = engine.db.lock().unwrap();
+    let registered: Option<String> = db.query_row("SELECT name FROM folders WHERE name=?1", params![folder], |r| r.get(0)).optional().ok().flatten();
+    let Some(folder) = registered else {
+        return error(StatusCode::BAD_REQUEST, "invalid_folder");
+    };
     let Ok(tx) = db.transaction() else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "invalid");
     };
@@ -481,7 +498,33 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     }
     // Echo the created kind so clients can confirm an audio-only request was
     // honoured; older hosts omit it, which the client reads as "host too old".
-    (StatusCode::CREATED, Json(json!({ "ok": true, "kind": kind, "added": added, "skipped": parsed.len() - added }))).into_response()
+    (StatusCode::CREATED, Json(json!({ "ok": true, "kind": kind, "added": added, "skipped": parsed.len() - added, "rejected": refused }))).into_response()
+}
+
+/// Links that are certain to fail, with the reason. A few run at once; whatever is
+/// undecided when the time is up is let through and handled by the download queue.
+async fn check_links(engine: &Shared, urls: Vec<url::Url>, audio: bool) -> Vec<(url::Url, &'static str)> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+    const LIMIT: Duration = Duration::from_secs(25);
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let mut tasks = tokio::task::JoinSet::new();
+    for url in urls {
+        let engine = engine.clone();
+        tasks.spawn(async move {
+            let permit = tokio::time::timeout_at(deadline, SLOTS.acquire()).await.ok()?.ok()?;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let policy = Arc::new(crate::proxy::Policy::production());
+                crate::download::check(&engine.tools, url.as_str(), audio, policy, left, &engine.stopping).map(|code| (url, code))
+            }).await.ok()?
+        });
+    }
+    let mut rejected = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        rejected.extend(result.ok().flatten());
+    }
+    rejected
 }
 
 fn outcome(result: crate::manage::Outcome) -> Response {

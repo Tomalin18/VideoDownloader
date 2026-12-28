@@ -401,23 +401,81 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     false
 }
 
+/// Decides, before a job exists, whether `url` is certain to fail: yt-dlp resolves
+/// it without downloading, then the browser detector looks where a download would.
+/// Returns the failure code for a permanent refusal. `None` means "go ahead", which
+/// includes everything inconclusive (temporary errors, missing tools, `limit` ran
+/// out), so a slow or flaky check never blocks a video that might download.
+pub fn check(tools: &Tools, url: &str, audio: bool, proxy_policy: Arc<crate::proxy::Policy>, limit: Duration, stopping: &AtomicBool) -> Option<&'static str> {
+    let ytdlp = tools.ytdlp().filter(|_| tools.missing().is_none())?;
+    if tool_version(&ytdlp).is_some_and(|v| ytdlp_below_min(&v)) {
+        return None;
+    }
+    let proxy = crate::proxy::Proxy::start_with(proxy_policy)?;
+    let proxy_url = proxy.url();
+    let mut args: Vec<OsString> = [
+        "--ignore-config", "--no-playlist", "--playlist-end", "1", "--simulate",
+        "--socket-timeout", "8", "--retries", "1", "--extractor-retries", "1", "--proxy", &proxy_url,
+    ].map(OsString::from).into();
+    args.extend(format_flags(audio).into_iter().map(OsString::from));
+    if !audio {
+        args.extend(crate::source::video_flags(url).into_iter().map(OsString::from));
+    }
+    args.extend(["--", url].map(OsString::from));
+
+    let control = Control::default();
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = Instant::now() + limit;
+            while !finished.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline || stopping.load(Ordering::SeqCst) {
+                    // Repeated until the step ends: it may start just after a cancel.
+                    control.cancel();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let mut diag = Diagnostics::new();
+        let mut log = crate::diagnostics::ErrorLog::new(12);
+        let mut browser_needed = false;
+        let (mut ok, _) = step(tools, &ytdlp, &args, &control, true, &mut diag, &mut |line| {
+            browser_needed |= needs_browser(line);
+            log.push(line.chars().take(500).collect());
+        });
+        if let Some(detector) = tools.detector.clone().filter(|_| !ok && browser_needed) {
+            let (found, media) = step(tools, &tools.python, &[detector.into_os_string(), url.into(), proxy_url.as_str().into()], &control, false, &mut diag,
+                &mut |line| log.push(line.chars().take(500).collect()));
+            ok = found && !media.is_empty();
+        }
+        finished.store(true, Ordering::SeqCst);
+        if ok || control.canceled() {
+            return None;
+        }
+        let failure = crate::diagnostics::classify(&log.lines());
+        (!failure.retryable).then_some(failure.code)
+    })
+}
+
 /// First line of `<program> --version` (or ffmpeg's `-version`), for the log.
 /// Best-effort and quick; a missing or slow tool simply yields `None`.
 ///
 /// This must never be called while holding the DB or queue lock without the
 /// bound below: a wedged yt-dlp (DNS hang on a `--version` self-update check,
 /// a stuck binary) would otherwise freeze every other job. The query runs with
-/// a hard 5s timeout — the child is killed if it overruns — its output is read
-/// capped, and a successful answer is cached for the life of the process so a
-/// repeated failure path cannot re-spawn a slow probe each time.
+/// a hard 15s timeout — the child is killed if it overruns — its output is read
+/// capped, and a successful answer is cached until the file changes, so a repeated
+/// path cannot re-spawn a slow probe each time. The bundled macOS yt-dlp unpacks
+/// itself on every start and needs over 5s just to print its version.
 pub fn tool_version(program: &Path) -> Option<String> {
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<PathBuf, String>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<(PathBuf, Option<std::time::SystemTime>), String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(program).cloned() {
+    let key = (program.to_path_buf(), std::fs::metadata(program).and_then(|m| m.modified()).ok());
+    if let Some(hit) = cache.lock().unwrap().get(&key).cloned() {
         return Some(hit);
     }
-    let version = tool_version_within(program, Duration::from_secs(5))?;
-    cache.lock().unwrap().insert(program.to_path_buf(), version.clone());
+    let version = tool_version_within(program, Duration::from_secs(15))?;
+    cache.lock().unwrap().insert(key, version.clone());
     Some(version)
 }
 

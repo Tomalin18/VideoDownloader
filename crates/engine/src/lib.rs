@@ -765,6 +765,7 @@ impl Engine {
                     } else {
                         let is_error = line.contains("Playwright")
                             || line.contains("加密媒體")
+                            || line.starts_with("瀏覽器無法開啟")
                             || line.to_ascii_lowercase().contains("error:");
                         let safe = safelist::safe_line(line);
                         if is_error || safe.is_some() || diagnostics::retryable_hint(line) {
@@ -1111,6 +1112,9 @@ pub fn launch(settings: Settings) -> Result<Instance, String> {
         let engine = engine.clone();
         workers.push(std::thread::Builder::new().name(format!("video-worker-{index}")).spawn(move || engine.worker()).unwrap());
     }
+    // Read the slow-starting yt-dlp's version now, not during the first link check.
+    let tools = engine.tools.clone();
+    std::thread::spawn(move || tools.ytdlp().and_then(|program| download::tool_version(&program)));
     let feeds = engine.clone();
     workers.push(std::thread::Builder::new().name("channel-updates".into()).spawn(move || http::feeds::poll(feeds)).unwrap());
     let processor = engine.clone();
@@ -1557,6 +1561,23 @@ mod tests {
         // A public IP literal: parse_url/public_host accept it without any DNS,
         // and the stub — not the network — produces the result.
         const URL: &str = "https://1.1.1.1/watch?v=dTESTvideoID";
+
+        #[test]
+        fn link_check_refuses_only_certain_failures() {
+            let check = |fails, succeed, line: &str, sleep, limit| {
+                let fx = fixture(fails, succeed, line, sleep);
+                let policy = Arc::new(proxy::Policy::production());
+                download::check(&fx.engine.tools, URL, false, policy, limit, &fx.engine.stopping)
+            };
+            let long = Duration::from_secs(20);
+            assert_eq!(check(99, false, "ERROR: Unsupported URL: x", "0", long), Some("unsupported"));
+            assert_eq!(check(99, false, "ERROR: Private video", "0", long), Some("login"));
+            assert_eq!(check(99, false, "ERROR: HTTP Error 403: Forbidden", "0", long), None, "temporary errors go to the queue");
+            assert_eq!(check(0, true, "", "0", long), None);
+            let started = std::time::Instant::now();
+            assert_eq!(check(99, false, "ERROR: Unsupported URL: x", "15", Duration::from_millis(300)), None, "undecided in time");
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
 
         #[test]
         fn intermittent_403_is_retried_then_succeeds_without_duplicates() {

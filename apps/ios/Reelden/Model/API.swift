@@ -202,16 +202,22 @@ struct API {
         return try JSONDecoder().decode(FolderList.self, from: try await send(request("/api/folders")))
     }
 
-    func add(url: String, folder: String, name: String?, audio: Bool = false) async throws {
+    func add(url: String, folder: String, name: String?, audio: Bool = false, check: Bool = true) async throws {
         if host.isDemo { return await DemoBackend.shared.add(url: url, folder: folder, name: name, audio: audio) }
         var body: [String: Any] = ["urls": url, "folder": folder]
         if let name, !name.isEmpty { body["name"] = name }
         if audio { body["audio"] = true }
-        let data = try await send(request("/api/jobs", method: "POST", body: body))
+        // The host tries the link first and refuses one it cannot download.
+        if check { body["check"] = true }
+        let data = try await send(request("/api/jobs", method: "POST", body: body, timeout: check ? 45 : 15))
         // A host before jobs.kind ignores the `audio` flag and has already queued a
         // normal video download; it omits `kind` from the response. Surface that as
         // an error instead of a silent video download (the caller's message tells the
         // user to update the host and remove the video it created). See confirmsAudio.
+        if let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let rejected = result["rejected"] as? [Any], !rejected.isEmpty {
+            throw APIError(code: "some_rejected", status: 201)
+        }
         if let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            result["added"] as? Int == 0 {
             throw APIError(code: "duplicate", status: 201)

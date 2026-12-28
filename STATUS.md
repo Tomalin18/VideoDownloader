@@ -2,6 +2,12 @@
 
 核對於 2026-12-29。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
+## 未發布 · feat/download-preflight
+
+- 從 dev 的 98b8667 開發。POST /api/jobs 帶 check 時由 download::check 先判定，確定失敗回 422 或 rejected，不建立工作。網頁、iPhone、Mac 和分享視窗已接上，舊版 App 不帶 check，行為不變。
+- 修正 yt-dlp 版本讀取固定逾時 5 秒。隔離引擎以真實網址驗證拒絕、接受與多筆混合，既有 Rust、iOS、Mac、Web 測試通過。
+- 待辦：各入口畫面實機驗收、合併 dev、main 及發布下一版（含 TestFlight）。
+
 ## 0.8.3 已發布 · main、dev
 
 - [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.3) 標籤為 88fc700，含未公開的 0.8.1、0.8.2 內容，0.8.2 仍是草稿。Developer ID、公證、更新簽章、latest.json 與下載資產已核對。

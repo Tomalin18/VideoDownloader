@@ -178,7 +178,7 @@ private struct SeriesPicker: View {
 
     private func submit() async throws {
         let urls = entries.map(\.url).filter(selection.contains).joined(separator: "\n")
-        try await api.add(url: urls, folder: folder, name: nil, audio: audio)
+        try await api.add(url: urls, folder: folder, name: nil, audio: audio, check: false)
         await model.refresh()
         dismiss()
     }

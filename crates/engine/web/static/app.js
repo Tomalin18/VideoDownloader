@@ -939,15 +939,22 @@ form.addEventListener("submit", async event => {
   saveHost.disabled = true;
   const folder = saveFolder.value;
   submit.disabled = true;
+  input.readOnly = true;
+  feedback.textContent = labels.checking;
   try {
-    const result = await api("/api/jobs", {urls: input.value, folder, audio: audioOnly.checked});
+    const result = await api("/api/jobs", {urls: input.value, folder, audio: audioOnly.checked, check: true});
     remember(folderKey, folder);
-    input.value = "";
-    feedback.textContent = skippedNotice(result);
+    // Links the host refused stay in the box next to the reason.
+    const rejected = result.rejected ?? [];
+    input.value = rejected.map(item => item.url).join("\n");
+    feedback.textContent = [skippedNotice(result), rejected.length &&
+      labels.some_rejected.replace("{count}", rejected.length) + (labels[rejected[0].error] ?? labels.download_failed)
+    ].filter(Boolean).join(" ");
   } catch (error) {
     feedback.textContent = labels[error.message] ?? labels.connection;
   } finally {
     submitting = false;
+    input.readOnly = false;
     saveHost.disabled = false;
     await refresh();
   }

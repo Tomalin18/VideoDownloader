@@ -76,6 +76,11 @@ pub fn classify(lines: &[String]) -> Failure {
         return Failure::permanent("not_found");
     }
 
+    // The site turned the detector's real browser away; retrying cannot help.
+    if p.blocked.is_match(&text) {
+        return Failure::permanent("blocked");
+    }
+
     // Transient: worth a retry after a backoff. These are checked before the
     // generic "unable to extract" / "no formats" wrapper so that a real HTTP 5xx
     // or 403/429 — or a connection reset — reported *through* an extractor error
@@ -269,6 +274,7 @@ impl MessageLog {
 struct Patterns {
     drm: Regex,
     disk_full: Regex,
+    blocked: Regex,
     login: Regex,
     removed: Regex,
     unsupported: Regex,
@@ -284,14 +290,16 @@ impl Patterns {
             // DRM as a whole word only: a video id like "drmABCvideo" is not DRM.
             drm: re(r"\bdrm\b|加密媒體|protected by"),
             disk_full: re(r"no space left on device|disk (?:is )?full|insufficient (?:disk )?space|磁碟空間|空間不足"),
+            // Fixed text printed by detect-video.py.
+            blocked: re(r"瀏覽器無法開啟影片頁面（http (?:401|403|429|451)）"),
             // Sign-in / age / region / members-only: always a permanent block.
-            login: re(r"sign in to (?:confirm|view)|log ?in to (?:access|view|watch|confirm)|please log ?in|confirm your age|age[- ]restrict|age verification|requires? (?:a )?(?:login|sign.?in|authentication|purchase)|login required|members?-only|join this channel|private video|this video is private|not available in your (?:country|region|location)|not available from your location|available in your (?:country|region|location)|not made this video available|blocked it in your country|geo.?(?:block|restrict)|available to this channel's members"),
+            login: re(r"sign in to (?:confirm|view)|log ?in to (?:access|view|watch|confirm)|please log ?in|confirm your age|age[- ]restrict|age verification|requires? (?:a )?(?:login|sign.?in|authentication|purchase)|login required|only works when logged.?in|members?-only|join this channel|private video|this video is private|not available in your (?:country|region|location)|not available from your location|available in your (?:country|region|location)|not made this video available|blocked it in your country|geo.?(?:block|restrict)|available to this channel's members"),
             // Gone / taken down / terminated.
             removed: re(r"video (?:is )?unavailable|has been removed|been terminated|no longer available|account associated with this video has been terminated|removed by the uploader|this video has been removed|content isn.?t available"),
             unsupported: re(r"unsupported url|no (?:video )?formats?|未偵測到|unable to extract|requested format is not available|there's no video|is not a valid url"),
-            not_found: re(r"http error 404|http error 410|not found|does not exist"),
+            not_found: re(r"http error 404|http error 410|（http (?:404|410)）|not found|does not exist"),
             // Intermittent rejections and overload: 403, 429, 5xx.
-            throttled: re(r"http error 403|http error 429|http error 5\d\d|\b403\b.*forbidden|forbidden.*\b403\b|too many requests|rate.?limit|service unavailable|\b5\d\d\b server error|server returned 5\d\d"),
+            throttled: re(r"http error 403|http error 429|http error 5\d\d|（http 5\d\d）|\b403\b.*forbidden|forbidden.*\b403\b|too many requests|rate.?limit|service unavailable|\b5\d\d\b server error|server returned 5\d\d"),
             // Connection resets / timeouts / truncated reads.
             network: re(r"connection reset|reset by peer|timed out|timeout|connection aborted|connection refused|remote end closed|incompleteread|temporary failure in name resolution|read operation timed out|network is unreachable|broken pipe|unable to connect|connection error|handshake|eof occurred"),
         }
@@ -975,6 +983,10 @@ mod tests {
     fn unsupported_and_drm_and_disk_are_permanent() {
         assert_eq!(classify(&lines(&["ERROR: Unsupported URL: https://example.com/page"])).code, "unsupported");
         assert_eq!(classify(&lines(&["ERROR: Requested format is not available"])).code, "unsupported");
+        let page = |code| classify(&lines(&["ERROR: Unsupported URL: https://example.com/page", &format!("瀏覽器無法開啟影片頁面（HTTP {code}）。")]));
+        assert_eq!((page(403).code, page(403).retryable), ("blocked", false));
+        assert_eq!(page(404).code, "not_found");
+        assert!(page(503).retryable);
         assert_eq!(classify(&lines(&["ERROR: This video is DRM protected"])).code, "protected");
         assert_eq!(classify(&lines(&["ffmpeg: No space left on device"])).code, "disk_full");
         for code in ["unsupported", "protected", "disk_full"] {
