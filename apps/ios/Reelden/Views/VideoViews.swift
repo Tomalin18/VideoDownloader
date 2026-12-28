@@ -72,6 +72,23 @@ struct VideoRow: View {
     }
 }
 
+/// A destructive swipe removes the row optimistically. Keep it in the list
+/// while the dialog is open and let the host refresh drive actual removal.
+struct DeletePromptButton: View {
+    let title: LocalizedStringKey
+    let prompt: () -> Void
+
+    init(_ title: LocalizedStringKey, prompt: @escaping () -> Void) {
+        self.title = title
+        self.prompt = prompt
+    }
+
+    var body: some View {
+        Button(action: prompt) { Label(title, systemImage: "trash") }
+            .tint(Theme.danger)
+    }
+}
+
 /// Opens the player; its context menu offers watched / unwatched, rename, move and delete.
 struct PlayButton<Content: View>: View {
     @Environment(AppModel.self) private var model
@@ -120,7 +137,7 @@ struct PlayButton<Content: View>: View {
             #endif
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) { action = .delete } label: { Label("manage.delete", systemImage: "trash") }
+            DeletePromptButton("manage.delete") { action = .delete }
             Button { action = .move } label: { Label("manage.move", systemImage: "folder") }.tint(.indigo)
         }
         .modifier(VideoManager(video: video, action: $action))

@@ -20,8 +20,8 @@ struct LibraryView: View {
                                 .contextMenu { FolderMenuItems(model: model, folder: folder, action: $folderAction) }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     if model.isEditable(folder) {
-                                        Button(role: .destructive) { folderAction = .delete(folder: folder) } label: {
-                                            Label("folder.delete", systemImage: "trash")
+                                        DeletePromptButton("folder.delete") {
+                                            folderAction = .delete(folder: folder)
                                         }
                                         Button { folderAction = .rename(folder: folder) } label: {
                                             Label("folder.rename", systemImage: "pencil")
