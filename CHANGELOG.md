@@ -9,6 +9,7 @@
 - 送出下載時先由主機確認網址，確定無法下載就當場顯示原因，不建立工作。逾時或暫時性錯誤照常排入佇列。
 - 網站拒絕自動存取時顯示明確原因，診斷保留瀏覽器偵測的 HTTP 狀態碼。
 - 修正 macOS 每次下載都多等 5 秒讀取 yt-dlp 版本，舊版檢查也因此未生效。
+- [公開版本](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.4) · [完整差異](https://github.com/Tomalin18/VideoDownloader/compare/v0.8.3...v0.8.4)
 
 ## 0.8.3 - 2026-12-29
 

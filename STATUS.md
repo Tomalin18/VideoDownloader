@@ -2,11 +2,13 @@
 
 核對於 2026-12-29。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
-## 0.8.4 發布中 · feat/download-preflight
+## 0.8.4 已發布 · main、dev
 
-- 從 dev 的 98b8667 開發。POST /api/jobs 帶 check 時由 download::check 先判定，確定失敗回 422 或 rejected，不建立工作。網頁、iPhone、Mac 和分享視窗已接上，舊版 App 不帶 check，行為不變。
-- 修正 yt-dlp 版本讀取固定逾時 5 秒。隔離引擎以真實網址驗證拒絕、接受與多筆混合，既有 Rust、iOS、Mac、Web 測試通過。
-- 待辦：合併 dev、main，發布主機版與 TestFlight，更新 Mac mini，各入口畫面實機驗收。
+- [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.4) 標籤為 510011c。POST /api/jobs 帶 check 時先判定能否下載，確定失敗不建立工作，舊版 App 不帶 check，行為不變。
+- Developer ID、公證、更新簽章、latest.json 與下載資產已核對，main、dev 與標籤的 CI 全部通過。測試為 Rust 174 通過、1 忽略，iOS 119、Mac 7。
+- TestFlight build 202612290509 處理為 VALID，內測群組可用，未送外測或 App Store 審核。
+- Mac mini 已由 0.8.3 更新，工作、配對成員及片庫檔案不變。備份在 ~/Library/Application Support/VideoDownloader.backup-20261229-143738-0.8.3，含狀態與舊 App。
+- 待辦：網頁、iPhone、Mac 與 Safari 分享的下載前確認實機驗收。
 
 ## 0.8.3 已發布 · main、dev
 
@@ -14,7 +16,7 @@
 - TestFlight build 202612281815 處理為 VALID，內測群組可用，未送外測或 App Store 審核。
 - Mac mini 已由 0.8.1 更新，核對版本、34 筆工作、4 台配對裝置及片庫檔案不變。備份在 ~/Library/Application Support/VideoDownloader.backup-20261229-042615-0.8.1，含狀態與舊 App。
 - 隔離驗證 Rust 173 通過、1 忽略，iOS 119、Mac 7、Web 3 項通過。隔離引擎實際下載 YouTube（含字幕）、TikTok、X 成功。Vimeo 要求登入，Bilibili 測試影片受地區限制，兩站未驗證。
-- 待辦：toma-macbook-air 由 0.7.1 按「檢查更新」，確認自動更新的下載、安裝與重啟。背景更新失敗目前不顯示原因。
+- 待辦：toma-macbook-air 由 0.7.1 更新至最新版，按「檢查更新」，確認自動更新的下載、安裝與重啟。背景更新失敗目前不顯示原因。
 - 實機接續驗收 Chrome／Edge 分享、iPhone 和 Mac 選集、跨主機切換與取消訂閱。選配播放器偵測及 Windows 實機尚未驗證。
 
 ## 前版接續
