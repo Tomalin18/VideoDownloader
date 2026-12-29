@@ -170,8 +170,16 @@ Xcode 開啟 apps/ios/Reelden.xcodeproj，iPhone 選 Reelden，Mac 片庫選 Ree
 
 本工具僅供下載你有權保存的內容。請遵守各網站的服務條款與當地著作權法規；本專案不提供 DRM 破解，也不支援公開分享或散布影片。
 
+### 個人測試主機直接貼網址
+
+在下載欄貼上有權保存的 123AV、JavXX 或 NJAVTV 單片頁面，不需要瀏覽器擴充功能。主機需要可執行 Playwright 的 Python（可指定 VIDEO_BROWSER_PYTHON）、Chromium 或 Chrome、yt-dlp 和 ffmpeg。部署時將 detect-video.py 與 mytube-player.js 放在一起。一般網址仍由 yt-dlp 優先解析。
+
+mytube-player.js 取自 [MyTube](https://github.com/franklioxygen/MyTube/tree/a5ca7ba/backend/src/services/downloaders/missav) 的 constants、navigation 和 m3u8 模組，保留 MIT 授權。主機透過 Playwright 在獨立空白頁執行這些函式，另開播放器頁面收集 HLS，再由 Reelden 的安全代理和下載佇列處理。123AV 僅接受原頁主播放器內唯一符合頁面片長的完整 HLS 清單，頁面、播放器和串流缺少可核對的片長時停止。其他站最多嘗試三個來源，不轉送登入檔至串流主機，不處理 DRM 或網站驗證。片源需可由主機直接存取。
+
 ### Chrome / Edge 分享至 Reelden
 
 在 Chrome 或 Edge 的擴充功能頁開啟開發人員模式，選「載入未封裝項目」，指定 [apps/browser](apps/browser) 中含有 manifest.json 的資料夾。若使用 ZIP 請先解壓縮。在擴充功能設定中儲存已配對的 HTTPS 片庫首頁，請勿填入配對連結。
 
-開啟影片後點工具列圖示，或右鍵分享頁面、影片或連結。在片庫確認主機與資料夾，再送出單片或選「播放清單與頻道」。擴充功能只開啟草稿，不讀取網站 Cookie。主機須包含本次更新。
+開啟影片後點工具列圖示，或右鍵分享頁面、影片或連結。在片庫確認主機與資料夾，再送出單片或選「播放清單與頻道」。擴充功能只開啟草稿，不讀取網站 Cookie。主機須支援下載草稿。
+
+個人測試版 1.1.0 新增 scripting 權限，重新載入擴充功能後，在 123AV、JavXX 或 NJAVTV 播放有權保存的正片，點「分享播放中的影片」。僅在點選時檢查目前分頁的主文件，從影片網址或資源清單選取 HTTPS 來源。請核對草稿，送出後來源網址會出現在主機工作紀錄。跨站內嵌播放器、含查詢參數的串流、需要額外驗證或綁定 IP 的來源可能無法下載。

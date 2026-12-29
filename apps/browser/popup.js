@@ -1,4 +1,4 @@
-import {library, shareable, share, text} from "./share.js";
+import {playerSite, playingSources, pickStream, library, shareable, share, text} from "./share.js";
 
 document.querySelector("strong").textContent = text("name");
 const open = document.querySelector("#open");
@@ -13,3 +13,23 @@ document.querySelector("p").textContent = valid ? origin ?? "" : text("unsupport
 open.hidden = !origin;
 open.disabled = !valid;
 open.onclick = () => share(tab.url);
+
+const player = document.querySelector("#player");
+player.hidden = !(origin && valid && playerSite(tab.url));
+player.textContent = text("player");
+player.onclick = async () => {
+  player.disabled = true;
+  const status = document.querySelector("p");
+  try {
+    const [{result}] = await chrome.scripting.executeScript({
+      target: {tabId: tab.id}, func: playingSources, args: [tab.url]
+    });
+    const stream = pickStream(result?.urls);
+    if (stream) await share(stream);
+    else status.textContent = text(result?.protected ? "protected" : "missing");
+  } catch {
+    status.textContent = text("missing");
+  } finally {
+    player.disabled = false;
+  }
+};

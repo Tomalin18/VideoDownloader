@@ -6,6 +6,9 @@
   "unsupported": {"message":"這個分頁無法分享。"},
   "save": {"message":"儲存"},
   "saved": {"message":"已儲存"},
-  "open": {"message":"選擇資料夾"},
+  "open": {"message":"分享頁面網址"},
+  "player": {"message":"分享播放中的影片"},
+  "missing": {"message":"找不到可分享的串流，請先播放正片再試。"},
+  "protected": {"message":"無法分享受保護的影片。"},
   "settings": {"message":"設定片庫"}
 }

@@ -783,16 +783,29 @@ impl Engine {
                     }
                 });
                 if success && !files.is_empty() {
-                    for file in &files {
-                        let expected = if files.len() == 1 { duration } else { None };
-                        let damaged = self.media.probe(&directory.join(file))
-                            .is_some_and(|p| p.incomplete(expected, audio));
+                    let expected = if files.len() == 1 { duration } else { None };
+                    for file in &mut files {
+                        let probe = self.media.probe(&directory.join(&*file));
+                        // Instagram may supply separate DASH tracks, including audio
+                        // served as MP4. Never publish an unverified video result.
+                        let require_video = !audio && source::instagram(url);
+                        let damaged = probe.as_ref().is_some_and(|p| p.incomplete(expected, audio))
+                            || (require_video && !probe.as_ref().is_some_and(|p| p.has_video && p.height.unwrap_or(0) > 0));
                         if damaged {
                             reason = "incomplete_media";
                             diag.fixed("  影音長度不符");
                             // Never reuse a known truncated output as a completed download.
-                            let _ = std::fs::remove_file(directory.join(file));
+                            let _ = std::fs::remove_file(directory.join(&*file));
                             return retry::Step::Retry(reason);
+                        }
+                        if let Some(original) = probe.filter(|p| require_video && !p.web_friendly) {
+                            diag.fixed("  Stage: compatible MP4");
+                            let Some(converted) = self.media.prepare_mp4(&directory.join(&*file), &original,
+                                || control.canceled() || self.stopping.load(Ordering::SeqCst)) else {
+                                reason = "incomplete_media";
+                                return retry::Step::Fatal(reason);
+                            };
+                            *file = converted;
                         }
                     }
                     final_files = files;

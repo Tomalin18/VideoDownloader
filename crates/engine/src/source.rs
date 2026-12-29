@@ -199,15 +199,27 @@ pub fn expand(url: Url) -> Url {
         .unwrap_or(url)
 }
 
+pub fn instagram(url: &str) -> bool {
+    net::parse_url(url).ok().is_some_and(|u| {
+        let h = u.host_str().unwrap_or("");
+        ["instagram.com", "instagr.am", "cdninstagram.com"].iter().any(|site| domain(h, site))
+    })
+}
+
 pub fn video_flags(url: &str) -> Vec<&'static str> {
     let Ok(url) = net::parse_url(url) else {
         return vec![];
     };
     let h = url.host_str().unwrap_or("");
+    if instagram(url.as_str()) {
+        return vec![
+            "-f", "best[ext=mp4][vcodec^=avc1]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best/bestvideo",
+            "--merge-output-format", "mp4",
+        ];
+    }
     if [
         "x.com",
         "twitter.com",
-        "instagram.com",
         "facebook.com",
         "tiktok.com",
         "douyin.com",

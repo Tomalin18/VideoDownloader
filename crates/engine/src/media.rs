@@ -272,6 +272,26 @@ impl Media {
         ok
     }
 
+    /// Prepare an incompatible Instagram download inside its private job
+    /// directory before the original file can be exposed to native players.
+    pub fn prepare_mp4(&self, path: &Path, source: &Probe, cancel: impl Fn() -> bool) -> Option<String> {
+        let target = path.with_extension("mp4");
+        if target != path && target.exists() { return None; }
+        let name = target.file_name()?.to_str()?.to_owned();
+        let tmp = path.with_file_name(format!(".compat-{}.mp4", video_core::devices::token(8)));
+        let mut command = media_command(&self.ffmpeg()?);
+        command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-n", "-protocol_whitelist", "file", "-i"])
+            .arg(path).args(["-map", "0:V:0", "-map", "0:a:0?", "-sn"])
+            .args(Variant::Compat.arguments()).arg(&tmp);
+        lower_priority(&mut command);
+        let valid = run_until(&mut command, Duration::from_secs(3600), cancel).is_some()
+            && self.probe(&tmp).is_some_and(|p| p.web_friendly && p.has_video
+                && (!source.has_audio || p.has_audio) && !p.incomplete(source.duration, false));
+        if valid && fs::rename(&tmp, &target).is_ok() { return Some(name); }
+        let _ = fs::remove_file(tmp);
+        None
+    }
+
     /// Cached JPEG poster frame, generated on first request.
     pub fn thumbnail(&self, path: &Path) -> Option<PathBuf> {
         let target = self.dir.join(format!("{}.jpg", Self::key(path)?));
@@ -316,6 +336,10 @@ fn media_command(program: &Path) -> Command {
 
 /// Runs to completion within `limit`, returning stdout on success; killed otherwise.
 pub(crate) fn run_for(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
+    run_until(command, limit, || false)
+}
+
+fn run_until(command: &mut Command, limit: Duration, cancel: impl Fn() -> bool) -> Option<Vec<u8>> {
     use std::io::Read;
     #[cfg(windows)]
     {
@@ -333,7 +357,7 @@ pub(crate) fn run_for(command: &mut Command, limit: Duration) -> Option<Vec<u8>>
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) if !cancel() && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();

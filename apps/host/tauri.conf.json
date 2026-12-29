@@ -32,6 +32,7 @@
       "signingIdentity": "-"
     },
     "resources": {
+      "../../mytube-player.js": "mytube-player.js",
       "../../detect-video.py": "detect-video.py"
     }
   }

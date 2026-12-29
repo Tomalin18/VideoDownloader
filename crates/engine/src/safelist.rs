@@ -70,6 +70,9 @@ fn strip_prefix(t: &str) -> &str {
 
 /// Maps a prefix-stripped body to its canonical message, or `None`.
 fn canonical(body: &str) -> Option<String> {
+    if body == "瀏覽器遇到網站驗證頁面。" {
+        return Some("Browser: verification required".into());
+    }
     if let Some(code) = http_code(body) {
         return Some(http_message(code));
     }

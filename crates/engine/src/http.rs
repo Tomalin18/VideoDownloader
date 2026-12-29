@@ -473,10 +473,10 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
             parsed.iter().filter(|url| !feeds::known(&db, url, folder, kind)).cloned().collect()
         };
         rejected = check_links(&engine, fresh, kind == "audio").await;
-        parsed.retain(|url| !rejected.iter().any(|(bad, _)| bad == url));
+        parsed.retain(|url| !rejected.iter().any(|(bad, _, _)| bad == url));
     }
-    let refused: Vec<Value> = rejected.iter().map(|(url, code)| json!({ "url": url.as_str(), "error": code })).collect();
-    if let (true, Some((_, code))) = (parsed.is_empty(), rejected.first()) {
+    let refused: Vec<Value> = rejected.iter().map(|(url, code, stage)| json!({ "url": url.as_str(), "error": code, "stage": stage })).collect();
+    if let (true, Some((_, code, _))) = (parsed.is_empty(), rejected.first()) {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": code, "rejected": refused }))).into_response();
     }
     let mut db = engine.db.lock().unwrap();
@@ -503,12 +503,10 @@ async fn add_jobs(State(engine): State<Shared>, Payload(payload): Payload) -> Re
     (StatusCode::CREATED, Json(json!({ "ok": true, "kind": kind, "added": added, "skipped": parsed.len() - added, "rejected": refused }))).into_response()
 }
 
-/// Links that are certain to fail, with the reason. A few run at once; whatever is
-/// undecided when the time is up is let through and handled by the download queue.
-async fn check_links(engine: &Shared, urls: Vec<url::Url>, audio: bool) -> Vec<(url::Url, &'static str)> {
+/// Report definite failures with the stage that refused the link.
+async fn check_links(engine: &Shared, urls: Vec<url::Url>, audio: bool) -> Vec<(url::Url, &'static str, &'static str)> {
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
-    const LIMIT: Duration = Duration::from_secs(25);
-    let deadline = tokio::time::Instant::now() + LIMIT;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     let mut tasks = tokio::task::JoinSet::new();
     for url in urls {
         let engine = engine.clone();
@@ -518,7 +516,9 @@ async fn check_links(engine: &Shared, urls: Vec<url::Url>, audio: bool) -> Vec<(
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let policy = Arc::new(crate::proxy::Policy::production());
-                crate::download::check(&engine.tools, url.as_str(), audio, policy, left, &engine.stopping).map(|code| (url, code))
+                let mut stage = "extractor";
+                crate::download::check_with_stage(&engine.tools, url.as_str(), audio, policy, left, &engine.stopping, &mut stage)
+                    .map(|code| (url, code, stage))
             }).await.ok()?
         });
     }
@@ -780,6 +780,14 @@ async fn stream(State(engine): State<Shared>, Extension(context): Extension<Cont
             return media(engine, device_id(&context), source, mime, false, &headers).await;
         }
         return error(StatusCode::NOT_FOUND, "missing");
+    }
+    // Older clients infer playability from the MP4 extension alone. A cached
+    // compatibility track means the actual codec needs conversion (e.g. VP9).
+    // Keep explicit quality requests and /files original downloads unchanged.
+    if query.q.is_none() && files::audio_type(&source).is_none() {
+        if let Some(path) = engine.media.variant_path(&source, Variant::Compat).filter(|p| p.is_file()) {
+            return media(engine, device_id(&context), path, "video/mp4", false, &headers).await;
+        }
     }
     match files::media_type(&source) {
         Some(mime) => media(engine, device_id(&context), source, mime, false, &headers).await,

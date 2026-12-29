@@ -603,13 +603,10 @@ fn main() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             // Optional browser-detection fallback shipped beside the app (or in this repository).
-            let detector = [
-                app.path().resource_dir().ok().map(|dir| dir.join("detect-video.py")),
-                Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../detect-video.py")),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|path| path.is_file());
+            let bundled = app.path().resource_dir().ok().map(|dir| dir.join("detect-video.py"));
+            let source = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../detect-video.py"));
+            let paths = if cfg!(debug_assertions) { [source, bundled] } else { [bundled, source] };
+            let detector = paths.into_iter().flatten().find(|path| path.is_file());
             let engine = Supervisor::start(state.clone(), saved.clone(), detector);
             app.manage(Host { state, config: Mutex::new(saved.clone()), engine, tunnel: Mutex::new(None) });
             app.state::<Host>().sync_tunnel();

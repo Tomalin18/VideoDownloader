@@ -2,12 +2,11 @@
 
 核對於 2026-12-29。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
-## 未發布 · feat/site-login
+## 未發布 · dev
 
-- 目標是支援範圍追上 MyTube。一般網站共用 yt-dlp，Twitch、Bilibili 已可解析，缺口是登入狀態，由 crates/engine/src/login.rs 補上，設定在網頁「裝置管理」。
-- 隔離引擎以假 cookie 驗證匯入、權限、單站副本、清除及公開影片下載。真實帳號、Windows 與畫面未驗證。
-- MissAV 系列在 MyTube 靠隱藏自動化特徵通過封鎖，不納入，依 PRD 不做盜版內容與繞過保護。
-- 待辦：以真實帳號驗收 Vimeo、Facebook，合併 dev、main 及發布。
+- 已整合網站登入、Instagram 影像軌驗證與相容轉檔、預設相容串流、123AV／JavXX／NJAVTV 解析和瀏覽器分享。未納入 MissAV 專用流程。main 仍為 0.8.4 正式線。
+- 本機 Rust 175 項通過，另跑預設略過的代理效能測試通過。Web 3 項、規則、網址分流與清單排序檢查通過。前次網站登入使用假 cookie，仍待真實帳號、Windows 及裝置畫面驗收。
+- 本機 Mac 沿用個人測試版 0.8.4+private.819fe8b，與 dev 不同。未重新部署或發版。上次更新備份在 ~/Library/Application Support/VideoDownloader.backup-20261229-205758-adb4ec9。
 
 ## 0.8.4 已發布 · main、dev
 

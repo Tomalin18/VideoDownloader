@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "__MSG_name__",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "default_locale": "zh_TW",
   "description": "__MSG_description__",
-  "permissions": ["activeTab", "storage", "contextMenus"],
+  "permissions": ["activeTab", "scripting", "storage", "contextMenus"],
   "action": { "default_popup": "popup.html", "default_title": "__MSG_name__" },
   "background": { "service_worker": "background.js", "type": "module" },
   "options_ui": { "page": "options.html", "open_in_tab": false }

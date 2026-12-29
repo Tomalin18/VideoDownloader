@@ -12,7 +12,9 @@ fn detector() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let beside = exe.parent()?.join("detect-video.py");
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../detect-video.py");
-    [beside, repository].into_iter().find(|p| p.is_file())
+    // Debug builds can share a target directory with an older host bundle.
+    let paths = if cfg!(debug_assertions) { [repository, beside] } else { [beside, repository] };
+    paths.into_iter().find(|p| p.is_file())
 }
 
 fn serve() -> ExitCode {

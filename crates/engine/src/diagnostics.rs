@@ -290,8 +290,8 @@ impl Patterns {
             // DRM as a whole word only: a video id like "drmABCvideo" is not DRM.
             drm: re(r"\bdrm\b|加密媒體|protected by"),
             disk_full: re(r"no space left on device|disk (?:is )?full|insufficient (?:disk )?space|磁碟空間|空間不足"),
-            // Fixed text printed by detect-video.py.
-            blocked: re(r"瀏覽器無法開啟影片頁面（http (?:401|403|429|451)）"),
+            // Explicit browser or extractor challenge. A bare 403 remains retryable.
+            blocked: re(r"http error 403 caused by cloudflare anti-bot challenge|瀏覽器遇到網站驗證頁面|瀏覽器無法開啟影片頁面（http (?:401|403|429|451)）"),
             // Sign-in / age / region / members-only: always a permanent block.
             login: re(r"sign in to (?:confirm|view)|log ?in to (?:access|view|watch|confirm)|please log ?in|confirm your age|age[- ]restrict|age verification|requires? (?:a )?(?:login|sign.?in|authentication|purchase)|login required|only works when logged.?in|members?-only|join this channel|private video|this video is private|not available in your (?:country|region|location)|not available from your location|available in your (?:country|region|location)|not made this video available|blocked it in your country|geo.?(?:block|restrict)|available to this channel's members"),
             // Gone / taken down / terminated.

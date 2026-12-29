@@ -332,6 +332,41 @@ fn sign_in(args: &mut Vec<OsString>, session: Option<&crate::login::Session>) {
     }
 }
 
+// Route these page links straight to the player resolver.
+fn player_origin(url: &str) -> Option<&'static str> {
+    let parsed = crate::net::parse_url(url).ok()?;
+    let host = parsed.host_str()?;
+    ["123av.com",
+     "123av.ai", "123av.ws", "javxx.com", "njavtv.com"].into_iter()
+        .find(|site| host == *site || host.strip_suffix(site).is_some_and(|p| p.ends_with('.')))
+}
+
+fn detector_args(path: PathBuf, url: &str, proxy: &str, player: bool) -> Vec<OsString> {
+    let mut args = vec![path.into_os_string(), url.into(), proxy.into()];
+    if player { args.push("--mytube".into()); }
+    args
+}
+
+// 123AV embeds a separate player. Accept only a bare public hostname
+// observed by the detector, never a raw header or an arbitrary URL.
+fn player_source<'a>(line: &'a str, site: Option<&'a str>) -> Option<(&'a str, Option<&'a str>)> {
+    if matches!(site, Some("123av.com" | "123av.ai" | "123av.ws")) {
+        let (media, host) = line.split_once('\t')?;
+        if host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
+            return None;
+        }
+        let origin = crate::net::safe_media_url(&format!("https://{host}/"))?;
+        if origin.host_str() != Some(host) { return None; }
+        return Some((media, Some(host)));
+    }
+    Some((line.trim(), site))
+}
+
+fn player_headers(args: &mut Vec<OsString>, site: &str) {
+    args.splice(0..0, ["--referer".into(), format!("https://{site}/").into(),
+        "--concurrent-fragments".into(), "4".into()]);
+}
+
 fn needs_browser(line: &str) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
@@ -373,28 +408,45 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     };
     let proxy_url = proxy.url();
     let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
-    let _ = std::fs::write(&marker, b"");
-    let mut args = download_argv(directory, &named(name, NAME_SUFFIX), audio, sponsorblock, Some(&marker), &proxy_url, url);
-    let session = crate::login::session(tools.logins.as_deref(), url);
-    sign_in(&mut args, session.as_ref());
-    let mut browser_needed = false;
-    let (success, _) = step(tools, &ytdlp, &args, control, true, diag, &mut |line| {
-        browser_needed |= needs_browser(line);
-        on_line(line);
-    });
-    let started = std::fs::metadata(&marker).map(|m| m.len() > 0).unwrap_or(false);
-    let _ = std::fs::remove_file(&marker);
-    if success || started || !browser_needed {
-        return success;
+    let player = player_origin(url).filter(|_| tools.detector.is_some());
+    if player.is_none() {
+        let _ = std::fs::write(&marker, b"");
+        let mut args = download_argv(directory, &named(name, NAME_SUFFIX), audio, sponsorblock, Some(&marker), &proxy_url, url);
+        let session = crate::login::session(tools.logins.as_deref(), url);
+        sign_in(&mut args, session.as_ref());
+        let mut browser_needed = false;
+        let (success, _) = step(tools, &ytdlp, &args, control, true, diag, &mut |line| {
+            browser_needed |= needs_browser(line);
+            on_line(line);
+        });
+        let started = std::fs::metadata(&marker).map(|m| m.len() > 0).unwrap_or(false);
+        let _ = std::fs::remove_file(&marker);
+        if success || started || !browser_needed {
+            return success;
+        }
     }
     let Some(detector) = tools.detector.clone() else {
         return false;
     };
     on_line("改用 Playwright 偵測影片來源。");
-    let (found, stdout) = step(tools, &tools.python, &[detector.into_os_string(), url.into(), proxy_url.as_str().into()], control, false, diag, on_line);
+    let mut verification = false;
+    let mut loaded = false;
+    let (found, stdout) = step(tools, &tools.python, &detector_args(detector, url, &proxy_url, player.is_some()), control, false, diag, &mut |line| {
+        match line {
+            "PLAYER_STAGE verification" => verification = true,
+            "PLAYER_STAGE player" => loaded = true,
+            _ => on_line(line),
+        }
+    });
+    if player.is_some() {
+        diag.fixed("  Stage: page");
+        if verification { diag.fixed("  Stage: verification"); }
+        if loaded { diag.fixed("  Stage: player"); }
+        if found { diag.fixed("  Stage: stream"); }
+    }
     if !found { return false; }
     for media in stdout.iter().take(3) {
-        let media = media.trim();
+        let Some((media, referer)) = player_source(media, player) else { continue };
         if control.canceled() { return false; }
         if crate::net::safe_media_url(media).is_none() {
             diag.fixed("  偵測到的來源不是公開網址");
@@ -402,7 +454,11 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
         }
         let digest = hex::encode(Sha256::digest(format!("{url}\n{media}")));
         let template = named(name, &format!("[browser-{}].%(ext)s", &digest[..16]));
-        let args = download_argv(directory, &template, audio, false, Some(&marker), &proxy_url, media);
+        let mut args = download_argv(directory, &template, audio, false, Some(&marker), &proxy_url, media);
+        if let Some(host) = referer { player_headers(&mut args, host); }
+        if !audio && crate::source::instagram(url) {
+            args.splice(0..0, ["-f".into(), "bestvideo+bestaudio/best/bestvideo".into()]);
+        }
         let ok = step(tools, &ytdlp, &args, control, true, diag, on_line).0;
         let started = marker.exists();
         let _ = std::fs::remove_file(&marker);
@@ -418,6 +474,11 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
 /// includes everything inconclusive (temporary errors, missing tools, `limit` ran
 /// out), so a slow or flaky check never blocks a video that might download.
 pub fn check(tools: &Tools, url: &str, audio: bool, proxy_policy: Arc<crate::proxy::Policy>, limit: Duration, stopping: &AtomicBool) -> Option<&'static str> {
+    check_with_stage(tools, url, audio, proxy_policy, limit, stopping, &mut "extractor")
+}
+
+pub(crate) fn check_with_stage(tools: &Tools, url: &str, audio: bool, proxy_policy: Arc<crate::proxy::Policy>,
+    limit: Duration, stopping: &AtomicBool, stage: &mut &'static str) -> Option<&'static str> {
     let ytdlp = tools.ytdlp().filter(|_| tools.missing().is_none())?;
     if tool_version(&ytdlp).is_some_and(|v| ytdlp_below_min(&v)) {
         return None;
@@ -432,9 +493,13 @@ pub fn check(tools: &Tools, url: &str, audio: bool, proxy_policy: Arc<crate::pro
     if !audio {
         args.extend(crate::source::video_flags(url).into_iter().map(OsString::from));
     }
-    args.extend(["--", url].map(OsString::from));
-    let session = crate::login::session(tools.logins.as_deref(), url);
-    sign_in(&mut args, session.as_ref());
+    let player = player_origin(url).filter(|_| tools.detector.is_some());
+    // Never pass page cookies to a playlist on another host.
+    let session = if player.is_none() { crate::login::session(tools.logins.as_deref(), url) } else { None };
+    if player.is_none() {
+        args.extend(["--", url].map(OsString::from));
+        sign_in(&mut args, session.as_ref());
+    }
 
     let control = Control::default();
     let finished = AtomicBool::new(false);
@@ -451,20 +516,43 @@ pub fn check(tools: &Tools, url: &str, audio: bool, proxy_policy: Arc<crate::pro
         });
         let mut diag = Diagnostics::new();
         let mut log = crate::diagnostics::ErrorLog::new(12);
-        let mut browser_needed = false;
-        let (mut ok, _) = step(tools, &ytdlp, &args, &control, true, &mut diag, &mut |line| {
+        let mut browser_needed = player.is_some();
+        let mut ok = player.is_none() && step(tools, &ytdlp, &args, &control, true, &mut diag, &mut |line| {
             browser_needed |= needs_browser(line);
             log.push(line.chars().take(500).collect());
-        });
+        }).0;
         if let Some(detector) = tools.detector.clone().filter(|_| !ok && browser_needed) {
-            let (found, media) = step(tools, &tools.python, &[detector.into_os_string(), url.into(), proxy_url.as_str().into()], &control, false, &mut diag,
-                &mut |line| log.push(line.chars().take(500).collect()));
+            *stage = "page";
+            let (found, media) = step(tools, &tools.python, &detector_args(detector, url, &proxy_url, player.is_some()), &control, false, &mut diag,
+                &mut |line| match line {
+                    "PLAYER_STAGE verification" => *stage = "verification",
+                    "瀏覽器遇到網站驗證頁面。" => {
+                        *stage = "verification";
+                        log.push(line.to_owned());
+                    }
+                    "PLAYER_STAGE player" => *stage = "player",
+                    _ => log.push(line.chars().take(500).collect()),
+                });
             ok = found && !media.is_empty();
+            if let Some(site) = player.filter(|_| ok) {
+                *stage = "stream";
+                // A playlist in the player may still be unavailable to yt-dlp.
+                // Probe the same candidates and headers as the real download.
+                ok = media.iter().take(3).any(|link| {
+                    if control.canceled() { return false; }
+                    let Some((link, Some(host))) = player_source(link, Some(site)) else { return false };
+                    if crate::net::safe_media_url(link).is_none() { return false; }
+                    let mut args = args.clone();
+                    player_headers(&mut args, host);
+                    args.extend(["--", link].map(OsString::from));
+                    let success = step(tools, &ytdlp, &args, &control, true, &mut diag,
+                        &mut |line| log.push(line.chars().take(500).collect())).0;
+                    success
+                });
+            }
         }
         finished.store(true, Ordering::SeqCst);
-        if ok || control.canceled() {
-            return None;
-        }
+        if ok || control.canceled() { return None; }
         let failure = crate::diagnostics::classify(&log.lines());
         (!failure.retryable).then_some(failure.code)
     })
