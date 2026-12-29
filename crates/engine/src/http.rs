@@ -75,6 +75,8 @@ pub fn router(engine: Shared) -> Router {
         .route("/thumb/{job_id}/{position}", get(thumbnail))
         .route("/api/progress", post(save_progress))
         .route("/api/settings", get(get_settings).post(set_settings))
+        .route("/api/logins", get(list_logins).post(import_login))
+        .route("/api/logins/remove", post(remove_login))
         .route("/api/chapters/{job_id}/{position}", get(list_chapters))
         .route("/api/bookmarks/{job_id}/{position}", get(list_bookmarks).post(add_bookmark))
         .route("/api/bookmark/{bookmark_id}/{action}", post(change_bookmark))
@@ -869,6 +871,54 @@ async fn set_settings(State(engine): State<Shared>, Extension(context): Extensio
     );
     Json(json!({ "ok": true, "sponsorblock": enabled })).into_response()
 }
+
+/// Sites this computer has a sign-in for (owner only). Cookies are never returned.
+async fn list_logins(State(engine): State<Shared>, Extension(context): Extension<Context>) -> Response {
+    if let Err(response) = owner(&context) {
+        return response;
+    }
+    logins(&engine, Ok(()))
+}
+
+fn login_dir(engine: &Engine) -> &std::path::Path {
+    engine.tools.logins.as_deref().expect("the engine always has a state folder")
+}
+
+fn logins(engine: &Engine, changed: Result<(), &'static str>) -> Response {
+    match changed {
+        Ok(()) => Json(json!({ "sites": crate::login::sites(login_dir(engine)) })).into_response(),
+        Err(code @ "state_unwritable") => error(StatusCode::INTERNAL_SERVER_ERROR, code),
+        Err(code) => error(StatusCode::BAD_REQUEST, code),
+    }
+}
+
+/// Imports a `cookies.txt` (owner only): `{"cookies": "<file text>"}`.
+async fn import_login(State(engine): State<Shared>, Extension(context): Extension<Context>, request: Request) -> Response {
+    if let Err(response) = owner(&context) {
+        return response;
+    }
+    // JSON escapes tabs and line breaks, so the body is somewhat larger than the file.
+    let Ok(body) = axum::body::to_bytes(request.into_body(), 2 * crate::login::MAX_BYTES).await else {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "login_file_sites");
+    };
+    let value: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let text = value["cookies"].as_str().unwrap_or("");
+    if text.len() > crate::login::MAX_BYTES {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "login_file_sites");
+    }
+    let _one_at_a_time = LOGINS.lock().unwrap();
+    logins(&engine, crate::login::import(login_dir(&engine), text))
+}
+
+async fn remove_login(State(engine): State<Shared>, Extension(context): Extension<Context>, Payload(payload): Payload) -> Response {
+    if let Err(response) = owner(&context) {
+        return response;
+    }
+    let _one_at_a_time = LOGINS.lock().unwrap();
+    logins(&engine, crate::login::remove(login_dir(&engine), payload["site"].as_str().unwrap_or("")))
+}
+
+static LOGINS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Chapters of one finished file (native chapters and any skippable segments),
 /// earliest first. `kind` is "chapter" or "skip"; a skip chapter has no title.

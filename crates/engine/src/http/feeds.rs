@@ -124,6 +124,10 @@ fn discover(engine: &Engine, url: &Url, page: usize, limit: usize) -> Option<(Ve
     let mut cmd = Command::new(program);
     crate::proxy::scrub_proxy_env(&mut cmd);
     let range = format!("{}:{}", page * PAGE + 1, page * PAGE + limit + 1);
+    let session = crate::login::session(engine.tools.logins.as_deref(), url.as_str());
+    if let Some(session) = &session {
+        cmd.arg("--cookies").arg(session.path());
+    }
     cmd.env("PATH", &engine.tools.path).args([
         "--ignore-config",
         "--proxy",

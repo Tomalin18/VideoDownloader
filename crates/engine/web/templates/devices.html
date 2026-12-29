@@ -28,6 +28,14 @@
       <div class="section-head"><h2>{{ t.paired_devices }}</h2></div>
       <ol id="paired-devices"></ol>
     </section>
+    <section>
+      <div class="section-head"><h2>{{ t.site_logins }}</h2><button id="add-login" type="button" disabled>{{ t.login_import }}</button></div>
+      <p>{{ t.login_hint }}</p>
+      <p class="hint">{{ t.login_warning }}</p>
+      <input id="login-file" type="file" accept=".txt,text/plain" aria-label="{{ t.login_import }}" hidden>
+      <p id="login-feedback" role="status"></p>
+      <ol id="site-logins"></ol>
+    </section>
   </main>
   <dialog id="pairing-dialog" aria-labelledby="pairing-title">
     <div class="pairing-content">

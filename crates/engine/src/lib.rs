@@ -9,6 +9,7 @@ pub mod safelist;
 pub mod files;
 mod http;
 pub mod lan;
+mod login;
 mod manage;
 pub mod media;
 mod net;
@@ -457,6 +458,7 @@ impl Engine {
         };
         setup().map_err(|_| engine_error("state_unwritable"))?;
         let library = adopt_library(&db, &settings.state, library);
+        login::clean(&settings.state);
         let tools = Tools::detect(settings.detector.clone(), Some(&settings.state));
         let media = Media::searching(tools.path.clone(), &settings.state);
         let managed = tools::Manager::new(&settings.state, tools.path.clone());
@@ -1532,6 +1534,7 @@ mod tests {
                 python: PathBuf::from("python3"),
                 detector: None,
                 path: std::env::join_paths(&dirs).unwrap(),
+                logins: Some(state.clone()),
             };
             engine.retry_delays = vec![Duration::from_millis(1); 3];
             Fixture { engine: Arc::new(engine), counter, state, library }

@@ -25,6 +25,8 @@ pub struct Tools {
     pub python: PathBuf,
     pub detector: Option<PathBuf>,
     pub path: OsString,
+    /// Folder holding the owner's site sign-ins (see [`crate::login`]).
+    pub logins: Option<PathBuf>,
 }
 
 pub(crate) fn search(path: &OsString, name: &str) -> Option<PathBuf> {
@@ -51,7 +53,7 @@ impl Tools {
             .or_else(|| search(&path, if cfg!(windows) { "python" } else { "python3" }))
             .unwrap_or_else(|| PathBuf::from("python3"));
         let detector = std::env::var_os("VIDEO_DETECTOR").map(PathBuf::from).or(detector).filter(|p| p.is_file());
-        Self { ytdlp, python, detector, path }
+        Self { ytdlp, python, detector, path, logins: state.map(Path::to_path_buf) }
     }
 
     /// Locates a helper program (e.g. ffmpeg) on the tool search path.
@@ -323,6 +325,13 @@ fn download_argv(directory: &Path, template: &str, audio: bool, sponsorblock: bo
     args
 }
 
+/// Adds the site's sign-in in front of the other options.
+fn sign_in(args: &mut Vec<OsString>, session: Option<&crate::login::Session>) {
+    if let Some(session) = session {
+        args.splice(0..0, ["--cookies".into(), session.path().as_os_str().to_owned()]);
+    }
+}
+
 fn needs_browser(line: &str) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
     let pattern = PATTERN.get_or_init(|| {
@@ -365,7 +374,9 @@ pub fn download(tools: &Tools, url: &str, name: Option<&str>, directory: &Path, 
     let proxy_url = proxy.url();
     let marker = std::env::temp_dir().join(format!("video-before-{}", video_core::devices::token(8)));
     let _ = std::fs::write(&marker, b"");
-    let args = download_argv(directory, &named(name, NAME_SUFFIX), audio, sponsorblock, Some(&marker), &proxy_url, url);
+    let mut args = download_argv(directory, &named(name, NAME_SUFFIX), audio, sponsorblock, Some(&marker), &proxy_url, url);
+    let session = crate::login::session(tools.logins.as_deref(), url);
+    sign_in(&mut args, session.as_ref());
     let mut browser_needed = false;
     let (success, _) = step(tools, &ytdlp, &args, control, true, diag, &mut |line| {
         browser_needed |= needs_browser(line);
@@ -422,6 +433,8 @@ pub fn check(tools: &Tools, url: &str, audio: bool, proxy_policy: Arc<crate::pro
         args.extend(crate::source::video_flags(url).into_iter().map(OsString::from));
     }
     args.extend(["--", url].map(OsString::from));
+    let session = crate::login::session(tools.logins.as_deref(), url);
+    sign_in(&mut args, session.as_ref());
 
     let control = Control::default();
     let finished = AtomicBool::new(false);

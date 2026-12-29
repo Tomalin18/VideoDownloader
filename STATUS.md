@@ -2,6 +2,13 @@
 
 核對於 2026-12-29。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
+## 未發布 · feat/site-login
+
+- 目標是支援範圍追上 MyTube。一般網站共用 yt-dlp，Twitch、Bilibili 已可解析，缺口是登入狀態，由 crates/engine/src/login.rs 補上，設定在網頁「裝置管理」。
+- 隔離引擎以假 cookie 驗證匯入、權限、單站副本、清除及公開影片下載。真實帳號、Windows 與畫面未驗證。
+- MissAV 系列在 MyTube 靠隱藏自動化特徵通過封鎖，不納入，依 PRD 不做盜版內容與繞過保護。
+- 待辦：以真實帳號驗收 Vimeo、Facebook，合併 dev、main 及發布。
+
 ## 0.8.4 已發布 · main、dev
 
 - [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.4) 標籤為 510011c。POST /api/jobs 帶 check 時先判定能否下載，確定失敗不建立工作，舊版 App 不帶 check，行為不變。

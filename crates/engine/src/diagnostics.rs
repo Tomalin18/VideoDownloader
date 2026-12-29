@@ -519,7 +519,7 @@ const ALLOWED_FLAGS: &[&str] = &[
     "--newline", "--progress-delta", "--no-simulate", "--progress", "--print",
     "--progress-template", "--print-to-file", "--output", "--paths", "--",
     "-f", "--format", "-x", "--extract-audio", "--audio-format", "--audio-quality",
-    "--merge-output-format", "--restrict-filenames", "-v", "-y", "-i", "-o",
+    "--cookies", "--merge-output-format", "--restrict-filenames", "-v", "-y", "-i", "-o",
 ];
 
 fn is_zero_width(c: char) -> bool {

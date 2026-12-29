@@ -159,10 +159,48 @@ document.querySelector("#revoke-form").addEventListener("submit", async event =>
     button.disabled = false;
   }
 });
+const addLogin = document.querySelector("#add-login");
+const loginFile = document.querySelector("#login-file");
+const loginFeedback = document.querySelector("#login-feedback");
+function showLogins({sites}) {
+  addLogin.disabled = false;
+  document.querySelector("#site-logins").replaceChildren(...sites.map(site => {
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "danger";
+    remove.textContent = deviceLabels.login_remove;
+    remove.addEventListener("click", () => changeLogin("/api/logins/remove", {site}, "login_removed"));
+    return deviceRow(site, deviceLabels.login_saved, [remove]);
+  }));
+}
+async function changeLogin(path, body, done) {
+  addLogin.disabled = true;
+  try {
+    showLogins(await deviceApi(path, body));
+    loginFeedback.textContent = done ? deviceLabels[done] : "";
+  } catch (error) {
+    loginFeedback.textContent = deviceLabels[error.message] ?? deviceLabels.connection;
+  } finally {
+    addLogin.disabled = false;
+  }
+}
+addLogin.addEventListener("click", () => loginFile.click());
+loginFile.addEventListener("change", async () => {
+  const [file] = loginFile.files;
+  loginFile.value = "";
+  if (!file) return;
+  if (file.size > 512 * 1024) {
+    loginFeedback.textContent = deviceLabels.login_file_sites;
+    return;
+  }
+  await changeLogin("/api/logins", {cookies: await file.text()}, "login_imported");
+});
+
 async function startDevices() {
   try {
     deviceLabels = await deviceApi("/api/labels");
     await refreshDevices();
+    await changeLogin("/api/logins");
     setInterval(refreshDevices, 2000);
     setInterval(updateExpiry, 1000);
   } catch {
