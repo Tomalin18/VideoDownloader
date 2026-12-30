@@ -268,7 +268,7 @@ actor DemoBackend {
 
     func addFolder(_ name: String, category: String) -> String {
         let full = "\(category)/\(name)"
-        if !categories.contains(category) { categories.append(category) }
+        if !category.contains("/") && !categories.contains(category) { categories.append(category) }
         if !folders.contains(full) { folders.append(full) }
         publishFolders()
         return full
@@ -278,24 +278,27 @@ actor DemoBackend {
     /// (manage.rs rename_folder UPDATEs jobs.folder). Refuses a name that already
     /// exists in the same category (host: folder_exists), leaving everything as is.
     func renameFolder(_ folder: String, to name: String) throws {
-        guard let index = folders.firstIndex(of: folder) else { return }
-        let category = folder.components(separatedBy: "/").first ?? folder
+        guard folders.contains(folder), let category = folder.parentFolder else { return }
         let renamed = "\(category)/\(name)"
         if renamed == folder { return }
         if !renamed.caseInsensitiveEquals(folder), folders.contains(where: { $0.caseInsensitiveEquals(renamed) }) {
             throw APIError(code: "folder_exists", status: 409)
         }
-        folders[index] = renamed
+        func updated(_ path: String) -> String {
+            guard path == folder || path.hasPrefix(folder + "/") else { return path }
+            return renamed + String(path.dropFirst(folder.count))
+        }
+        folders = folders.map(updated)
         jobs = jobs.map { job in
-            guard job.folder == folder else { return job }
-            return Self.moved(job, to: renamed)
+            let target = updated(job.folder)
+            return target == job.folder ? job : Self.moved(job, to: target)
         }
         publishFolders()
     }
 
     /// Deletes an empty folder; refuses a non-empty one with the host's error code.
     func deleteFolder(_ folder: String) throws {
-        if jobs.contains(where: { $0.folder == folder }) {
+        if folders.contains(where: { $0.hasPrefix(folder + "/") }) || jobs.contains(where: { $0.folder == folder }) {
             throw APIError(code: "folder_not_empty", status: 409)
         }
         folders.removeAll { $0 == folder }
@@ -315,7 +318,7 @@ actor DemoBackend {
         guard let index = categories.firstIndex(of: category) else { return }
         if name == category { return }
         if !name.caseInsensitiveEquals(category) {
-            let folderTitles = folders.compactMap { $0.components(separatedBy: "/").last }
+            let folderTitles = folders.map(\.relativeFolder)
             if categories.contains(where: { $0.caseInsensitiveEquals(name) })
                 || folderTitles.contains(where: { $0.caseInsensitiveEquals(name) }) {
                 throw APIError(code: "category_exists", status: 409)

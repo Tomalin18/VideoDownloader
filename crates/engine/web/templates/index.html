@@ -70,6 +70,7 @@
         <span class="crumb-sep" aria-hidden="true">/</span>
         <button id="back-category" type="button" hidden></button>
         <h3 id="folder-title" tabindex="-1"></h3>
+        <button id="new-child" class="btn small" type="button" disabled>{{ t.new_child }}</button>
         <button id="edit-folder" class="btn small" type="button" hidden>{{ t.manage_folder }}</button>
       </nav>
       <ul id="folders" class="folders"></ul>
@@ -111,7 +112,7 @@
   <dialog id="folder-dialog" aria-labelledby="folder-dialog-title">
     <form id="create-folder">
       <h2 id="folder-dialog-title">{{ t.new_folder }}</h2>
-      <label for="folder-category">{{ t.category }}</label>
+      <label for="folder-category">{{ t.parent_folder }}</label>
       <select id="folder-category">
         {{ category_options }}
       </select>

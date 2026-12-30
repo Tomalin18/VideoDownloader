@@ -43,7 +43,7 @@ struct VideoTable: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(video.title).font(.body.weight(.medium)).lineLimit(2)
                         if showFolder {
-                            Text(video.folder.leaf).font(.caption).foregroundStyle(Theme.secondary)
+                            Text(video.folder.relativeFolder).font(.caption).foregroundStyle(Theme.secondary)
                         }
                     }
                 }

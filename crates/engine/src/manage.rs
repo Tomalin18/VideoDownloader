@@ -35,6 +35,28 @@ fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Capture cache keys before a directory moves, without following symlinks.
+fn prepared_keys(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut keys = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        if crate::files::is_symlink(&directory) {
+            continue;
+        }
+        for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                if let (Some(key), Ok(relative)) = (Media::key(&real(&entry.path())), entry.path().strip_prefix(root)) {
+                    keys.push((key, relative.to_path_buf()));
+                }
+            }
+        }
+    }
+    keys
+}
+
 impl Engine {
     fn finished_job(&self, db: &Connection, job_id: &str) -> Result<Finished, &'static str> {
         if !self.layout.disk_ready() {
@@ -157,25 +179,28 @@ impl Engine {
             return Err("disk");
         }
         let folder = self.registered(db, folder).ok_or("missing")?;
-        let Some((category, _)) = folder.split_once('/') else { return Err("folder_locked") };
+        let Some((parent, _)) = folder.rsplit_once('/') else { return Err("folder_locked") };
         if folder.eq_ignore_ascii_case(&self.unfiled()) {
             return Err("folder_locked");
         }
         let busy = db
-            .prepare(&format!("SELECT 1 FROM jobs WHERE folder=?1 AND status IN ({WRITING})"))
+            .prepare(&format!("SELECT 1 FROM jobs WHERE (folder=?1 OR instr(folder,?1 || '/')=1) AND status IN ({WRITING})"))
             .and_then(|mut statement| statement.exists(params![folder]))
             .unwrap_or(true);
         if busy {
             return Err("folder_busy");
         }
-        Ok((category.to_string(), folder))
+        Ok((parent.to_string(), folder))
     }
 
     /// Renames a folder on disk and everywhere it is referenced.
     pub(crate) fn rename_folder(&self, folder: &str, name: &str) -> Outcome {
         let db = self.db.lock().unwrap();
-        let (category, folder) = self.changeable(&db, folder)?;
-        let renamed = format!("{category}/{}", name.trim());
+        let (parent, folder) = self.changeable(&db, folder)?;
+        if !valid_title(name.trim()) {
+            return Err("invalid_folder");
+        }
+        let renamed = format!("{parent}/{}", name.trim());
         let target = self.layout.safe_folder(&renamed).ok_or("invalid_folder")?;
         if renamed == folder {
             return Ok(());
@@ -187,25 +212,34 @@ impl Engine {
         if !renamed.eq_ignore_ascii_case(&folder) && target.exists() {
             return Err("folder_exists");
         }
-        // Prepared versions are keyed by path, so note each file's key before the move.
-        let mut keys: Vec<(String, String)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&source) {
-            for entry in entries.flatten() {
-                if let (Some(key), Some(name)) = (Media::key(&real(&entry.path())), entry.file_name().to_str()) {
-                    keys.push((key, name.to_string()));
-                }
-            }
-        }
-        if source.exists() {
+        let keys = prepared_keys(&source);
+        let tx = db.unchecked_transaction().map_err(|_| "rename_failed")?;
+        // Match complete path components, including literal % and _ in titles.
+        tx.execute(
+            "UPDATE folders SET name=?2 || substr(name,length(?1)+1) WHERE name=?1 OR instr(name,?1 || '/')=1",
+            params![folder, renamed],
+        ).map_err(|_| "rename_failed")?;
+        tx.execute(
+            "UPDATE jobs SET folder=?2 || substr(folder,length(?1)+1) WHERE folder=?1 OR instr(folder,?1 || '/')=1",
+            params![folder, renamed],
+        ).map_err(|_| "rename_failed")?;
+        let existed = source.exists();
+        if existed {
             fs::rename(&source, &target).map_err(|_| "rename_failed")?;
         } else {
             fs::create_dir_all(&target).map_err(|_| "rename_failed")?;
         }
-        for (key, name) in keys {
-            self.media.carry(&key, &real(&target.join(name)));
+        if tx.commit().is_err() {
+            if existed {
+                let _ = fs::rename(&target, &source);
+            } else {
+                let _ = fs::remove_dir(&target);
+            }
+            return Err("rename_failed");
         }
-        let _ = db.execute("UPDATE folders SET name=?1 WHERE name=?2", params![renamed, folder]);
-        let _ = db.execute("UPDATE jobs SET folder=?1 WHERE folder=?2", params![renamed, folder]);
+        for (key, relative) in keys {
+            self.media.carry(&key, &real(&target.join(relative)));
+        }
         Ok(())
     }
 
@@ -214,7 +248,8 @@ impl Engine {
         let db = self.db.lock().unwrap();
         let (_, folder) = self.changeable(&db, folder)?;
         let used = db
-            .prepare("SELECT 1 FROM jobs WHERE folder=?1 AND status != 'removing'")
+            .prepare("SELECT 1 FROM jobs WHERE (folder=?1 OR instr(folder,?1 || '/')=1) AND status != 'removing'
+                      UNION ALL SELECT 1 FROM folders WHERE instr(name,?1 || '/')=1")
             .and_then(|mut statement| statement.exists(params![folder]))
             .unwrap_or(true);
         if used {
@@ -243,7 +278,7 @@ impl Engine {
         self.layout.categories().into_iter().find(|c| c.to_lowercase() == category.to_lowercase())
     }
 
-    /// Whether some folder already uses `name` as its title (folder titles can't repeat a category).
+    /// Only first-level folder titles conflict with category names in legacy links.
     pub(crate) fn folder_titled(&self, db: &Connection, name: &str) -> bool {
         let lowered = name.to_lowercase();
         db.prepare("SELECT name FROM folders")
@@ -306,15 +341,7 @@ impl Engine {
         if busy {
             return Err("folder_busy");
         }
-        // Prepared versions are keyed by path, so note each file's key before the move.
-        let mut keys: Vec<(String, PathBuf)> = Vec::new();
-        for folder in fs::read_dir(&source).into_iter().flatten().flatten() {
-            for file in fs::read_dir(folder.path()).into_iter().flatten().flatten() {
-                if let (Some(key), Ok(relative)) = (Media::key(&real(&file.path())), file.path().strip_prefix(&source)) {
-                    keys.push((key, relative.to_path_buf()));
-                }
-            }
-        }
+        let keys = prepared_keys(&source);
         if source.exists() {
             fs::rename(&source, &target).map_err(|_| "rename_failed")?;
         } else {

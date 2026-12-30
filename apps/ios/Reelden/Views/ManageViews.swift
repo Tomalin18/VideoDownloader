@@ -26,7 +26,7 @@ struct FolderPicker: View {
                                 dismiss()
                             } label: {
                                 HStack {
-                                    Label(folder.leaf, systemImage: "folder")
+                                    Label(folder.relativeFolder, systemImage: "folder")
                                     Spacer()
                                     if folder == current {
                                         Image(systemName: "checkmark").foregroundStyle(Theme.accent)
@@ -253,7 +253,7 @@ struct FolderManager: ViewModifier {
     }
 }
 
-/// Rename / delete entries for a folder's context menu (none for the default folder).
+/// Create inside a folder, or manage the folder itself.
 ///
 /// `model` is passed in rather than read from `@Environment`: on macOS a context
 /// menu's content is hosted in a detached NSHostingView that does not carry the
@@ -265,6 +265,10 @@ struct FolderMenuItems: View {
     @Binding var action: FolderAction?
 
     var body: some View {
+        Button { action = .create(category: folder) } label: {
+            Label("folder.new_child", systemImage: "folder.badge.plus")
+        }
+        .disabled(!model.diskReady)
         if model.isEditable(folder) {
             Button { action = .rename(folder: folder) } label: { Label("folder.rename", systemImage: "pencil") }
             Button(role: .destructive) { action = .delete(folder: folder) } label: {

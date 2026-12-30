@@ -265,6 +265,15 @@ final class AppModel {
         folders.filter { $0 == category || $0.hasPrefix(category + "/") }
     }
 
+    func children(of parent: String) -> [String] {
+        folders.filter { $0.parentFolder == parent }
+    }
+
+    func roots(in category: String) -> [String] {
+        // Imported libraries may contain a bare title without a category prefix.
+        folders.filter { $0 == category || $0.parentFolder == category }
+    }
+
     /// Episodes of a folder in natural title order ("第2集" before "第10集").
     func videos(in folder: String) -> [Video] {
         videos.filter { $0.folder == folder }
@@ -392,6 +401,8 @@ final class AppModel {
 }
 
 extension String {
-    /// "アニメ/進撃の巨人" → "進撃の巨人"
+    /// Keep the parent path separate from the title and the category-relative picker label.
+    var parentFolder: String? { lastIndex(of: "/").map { String(self[..<$0]) } }
+    var relativeFolder: String { firstIndex(of: "/").map { String(self[index(after: $0)...]) } ?? self }
     var leaf: String { components(separatedBy: "/").last ?? self }
 }

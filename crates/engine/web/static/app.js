@@ -25,6 +25,7 @@ const folderTitle = document.querySelector("#folder-title");
 const backCategory = document.querySelector("#back-category");
 const saveHost = document.querySelector("#save-host");
 const saveFolder = document.querySelector("#save-folder");
+const newChild = document.querySelector("#new-child");
 const newFolder = document.querySelector("#new-folder");
 const folderDialog = document.querySelector("#folder-dialog");
 const createFolder = document.querySelector("#create-folder");
@@ -99,7 +100,7 @@ function renderHosts() {
 function switchToHost(url) {
   if (submitting || switching) return;
   switching = true;
-  saveHost.disabled = submit.disabled = newFolder.disabled = saveFolder.disabled = true;
+  saveHost.disabled = submit.disabled = newChild.disabled = newFolder.disabled = saveFolder.disabled = true;
   saveFolder.replaceChildren();
   // Never store invitations or send draft URLs as query parameters.
   const draft = new URLSearchParams({download: input.value, audio: audioOnly.checked ? "1" : "0"});
@@ -590,6 +591,10 @@ function folderLabel(path) {
   return path.split("/").at(-1);
 }
 
+function parentFolder(path) {
+  return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : categoryFor(path);
+}
+
 function renderFolders() {
   const byFolder = new Map(latest.folders.map(name => [name, []]));
   const assets = new Set();
@@ -603,31 +608,39 @@ function renderFolders() {
   const selected = byFolder.get(current) ?? byFolder.get(`${defaultCategory()}/${current}`);
   const category = categories.includes(current) || selected ? categoryFor(current) : null;
   folderNav.hidden = !category;
-  folders.hidden = Boolean(selected);
-  library.hidden = !selected;
-  libraryEmpty.hidden = !selected || selected.length > 0;
-  backCategory.hidden = !selected;
-  backCategory.textContent = category ?? "";
-  folderTitle.textContent = selected ? folderLabel(current) : category ?? "";
   const path = selected && (byFolder.has(current) ? current : `${defaultCategory()}/${current}`);
+  const parent = path || category;
+  const children = new Map();
+  for (const name of byFolder.keys()) {
+    const key = parentFolder(name);
+    if (!children.has(key)) children.set(key, []);
+    children.get(key).push(name);
+  }
+  const inside = children.get(parent) ?? [];
+  folders.hidden = Boolean(parent && !inside.length);
+  newChild.dataset.parent = parent ?? "";
+  newChild.textContent = selected ? labels.new_child : labels.new_folder;
+  library.hidden = !selected;
+  libraryEmpty.hidden = !selected || selected.length > 0 || inside.length > 0;
+  backCategory.hidden = !selected;
+  backCategory.dataset.parent = path ? parentFolder(path) : "";
+  backCategory.textContent = backCategory.dataset.parent;
+  folderTitle.textContent = selected ? folderLabel(current) : category ?? "";
   editFolderButton.hidden = selected ? path === unfiledPath() : !category;
   editFolderButton.textContent = selected ? labels.manage_folder : labels.manage_category;
   editFolderButton.dataset.kind = selected ? "folder" : "category";
   editFolderButton.dataset.folder = path || category || "";
-  categoryEmpty.hidden = true;
   if (selected) {
     renderRows(library, selected.sort((a, b) => orderTitles.compare(a.title, b.title)));
-    return;
   }
-  const cards = category
-    ? [...byFolder].filter(([path]) => categoryFor(path) === category).map(([path, jobs]) => [path, jobs.length])
-    : categories.map(name => [name, [...byFolder.keys()].filter(path => categoryFor(path) === name).length]);
-  categoryEmpty.hidden = !category || cards.length > 0;
-  const signature = JSON.stringify([category, cards]);
+  const cards = (parent ? inside : categories).map(name =>
+    [name, byFolder.get(name)?.length ?? 0, children.get(name)?.length ?? 0]);
+  categoryEmpty.hidden = !category || Boolean(selected) || cards.length > 0;
+  const signature = JSON.stringify([parent, cards]);
   if (signature === folderSignature) return;
   folderSignature = signature;
   folders.replaceChildren();
-  for (const [name, total] of cards) {
+  for (const [name, total, nested] of cards) {
     const card = document.createElement("li");
     const button = document.createElement("button");
     button.type = "button";
@@ -645,7 +658,10 @@ function renderFolders() {
     text.className = "folder-label";
     text.textContent = folderLabel(name);
     const count = document.createElement("small");
-    count.textContent = labels[category ? "count" : "folder_count"].replace("{count}", total);
+    count.textContent = [
+      nested || !parent ? labels.folder_count.replace("{count}", nested) : "",
+      parent && (total || !nested) ? labels.count.replace("{count}", total) : "",
+    ].filter(Boolean).join(" · ");
     text.append(count);
     button.append(art, text);
     card.append(button);
@@ -740,7 +756,7 @@ function folderOptions(names) {
   return categoryList().map(category => {
     const group = document.createElement("optgroup");
     group.label = category;
-    group.append(...names.filter(name => categoryFor(name) === category).map(name => new Option(folderLabel(name), name)));
+    group.append(...names.filter(name => categoryFor(name) === category).map(name => new Option(name.slice(name.indexOf("/") + 1), name)));
     return group;
   }).filter(group => group.children.length > 0);
 }
@@ -887,7 +903,7 @@ async function refresh() {
     if (!disk) feedback.textContent = labels.disk;
     else if ([labels.disk, labels.connection].includes(feedback.textContent)) feedback.textContent = "";
     saveFolder.disabled = !disk;
-    newFolder.disabled = !disk;
+    newChild.disabled = newFolder.disabled = !disk;
     const signature = JSON.stringify([names, data.categories]);
     if (signature !== selectionSignature) {
       selectionSignature = signature;
@@ -895,8 +911,9 @@ async function refresh() {
       saveFolder.replaceChildren(...folderOptions(names));
       saveFolder.value = names.includes(previous) ? previous : names.includes(unfiledPath()) ? unfiledPath() : names[0] ?? "";
       const category = folderCategory.value;
-      folderCategory.replaceChildren(...data.categories.map(name => new Option(name, name)));
-      folderCategory.value = data.categories.includes(category) ? category : defaultCategory();
+      folderCategory.replaceChildren(...data.categories.flatMap(root =>
+        [root, ...names.filter(name => name.startsWith(root + "/"))].map(name => new Option(name, name))));
+      folderCategory.value = data.categories.includes(category) || names.includes(category) ? category : defaultCategory();
     }
     submit.disabled = !disk || submitting || !names.includes(saveFolder.value);
     pickEpisodes.disabled = submit.disabled;
@@ -928,7 +945,7 @@ async function refresh() {
     feedback.textContent = labels.connection;
     submit.disabled = true;
     saveFolder.disabled = true;
-    newFolder.disabled = true;
+    newChild.disabled = newFolder.disabled = true;
   }
 }
 
@@ -961,14 +978,16 @@ form.addEventListener("submit", async event => {
 });
 
 document.querySelector("#back-folders").addEventListener("click", () => openFolder(null));
-backCategory.addEventListener("click", () => openFolder(categoryFor(new URL(location.href).searchParams.get("folder"))));
+backCategory.addEventListener("click", () => openFolder(backCategory.dataset.parent));
 window.addEventListener("popstate", () => { if (labels) renderFolders(); });
-newFolder.addEventListener("click", () => {
+newChild.addEventListener("click", () => createInside(newChild.dataset.parent));
+newFolder.addEventListener("click", () => createInside(newChild.dataset.parent || categoryFor(saveFolder.value)));
+function createInside(parent) {
   folderName.value = "";
   folderFeedback.textContent = "";
-  folderCategory.value = categoryFor(new URL(location.href).searchParams.get("folder") ?? saveFolder.value);
+  folderCategory.value = parent;
   folderDialog.showModal();
-});
+}
 document.querySelector("#close-folder").addEventListener("click", () => folderDialog.close());
 createFolder.addEventListener("submit", async event => {
   event.preventDefault();
@@ -1097,7 +1116,7 @@ renameFolder.addEventListener("submit", async event => {
   }[kind];
   if (!await busy(renameFolder, request, folderEditFeedback)) return;
   folderEditDialog.close();
-  showFolder(kind === "folder" ? `${path.split("/")[0]}/${name}` : name);
+  showFolder(kind === "folder" ? `${parentFolder(path)}/${name}` : name);
 });
 deleteFolderButton.addEventListener("click", async () => {
   const {kind, path} = managing;
@@ -1109,7 +1128,7 @@ deleteFolderButton.addEventListener("click", async () => {
     : () => api("/api/categories/delete", {category: path});
   if (await busy(renameFolder, request, folderEditFeedback)) {
     folderEditDialog.close();
-    openFolder(folder ? categoryFor(path) : null);
+    openFolder(folder ? parentFolder(path) : null);
   }
 });
 

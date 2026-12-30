@@ -15,6 +15,16 @@ struct AddRequest: Identifiable {
     var url = ""
 }
 
+private struct FolderNode: Identifiable {
+    let id: String
+    let children: [FolderNode]?
+
+    init(_ path: String, grouped: [String: [String]]) {
+        id = path
+        children = grouped[path]?.map { FolderNode($0, grouped: grouped) }
+    }
+}
+
 struct LibraryWindow: View {
     @Environment(AppModel.self) private var model
     @State private var selection: SidebarItem? = .home
@@ -66,14 +76,14 @@ struct LibraryWindow: View {
             }
             ForEach(model.categories, id: \.self) { category in
                 Section {
-                    ForEach(model.folders(in: category), id: \.self) { folder in
-                        Label(folder.leaf, systemImage: "folder")
-                            .badge(model.videos(in: folder).count)
-                            .tag(SidebarItem.folder(folder))
+                    let grouped = Dictionary(grouping: model.folders(in: category), by: { $0.parentFolder ?? "" })
+                    let roots = model.roots(in: category).map { FolderNode($0, grouped: grouped) }
+                    OutlineGroup(roots, children: \.children) { node in
+                        Label(node.id.leaf, systemImage: "folder")
+                            .badge(model.videos(in: node.id).count)
+                            .tag(SidebarItem.folder(node.id))
                             .contextMenu {
-                                FolderMenuItems(model: model, folder: folder, action: $folderAction)
-                                Divider()
-                                Button("folder.new") { folderAction = .create(category: category) }
+                                FolderMenuItems(model: model, folder: node.id, action: $folderAction)
                             }
                     }
                 } header: {
@@ -126,7 +136,7 @@ struct LibraryWindow: View {
             case .folder(let folder):
                 VideoTable(model: model, videos: model.videos(in: folder), showFolder: false, empty: "library.empty_folder")
                     .navigationTitle(folder.leaf)
-                    .navigationSubtitle(folder.components(separatedBy: "/").first ?? "")
+                    .navigationSubtitle(folder.parentFolder ?? "")
             }
         }
     }
@@ -136,8 +146,8 @@ struct LibraryWindow: View {
         case .addDownload:
             adding = AddRequest()
         case .newFolder:
-            if case .folder(let folder) = selection, let category = folder.components(separatedBy: "/").first {
-                folderAction = .create(category: category)
+            if case .folder(let folder) = selection {
+                folderAction = .create(category: folder)
             } else if !model.unfiledCategory.isEmpty {
                 folderAction = .create(category: model.unfiledCategory)
             }

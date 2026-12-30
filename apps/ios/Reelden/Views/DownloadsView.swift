@@ -176,7 +176,7 @@ struct JobRow: View {
             Text(job.title).font(.subheadline.weight(.medium)).lineLimit(2)
             HStack {
                 Text(statusText).foregroundStyle(job.status == "failed" ? Theme.danger : Theme.secondary)
-                Text(job.folder.leaf).foregroundStyle(Theme.secondary)
+                Text(job.folder.relativeFolder).foregroundStyle(Theme.secondary)
                 Spacer()
                 if !job.isRetrying, let percent = job.progress?.percent { Text("\(percent)%").monospacedDigit() }
             }
