@@ -41,36 +41,28 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
 
-  # Native Mac library app tests, incl. the MenuEnvironmentTests regression guard
-  # for the context-menu `@Environment(AppModel.self)` crash (PR #31). These are
-  # Xcode tests that `cargo test` does not run, so the guard needs its own macOS job.
-  mac-library-tests:
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: xcodegen
-        run: brew install xcodegen
-      - name: Generate the Xcode project
-        run: apps/ios/generate.sh
+      # Reuse the Mac runner. Keep independent checks running after a Rust
+      # failure, without masking that failure or overriding cancellation.
+      - name: verify-helper staleness guard
+        if: runner.os == 'macOS' && !cancelled()
+        timeout-minutes: 15
+        run: sh apps/ios/verify-helper.test.sh
+      - name: Generate the Mac library Xcode project
+        id: mac_project
+        if: runner.os == 'macOS' && !cancelled()
+        run: |
+          brew install xcodegen
+          apps/ios/generate.sh
+      # Includes the MenuEnvironmentTests context-menu regression guard.
       - name: Test the Mac library app (ad hoc signed)
+        if: runner.os == 'macOS' && !cancelled() && steps.mac_project.outcome == 'success'
+        timeout-minutes: 20
         run: |
           xcodebuild test \
             -project apps/ios/Reelden.xcodeproj \
             -scheme ReeldenMac \
             -destination 'platform=macOS' \
             CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES
-
-  # Guards the Mac packaging path against bundling a stale library helper
-  # (apps/ios/verify-helper.sh, wired as beforeBundleCommand in
-  # tauri.mac-helper.conf.json). macOS-only: the test builds a .app with PlistBuddy.
-  packaging-guard:
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - name: verify-helper staleness guard
-        run: sh apps/ios/verify-helper.test.sh
 
   # Web front-end regression tests (plain Node, no bundler). Runs on Linux only
   # to save CI time; the suite is OS-independent. See crates/engine/web/tests.
