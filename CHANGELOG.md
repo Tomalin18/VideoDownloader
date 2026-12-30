@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-30
+
+- Mac、iPhone 和網頁可逐層新增、瀏覽及管理子資料夾，下載和搬移影片可指定完整路徑。Finder 新增的多層資料夾也會同步。
+- [公開版本](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.9.0) · [完整差異](https://github.com/Tomalin18/VideoDownloader/compare/v0.8.5...v0.9.0)
+
 ## 0.8.5 - 2026-12-30
 
 - 修正 Mac 片庫切換分類資料夾或顯示搜尋結果時，影片列表與縮圖可能因缺少片庫模型而閃退。

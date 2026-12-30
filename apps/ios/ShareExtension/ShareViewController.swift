@@ -470,7 +470,7 @@ final class ShareViewController: UIViewController {
 
     private func updateFolderMenu(_ list: Folders) {
         let choose: (String) -> UIAction = { [weak self] name in
-            UIAction(title: name.split(separator: "/").last.map(String.init) ?? name,
+            UIAction(title: name.split(separator: "/", maxSplits: 1).last.map(String.init) ?? name,
                      state: name == self?.folder ? .on : .off) { _ in
                 self?.folder = name
                 self?.updateFolderMenu(list)

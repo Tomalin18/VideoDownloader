@@ -12,10 +12,10 @@ struct LibraryView: View {
             if query.isEmpty {
                 ForEach(model.categories, id: \.self) { category in
                     Section {
-                        if model.folders(in: category).isEmpty {
+                        if model.roots(in: category).isEmpty {
                             Text("category.empty").foregroundStyle(Theme.secondary)
                         }
-                        ForEach(model.folders(in: category), id: \.self) { folder in
+                        ForEach(model.roots(in: category), id: \.self) { folder in
                             NavigationLink(value: folder) { FolderRow(folder: folder) }
                                 .contextMenu { FolderMenuItems(model: model, folder: folder, action: $folderAction) }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -89,6 +89,7 @@ struct FolderRow: View {
 
     var body: some View {
         let videos = model.videos(in: folder)
+        let subfolders = model.children(of: folder).count
         let unwatched = videos.filter { !$0.isFinished && $0.resume == nil }.count
         HStack(spacing: 12) {
             if let first = videos.first {
@@ -99,7 +100,11 @@ struct FolderRow: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(folder.leaf).font(.body.weight(.medium))
-                Text("library.episodes \(videos.count)").font(.caption).foregroundStyle(Theme.secondary)
+                HStack {
+                    if subfolders > 0 { Text("library.subfolders \(subfolders)") }
+                    if !videos.isEmpty || subfolders == 0 { Text("library.episodes \(videos.count)") }
+                }
+                .font(.caption).foregroundStyle(Theme.secondary)
             }
             Spacer()
             if unwatched > 0 {
@@ -123,8 +128,14 @@ struct FolderView: View {
 
     var body: some View {
         let videos = model.videos(in: folder)
+        let children = model.children(of: folder)
         List(selection: $selection) {
-            if videos.isEmpty {
+            ForEach(children, id: \.self) { child in
+                NavigationLink(value: child) { FolderRow(folder: child) }
+                    .selectionDisabled()
+                    .disabled(editMode.isEditing)
+            }
+            if videos.isEmpty && children.isEmpty {
                 Text("library.empty_folder").foregroundStyle(Theme.secondary)
             }
             ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in

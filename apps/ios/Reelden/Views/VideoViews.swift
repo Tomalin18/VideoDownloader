@@ -29,7 +29,7 @@ struct VideoCard: View {
             .clipShape(.rect(cornerRadius: 10))
             .preparingGlow(active: !video.isPlayable, cornerRadius: 10, id: video.id, order: order)
             Text(video.title).font(.subheadline.weight(.medium)).lineLimit(2)
-            Text(video.folder.leaf).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
+            Text(video.folder.relativeFolder).font(.caption).foregroundStyle(Theme.secondary).lineLimit(1)
         }
         .frame(width: width)
         .preparingLabel(!video.isPlayable, title: video.title)
@@ -54,7 +54,7 @@ struct VideoRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(video.title).font(.subheadline.weight(.medium)).lineLimit(2)
                 HStack(spacing: 6) {
-                    if showFolder { Text(video.folder.leaf).foregroundStyle(Theme.secondary) }
+                    if showFolder { Text(video.folder.relativeFolder).foregroundStyle(Theme.secondary) }
                     if video.isFinished {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.accent)
                     } else if !video.isPlayable {

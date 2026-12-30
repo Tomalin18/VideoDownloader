@@ -393,17 +393,26 @@ async fn add_folder(State(engine): State<Shared>, Payload(payload): Payload) -> 
     let (Some(name), Some(category)) = (payload.get("name").and_then(Value::as_str), category.as_str()) else {
         return error(StatusCode::BAD_REQUEST, "invalid_folder");
     };
-    if !engine.layout.categories().iter().any(|c| c == category) {
+    // Older clients send a category. Nested creation sends the full parent path.
+    let db = engine.db.lock().unwrap();
+    if !crate::files::valid_title(name.trim()) {
+        return error(StatusCode::BAD_REQUEST, "invalid_folder");
+    }
+    if !engine.layout.disk_ready() {
+        return error(StatusCode::CONFLICT, "disk");
+    }
+    if category.contains('/') {
+        let registered = db.query_row("SELECT name FROM folders WHERE name=?1", params![category], |r| r.get::<_, String>(0));
+        if registered.as_deref().ok() != Some(category) || !engine.layout.safe_folder(category).is_some_and(|p| p.is_dir()) {
+            return error(StatusCode::BAD_REQUEST, "invalid_folder");
+        }
+    } else if !engine.layout.categories().iter().any(|c| c == category) {
         return error(StatusCode::BAD_REQUEST, "invalid_folder");
     }
     let folder = format!("{category}/{}", name.trim());
     let Some(target) = engine.layout.safe_folder(&folder) else {
         return error(StatusCode::BAD_REQUEST, "invalid_folder");
     };
-    if !engine.layout.disk_ready() {
-        return error(StatusCode::CONFLICT, "disk");
-    }
-    let db = engine.db.lock().unwrap();
     let exists = db.query_row("SELECT 1 FROM folders WHERE name=?1", params![folder], |_| Ok(())).optional().ok().flatten().is_some();
     if exists {
         return error(StatusCode::CONFLICT, "folder_exists");
@@ -414,7 +423,10 @@ async fn add_folder(State(engine): State<Shared>, Payload(payload): Payload) -> 
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return error(StatusCode::CONFLICT, "folder_exists"),
         Err(_) => return error(StatusCode::CONFLICT, "folder_failed"),
     }
-    let _ = db.execute("INSERT INTO folders(name) VALUES(?1)", params![folder]);
+    if db.execute("INSERT INTO folders(name) VALUES(?1)", params![folder]).is_err() {
+        let _ = std::fs::remove_dir(&target);
+        return error(StatusCode::CONFLICT, "folder_failed");
+    }
     (StatusCode::CREATED, Json(json!({ "folder": folder }))).into_response()
 }
 

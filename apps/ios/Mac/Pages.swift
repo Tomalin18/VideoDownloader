@@ -86,7 +86,7 @@ struct Poster: View {
                     .animation(.easeOut(duration: 0.15), value: hovering)
                 Text(video.title).font(.body.weight(.medium)).lineLimit(2)
                 HStack(spacing: 6) {
-                    Text(video.folder.leaf)
+                    Text(video.folder.relativeFolder)
                     WatchState(video: video)
                 }
                 .font(.caption).foregroundStyle(Theme.secondary)
@@ -167,7 +167,7 @@ struct JobLine: View {
                 Text(job.title).font(.body.weight(.medium)).lineLimit(1)
                 HStack(spacing: 8) {
                     Text(status).foregroundStyle(job.status == "failed" ? Theme.danger : Theme.secondary)
-                    Text(job.folder.leaf).foregroundStyle(Theme.secondary)
+                    Text(job.folder.relativeFolder).foregroundStyle(Theme.secondary)
                     if !job.host.isEmpty { Text(job.host).foregroundStyle(Theme.secondary) }
                 }
                 .font(.caption)
@@ -279,7 +279,7 @@ struct AddDownloadView: View {
                 ForEach(model.categories, id: \.self) { category in
                     Section(category) {
                         ForEach(model.folders(in: category), id: \.self) { name in
-                            Text(name.leaf).tag(name)
+                            Text(name.relativeFolder).tag(name)
                         }
                     }
                 }

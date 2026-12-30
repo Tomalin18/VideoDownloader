@@ -87,8 +87,17 @@ pub fn resolve(path: &Path) -> PathBuf {
     }
 }
 
-fn is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false)
+pub(crate) fn is_symlink(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else { return false };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Junctions can redirect a recursive scan just like symbolic links.
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
 }
 
 #[cfg(unix)]
@@ -145,29 +154,36 @@ impl Layout {
         present && writable(&self.disk) && resolve(&self.root).starts_with(resolve(&self.disk))
     }
 
-    /// Validates `category/title` (or a bare title) and returns its folder.
+    /// Check every component, including ancestors of a not-yet-created folder.
     pub fn safe_folder(&self, name: &str) -> Option<PathBuf> {
-        let (category, title, nested) = match name.split_once('/') {
-            Some((category, title)) => (category, title, true),
-            None => (name, name, false),
-        };
         let categories = self.categories();
-        if nested && !categories.iter().any(|c| c == category) {
-            return None;
+        let mut path = self.videos.clone();
+        let relative = if let Some((category, relative)) = name.split_once('/') {
+            if !categories.iter().any(|c| c == category) || !valid_title(category) {
+                return None;
+            }
+            path.push(category);
+            if is_symlink(&path) {
+                return None;
+            }
+            relative
+        } else {
+            if is_symlink(&path) {
+                return None;
+            }
+            name
+        };
+        for (index, part) in relative.split('/').enumerate() {
+            if !valid_title(part) || (index == 0 && categories.iter().any(|c| c.to_lowercase() == part.to_lowercase())) {
+                return None;
+            }
+            let child = path.join(part);
+            if is_symlink(&child) || (child.exists() && (!child.is_dir() || resolve(&child).parent() != Some(resolve(&path).as_path()))) {
+                return None;
+            }
+            path = child;
         }
-        let lowered = title.to_lowercase();
-        if !valid_title(title) || categories.iter().any(|c| c.to_lowercase() == lowered) {
-            return None;
-        }
-        let parent = if nested { self.videos.join(category) } else { self.videos.clone() };
-        let candidate = parent.join(title);
-        if is_symlink(&parent) || is_symlink(&candidate) {
-            return None;
-        }
-        if candidate.exists() && resolve(&candidate).parent() != Some(resolve(&parent).as_path()) {
-            return None;
-        }
-        Some(candidate)
+        Some(path)
     }
 
     /// Legacy imported entry (`library.json`), confined to the videos folder.

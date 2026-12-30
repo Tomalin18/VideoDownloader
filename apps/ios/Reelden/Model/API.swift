@@ -248,7 +248,7 @@ struct API {
         return try JSONDecoder().decode(Diagnostics.self, from: try await send(request("/api/diagnostics/\(jobId)")))
     }
 
-    /// Creates "category/name"; returns the new folder's full name.
+    /// The category field accepts a root category or a full parent path.
     @discardableResult
     func addFolder(_ name: String, category: String) async throws -> String {
         if host.isDemo { return await DemoBackend.shared.addFolder(name, category: category) }

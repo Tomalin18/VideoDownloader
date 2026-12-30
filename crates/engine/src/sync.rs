@@ -85,20 +85,27 @@ impl Engine {
             if !entry.file_type().is_ok_and(|t| t.is_dir()) || !valid_title(&category) {
                 continue;
             }
-            for folder in visible_entries(&entry.path()) {
-                let Some(name) = folder.file_name().to_str().map(str::to_string) else { continue };
-                if !folder.file_type().is_ok_and(|t| t.is_dir()) || !valid_title(&name) {
+            let mut pending = vec![(entry.path(), String::new())];
+            while let Some((directory, relative)) = pending.pop() {
+                if crate::files::is_symlink(&directory) {
                     continue;
                 }
-                let videos = visible_entries(&folder.path())
-                    .into_iter()
-                    .filter_map(|file| {
-                        let name = file.file_name().to_str()?.to_string();
-                        let metadata = file.metadata().ok()?;
-                        (metadata.is_file() && import_kind(&name).is_some()).then_some((name, metadata.len()))
-                    })
-                    .collect();
-                snapshot.folders.push((category.clone(), name, videos));
+                let mut videos = Vec::new();
+                for child in visible_entries(&directory) {
+                    let Some(name) = child.file_name().to_str().map(str::to_owned) else { continue };
+                    let Ok(kind) = child.file_type() else { continue };
+                    if kind.is_dir() && valid_title(&name) {
+                        let path = if relative.is_empty() { name } else { format!("{relative}/{name}") };
+                        pending.push((child.path(), path));
+                    } else if kind.is_file() && !relative.is_empty() && import_kind(&name).is_some() {
+                        if let Ok(metadata) = child.metadata() {
+                            videos.push((name, metadata.len()));
+                        }
+                    }
+                }
+                if !relative.is_empty() {
+                    snapshot.folders.push((category.clone(), relative, videos));
+                }
             }
             snapshot.categories.push(category);
         }
@@ -190,8 +197,13 @@ impl Engine {
         let mut folder_names: HashMap<String, String> = registered.iter().map(|f| (key(f), f.clone())).collect();
         for (category, folder, _) in &snapshot.folders {
             let Some(category) = spelling.get(&key(category)) else { continue };
-            let name = format!("{category}/{folder}");
-            if registered_keys.contains(&key(&name)) || self.layout.safe_folder(&name).is_none() {
+            let name = if let Some((parent, leaf)) = folder.rsplit_once('/') {
+                let Some(parent) = folder_names.get(&key(&format!("{category}/{parent}"))) else { continue };
+                format!("{parent}/{leaf}")
+            } else {
+                format!("{category}/{folder}")
+            };
+            if registered_keys.contains(&key(&name)) || !self.layout.safe_folder(&name).is_some_and(|p| p.is_dir()) {
                 continue;
             }
             if db.execute("INSERT OR IGNORE INTO folders(name) VALUES(?1)", params![name]).is_ok() {
@@ -271,7 +283,7 @@ impl Engine {
 
     /// Whether downloads that have not finished yet are headed for `folder`.
     fn waiting_for(&self, db: &Connection, folder: &str) -> bool {
-        db.prepare("SELECT 1 FROM jobs WHERE folder=?1 AND status NOT IN ('done','failed','canceled','removing')")
+        db.prepare("SELECT 1 FROM jobs WHERE (folder=?1 OR instr(folder,?1 || '/')=1) AND status NOT IN ('done','failed','canceled','removing')")
             .and_then(|mut s| s.exists(params![folder]))
             .unwrap_or(true)
     }

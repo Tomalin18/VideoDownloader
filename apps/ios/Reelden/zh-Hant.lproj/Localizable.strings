@@ -28,6 +28,7 @@
 "library.search" = "搜尋片庫";
 "library.no_results" = "找不到符合的影片";
 "library.empty_folder" = "這個資料夾還沒有影片";
+"library.subfolders %lld" = "%lld 個子資料夾";
 "library.episodes %lld" = "%lld 部";
 "library.unwatched" = "未看";
 "library.preparing" = "準備中";
@@ -58,6 +59,7 @@
 "manage.selected %lld" = "已選 %lld 部";
 "manage.done" = "完成";
 "manage.failed" = "無法完成";
+"folder.new_child" = "新增子資料夾";
 "folder.new" = "新增資料夾";
 "folder.new_in %@" = "在「%@」新增資料夾";
 "folder.name" = "資料夾名稱";
@@ -65,7 +67,7 @@
 "folder.rename" = "重新命名資料夾";
 "folder.delete" = "刪除資料夾";
 "folder.delete_title %@" = "刪除資料夾「%@」？";
-"folder.delete_message" = "只能刪除空的資料夾，裡面的影片請先搬走或刪除。";
+"folder.delete_message" = "只能刪除沒有影片和子資料夾的空資料夾。";
 "category.new" = "新增分類";
 "category.empty" = "還沒有資料夾";
 "category.manage %@" = "管理分類「%@」";
@@ -250,7 +252,7 @@
 "error.folder_failed" = "無法建立資料夾，請確認影片硬碟可寫入。";
 "error.folder_busy" = "這個資料夾有影片正在下載，完成後再試。";
 "error.folder_locked" = "預設資料夾不能更改。";
-"error.folder_not_empty" = "資料夾裡還有影片，請先搬走或刪除。";
+"error.folder_not_empty" = "資料夾裡還有影片或子資料夾。";
 "error.invalid_category" = "請輸入有效的分類名稱。";
 "error.category_exists" = "這個名稱已被其他分類或資料夾使用。";
 "error.category_locked" = "預設下載資料夾所在的分類不能刪除。";
