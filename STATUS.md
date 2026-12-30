@@ -1,11 +1,12 @@
 # 工作接續
 
-核對於 2026-12-30。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
+核對於 2026-12-31。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
-## 0.8.5 已發布 · 主機
+## 0.9.0 已發布 · 主機
 
-- [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.5) 對應 249ee05，修正 Mac 切換資料夾及搜尋的列表、縮圖取用片庫模型。隔離測試重現缺少 AppModel 的斷言，修正後通過，Mac 原有 7 項通過。待 MacBook Air 更新並切換分類驗收。
-- main CI 與試打包通過。GitHub Mac 兩次排隊逾時後第三次成功，發布使用 CI 產物。已核對主程式和片庫版本、雙架構、Developer ID、公證、更新簽章及 8 份資產摘要。公開 latest.json 為 0.8.5，Apple Silicon 下載比對一致。未手動部署主機或上傳 TestFlight。
+- [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.9.0) 對應 7f381db，Mac、iPhone、網頁可新增多層資料夾。先更新主機，舊主機會拒絕子路徑。未替換已安裝的主機。iPhone 同版 202612301431 已進入內測，後續內測修正不在此標籤。
+- Release 52770537015 成功。核對主程式和片庫版本、雙架構、Developer ID、公證、六筆更新簽章、DMG 和八份資產摘要，公開 latest.json、Mac 更新包逐位元一致。獨立 CI 和試打包各有 Mac 工作受執行機容量影響重排，查 7f381db 的 Actions。
+- 本機 Rust 174 通過、1 忽略，Mac 7、iOS 119、網頁 3 通過，隔離引擎確認子資料夾與磁碟同步。待實機升級和操作驗收。
 
 ## 0.8.4 已發布 · main、dev
 
