@@ -3,6 +3,7 @@
 以公開版本為界。測試與部署證據見 [STATUS](STATUS.md)，放行流程見 [RELEASE](docs/RELEASE.md)。
 
 ## Unreleased
+- 修正 iPhone 點選子資料夾可能沒有反應。
 - iPhone 書籤移出關閉鍵範圍，點畫面可切換並自動隱藏。片段設定顯示主機狀態，可單獨設定本機自動略過。
 
 
