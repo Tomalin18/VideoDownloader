@@ -12,16 +12,17 @@
 - 以開發線合入 v0.9.0 後的 431e822 為基準，Mac 與網頁未發布。Mac／iPhone 多行貼上、Mac 多網址拖入、三端送出數量、拒絕網址保留。沿用既有 POST /api/jobs，未改排程。
 - Mac 7、iOS 模擬器 119、Web 3 與規則通過。隔離 XCTest 模擬多筆送出及部分拒絕；隔離 0.9.0 主機以模擬下載器確認多筆去重、音訊與子資料夾、31 筆和共用檔名拒絕。未下載真實媒體，待三端畫面驗收。
 
-## 0.8.5 已發布 · 主機
+## 0.9.0 已發布 · 主機
 
-- [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.5) 對應 249ee05，修正 Mac 切換資料夾及搜尋的列表、縮圖取用片庫模型。隔離測試重現缺少 AppModel 的斷言，修正後通過，Mac 原有 7 項通過。待 MacBook Air 更新並切換分類驗收。
-- main CI 與試打包通過。GitHub Mac 兩次排隊逾時後第三次成功，發布使用 CI 產物。已核對主程式和片庫版本、雙架構、Developer ID、公證、更新簽章及 8 份資產摘要。公開 latest.json 為 0.8.5，Apple Silicon 下載比對一致。未手動部署主機或上傳 TestFlight。
+- [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.9.0) 對應 7f381db，Mac、iPhone、網頁可新增多層資料夾。先更新主機，舊主機會拒絕子路徑。未替換已安裝的主機。iPhone 同版 202612301431 已進入內測，後續內測修正不在此標籤。
+- Release 52770537015 成功。核對主程式和片庫版本、雙架構、Developer ID、公證、六筆更新簽章、DMG 和八份資產摘要，公開 latest.json、Mac 更新包逐位元一致。獨立 CI 和試打包各有 Mac 工作受執行機容量影響重排，查 7f381db 的 Actions。
+- 本機 Rust 174 通過、1 忽略，Mac 7、iOS 119、網頁 3 通過，隔離引擎確認子資料夾與磁碟同步。待實機升級和操作驗收。
 
 ## 未發布 · dev
 
-- 已整合網站登入、Instagram 影像軌驗證與相容轉檔、預設相容串流、123AV／JavXX／NJAVTV 解析和瀏覽器分享。未納入 MissAV 專用流程。main 已發布 0.8.5，未包含上述功能。
+- 已整合網站登入、Instagram 影像軌驗證與相容轉檔、預設相容串流、123AV／JavXX／NJAVTV 解析和瀏覽器分享。未納入 MissAV 專用流程。main 已發布 0.9.0，未包含上述功能。
 - 本機 Rust 175 項通過，另跑預設略過的代理效能測試通過。Web 3 項、規則、網址分流與清單排序檢查通過。前次網站登入使用假 cookie，仍待真實帳號、Windows 及裝置畫面驗收。
-- 本機 Mac 沿用個人測試版 0.8.4+private.819fe8b，與 dev 不同。未重新部署或發版。上次更新備份在 ~/Library/Application Support/VideoDownloader.backup-20261229-205758-adb4ec9。
+- 本機 Mac 安裝 0.8.5，與 dev 不同，尚未更新至 0.9.0。上次更新備份在 ~/Library/Application Support/VideoDownloader.backup-20261229-205758-adb4ec9。
 
 ## 0.8.4 已發布 · main、dev
 
