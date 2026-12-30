@@ -115,7 +115,7 @@ struct LibraryWindow: View {
     @ViewBuilder
     private var detail: some View {
         if !query.isEmpty {
-            VideoTable(videos: model.search(query), showFolder: true, empty: "library.no_results")
+            VideoTable(model: model, videos: model.search(query), showFolder: true, empty: "library.no_results")
                 .navigationTitle(Text("library.search"))
         } else {
             switch selection ?? .home {
@@ -124,7 +124,7 @@ struct LibraryWindow: View {
             case .downloads:
                 DownloadsPage(adding: $adding)
             case .folder(let folder):
-                VideoTable(videos: model.videos(in: folder), showFolder: false, empty: "library.empty_folder")
+                VideoTable(model: model, videos: model.videos(in: folder), showFolder: false, empty: "library.empty_folder")
                     .navigationTitle(folder.leaf)
                     .navigationSubtitle(folder.components(separatedBy: "/").first ?? "")
             }

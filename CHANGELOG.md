@@ -4,6 +4,11 @@
 
 ## Unreleased
 
+## 0.8.5 - 2026-12-30
+
+- 修正 Mac 片庫切換分類資料夾或顯示搜尋結果時，影片列表與縮圖可能因缺少片庫模型而閃退。
+- [公開版本](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.5) · [完整差異](https://github.com/Tomalin18/VideoDownloader/compare/v0.8.4...v0.8.5)
+
 ## 0.8.4 - 2026-12-29
 
 - 送出下載時先由主機確認網址，確定無法下載就當場顯示原因，不建立工作。逾時或暫時性錯誤照常排入佇列。

@@ -69,7 +69,7 @@ struct Poster: View {
             if video.isPlayable { openWindow(id: "player", value: video.id) } else { preparing = true }
         } label: {
             VStack(alignment: .leading, spacing: 7) {
-                Thumbnail(video: video, badge: .full)
+                Thumbnail(model: model, video: video, badge: .full)
                     .overlay(alignment: .bottom) {
                         if let fraction = video.fraction, !video.isFinished { WatchBar(fraction: fraction) }
                     }

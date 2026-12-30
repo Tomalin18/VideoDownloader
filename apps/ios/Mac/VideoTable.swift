@@ -5,7 +5,7 @@ import AppKit
 import SwiftUI
 
 struct VideoTable: View {
-    @Environment(AppModel.self) private var model
+    let model: AppModel
     @Environment(\.openWindow) private var openWindow
     let videos: [Video]
     let showFolder: Bool
@@ -29,7 +29,7 @@ struct VideoTable: View {
         return Table(videos, selection: $selection) {
             TableColumn("mac.column.name") { video in
                 HStack(spacing: 12) {
-                    Thumbnail(video: video)
+                    Thumbnail(model: model, video: video)
                         .frame(width: 112)
                         .overlay(alignment: .bottom) {
                             if let fraction = video.fraction, !video.isFinished { WatchBar(fraction: fraction) }

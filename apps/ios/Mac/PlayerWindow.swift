@@ -18,7 +18,7 @@ struct PlayerWindow: View {
                           artKey: playback.video?.artKey ?? "",
                           title: playback.video?.title ?? "")
             if let next = playback.upNext {
-                UpNext(video: next, countdown: playback.countdown,
+                UpNext(model: model, video: next, countdown: playback.countdown,
                        play: { playback.play(next, model: model) },
                        cancel: { playback.cancelNext() })
                     .padding(28)
@@ -193,6 +193,7 @@ struct PlayerSurface: NSViewRepresentable {
 }
 
 struct UpNext: View {
+    let model: AppModel
     let video: Video
     let countdown: Int
     let play: () -> Void
@@ -200,7 +201,7 @@ struct UpNext: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            Thumbnail(video: video).frame(width: 128).clipShape(.rect(cornerRadius: 6))
+            Thumbnail(model: model, video: video).frame(width: 128).clipShape(.rect(cornerRadius: 6))
             VStack(alignment: .leading, spacing: 6) {
                 Text("player.next_in \(countdown)").font(.caption).foregroundStyle(Theme.secondary)
                 Text(video.title).font(.headline).lineLimit(2)
