@@ -1,6 +1,11 @@
 # 工作接續
 
-核對於 2026-12-29。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
+核對於 2026-12-30。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
+
+## 0.8.5 已發布 · 主機
+
+- [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.5) 對應 249ee05，修正 Mac 切換資料夾及搜尋的列表、縮圖取用片庫模型。隔離測試重現缺少 AppModel 的斷言，修正後通過，Mac 原有 7 項通過。待 MacBook Air 更新並切換分類驗收。
+- main CI 與試打包通過。GitHub Mac 兩次排隊逾時後第三次成功，發布使用 CI 產物。已核對主程式和片庫版本、雙架構、Developer ID、公證、更新簽章及 8 份資產摘要。公開 latest.json 為 0.8.5，Apple Silicon 下載比對一致。未手動部署主機或上傳 TestFlight。
 
 ## 0.8.4 已發布 · main、dev
 
