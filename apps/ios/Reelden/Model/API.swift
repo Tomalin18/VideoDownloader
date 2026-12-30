@@ -148,9 +148,24 @@ enum Quality: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Mirrors the host's share-text delimiters. Send the original text so the
+/// engine remains responsible for URL validation and canonicalization.
+struct DownloadLinks {
+    private static let pattern = try! NSRegularExpression(pattern: #"(?i)https?://[^\s<>"「」【】《》，。！？、]+"#)
+    let urls: [String]
+    var isBatch: Bool { urls.count > 1 }
+
+    init(_ text: String) {
+        let source = text as NSString
+        urls = Self.pattern.matches(in: text, range: NSRange(location: 0, length: source.length))
+            .map { source.substring(with: $0.range) }
+    }
+}
+
 struct APIError: Error, Equatable {
     let code: String
     let status: Int
+    var rejectedURLs: [String] = []
 }
 
 /// A failed job's diagnostic log and its plain-language reason, as returned by
@@ -203,9 +218,19 @@ struct API {
     }
 
     func add(url: String, folder: String, name: String?, audio: Bool = false, check: Bool = true) async throws {
-        if host.isDemo { return await DemoBackend.shared.add(url: url, folder: folder, name: name, audio: audio) }
+        let links = DownloadLinks(url)
+        let singleName = links.isBatch ? nil : name
+        if host.isDemo {
+            var seen = Set<String>()
+            let items = links.urls.filter { seen.insert($0).inserted }
+            guard items.count <= 30 else { throw APIError(code: "too_many", status: 400) }
+            for item in items.isEmpty ? [url] : items {
+                await DemoBackend.shared.add(url: item, folder: folder, name: singleName, audio: audio)
+            }
+            return
+        }
         var body: [String: Any] = ["urls": url, "folder": folder]
-        if let name, !name.isEmpty { body["name"] = name }
+        if let name = singleName, !name.isEmpty { body["name"] = name }
         if audio { body["audio"] = true }
         // The host tries the link first and refuses one it cannot download.
         if check { body["check"] = true }
@@ -215,8 +240,8 @@ struct API {
         // an error instead of a silent video download (the caller's message tells the
         // user to update the host and remove the video it created). See confirmsAudio.
         if let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let rejected = result["rejected"] as? [Any], !rejected.isEmpty {
-            throw APIError(code: "some_rejected", status: 201)
+           let rejected = result["rejected"] as? [[String: Any]], !rejected.isEmpty {
+            throw APIError(code: "some_rejected", status: 201, rejectedURLs: rejected.compactMap { $0["url"] as? String })
         }
         if let result = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            result["added"] as? Int == 0 {
@@ -252,7 +277,12 @@ struct API {
     @discardableResult
     func addFolder(_ name: String, category: String) async throws -> String {
         if host.isDemo { return await DemoBackend.shared.addFolder(name, category: category) }
-        let data = try await send(request("/api/folders", method: "POST", body: ["name": name, "category": category]))
+        let data: Data
+        do {
+            data = try await send(request("/api/folders", method: "POST", body: ["name": name, "category": category]))
+        } catch let error as APIError where error.code == "invalid_folder" && category.contains("/") {
+            throw APIError(code: "invalid_subfolder", status: error.status)
+        }
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["folder"] as? String ?? "\(category)/\(name)"
     }
 

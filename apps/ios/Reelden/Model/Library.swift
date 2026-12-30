@@ -218,7 +218,7 @@ final class AppModel {
         generation += 1
         #if os(iOS)
         for file in Outbox.pending(host.origin, host.token) {
-            FileUpload.connect(file, token: host.token).cancel()
+            await FileUpload.connect(file, token: host.token).cancel()
         }
         #endif
         hosts.remove(host)

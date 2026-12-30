@@ -131,7 +131,8 @@
 /* Add */
 "add.title" = "加入下載";
 "add.url" = "影片網址";
-"add.url_hint" = "貼上網址";
+"add.url_hint" = "貼上網址，每行一個，最多 30 個";
+"add.batch %lld" = "加入 %lld 個網址";
 "add.name" = "檔名（選填）";
 "add.name_hint" = "留空則用影片標題";
 "add.audio" = "只下載音訊";
@@ -241,6 +242,7 @@
 "error.pairing_used" = "配對碼已被使用，請在電腦重新產生。";
 "error.pairing_changed" = "配對請求已更新，請重新掃描。";
 "error.invalid" = "這個網址無法加入下載。";
+"error.invalid_subfolder" = "請確認主機已更新至 0.9.0 以上，並檢查上層資料夾與子資料夾名稱。";
 "error.invalid_folder" = "請選擇有效的資料夾。";
 "error.disk" = "電腦上的影片硬碟沒有接上。";
 "error.too_many" = "一次最多加入 30 個網址。";
@@ -352,5 +354,5 @@
 "error.removed" = "影片是私人或已移除。";
 "error.not_found" = "找不到影片。";
 "error.download_failed" = "這個網址無法下載。";
-"error.some_rejected" = "部分網址無法下載，其餘已加入。";
+"error.some_rejected" = "無法下載的網址已留在輸入框。";
 "add.checking" = "正在確認能否下載…";

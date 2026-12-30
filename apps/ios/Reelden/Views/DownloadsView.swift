@@ -279,14 +279,16 @@ struct AddView: View {
     @State private var message: String?
 
     var body: some View {
+        let links = DownloadLinks(url)
         NavigationStack {
             Form {
                 Section("add.url") {
                     HStack {
-                        TextField("add.url_hint", text: $url)
-                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("add.url_hint", text: $url, axis: .vertical)
+                            .lineLimit(2...6)
+                            .keyboardType(.default).textInputAutocapitalization(.never).autocorrectionDisabled()
                         PasteButton(payloadType: String.self) { strings in
-                            if let text = strings.first { url = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            url = strings.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                         }
                         .labelStyle(.iconOnly)
                     }
@@ -296,8 +298,10 @@ struct AddView: View {
                 } footer: {
                     Text("add.audio_hint")
                 }
-                Section("add.name") {
-                    TextField("add.name_hint", text: $name)
+                if !links.isBatch {
+                    Section("add.name") {
+                        TextField("add.name_hint", text: $name)
+                    }
                 }
                 Section("add.folder") {
                     if let list {
@@ -312,12 +316,13 @@ struct AddView: View {
                         ProgressView()
                     }
                 }
-                if let api = model.api { SeriesActions(api: api, url: url, folder: folder, audio: audio) }
+                if !links.isBatch, let api = model.api { SeriesActions(api: api, url: url, folder: folder, audio: audio) }
                 if sending { Text("add.checking").foregroundStyle(Theme.secondary) }
                 if let message {
                     Text(message).foregroundStyle(Theme.danger)
                 }
             }
+            .disabled(sending)
             .scrollContentBackground(.hidden)
             .background(Theme.background)
             .navigationTitle("add.title")
@@ -325,8 +330,8 @@ struct AddView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("add.cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button { send() } label: { if sending { ProgressView() } else { Text("add.send").bold() } }
-                        .disabled(sending || url.trimmingCharacters(in: .whitespaces).isEmpty || list == nil)
+                    Button { send() } label: { if sending { ProgressView() } else { (links.isBatch ? Text("add.batch \(links.urls.count)") : Text("add.send")).bold() } }
+                        .disabled(sending || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || list == nil)
                 }
             }
         }
@@ -341,11 +346,12 @@ struct AddView: View {
     }
 
     private func send() {
+        guard !sending, let api = model.api else { return }
         sending = true
         message = nil
         Task {
             do {
-                try await model.api?.add(url: url.trimmingCharacters(in: .whitespaces), folder: folder,
+                try await api.add(url: url.trimmingCharacters(in: .whitespacesAndNewlines), folder: folder,
                                           name: name.trimmingCharacters(in: .whitespaces), audio: audio)
                 SharedStore.defaults.set(folder, forKey: "lastFolder")
                 SharedStore.defaults.set(audio, forKey: "lastAudioOnly")
@@ -354,6 +360,11 @@ struct AddView: View {
                 await model.refresh()
                 dismiss()
             } catch {
+                if let failure = error as? APIError, !failure.rejectedURLs.isEmpty {
+                    url = failure.rejectedURLs.joined(separator: "\n")
+                    name = ""
+                    await model.refresh()
+                }
                 message = errorMessage(error)
             }
             sending = false
