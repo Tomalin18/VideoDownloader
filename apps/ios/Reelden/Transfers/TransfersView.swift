@@ -33,7 +33,7 @@ extension FileUpload {
         for file in files {
             let remote = transfers.first { $0.id == file.id }
             if remote?.status == "cancelled" {
-                connect(file, token: host.token).cancel()
+                await connect(file, token: host.token).cancel()
                 continue
             }
             try? await resume(file, api: api, status: remote?.status)
@@ -113,7 +113,7 @@ final class TransferCenter {
             let path = "/api/transfers/" + item.id
             do {
                 if cancel || item.status == "failed" {
-                    if cancel, let file { FileUpload.connect(file, token: api.host.token).cancel() }
+                    if cancel, let file { await FileUpload.connect(file, token: api.host.token).cancel() }
                     if item.status != "waiting" {
                         try await api.send(api.request(path, method: "POST", body: ["action": cancel ? "cancel" : "retry"]))
                     }

@@ -199,7 +199,7 @@ final class FileUpload: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     private func schedule(received: Set<Int>, ready: @escaping () -> Void) {
         session.getAllTasks { [self] tasks in
             defer { ready() }
-            guard tasks.isEmpty else { return }
+            guard tasks.isEmpty, Outbox.read(job.id) != nil else { return }
             if received.count == job.count {
                 try? FileManager.default.removeItem(at: job.directory.appendingPathComponent("paused"))
                 poll()
@@ -217,9 +217,31 @@ final class FileUpload: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
         }
     }
 
-    func cancel() {
+    // The app and the share extension can run in different processes. Serialize
+    // the URLSession file handoff with removal of the staged files in either one.
+    // Do not take the preparation lock: it is held while start() awaits scheduling.
+    private func withHandoffLock(_ operation: () -> Void) {
+        let fd = open(job.directory.appendingPathComponent(".handoff").path,
+                      O_CREAT | O_RDWR | O_EXLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return } // Cancellation may already have removed the directory.
+        defer { close(fd) }
+        operation()
+    }
+
+    private func discardStagedFiles() {
+        withHandoffLock {
+            try? FileManager.default.removeItem(at: job.directory)
+        }
+    }
+
+    func cancel() async {
+        // Waiting for a share-extension handoff must not block the main thread.
+        await Task.detached { self.cancelNow() }.value
+    }
+
+    private func cancelNow() {
+        discardStagedFiles()
         session.invalidateAndCancel()
-        try? FileManager.default.removeItem(at: job.directory)
     }
 
     private func enqueue(_ index: Int, delay: TimeInterval = 0) {
@@ -240,10 +262,16 @@ final class FileUpload: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
             var req = job.request("/api/transfers", token: token, lan: useLAN)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let task = session.uploadTask(with: req, fromFile: url)
-            task.taskDescription = String(index)
-            if delay > 0 { task.earliestBeginDate = Date().addingTimeInterval(delay) }
-            task.resume()
+            // uploadTask(fromFile:) raises an Objective-C exception for a missing
+            // file. Cancellation can occur while the block above is being encoded.
+            withHandoffLock {
+                guard Outbox.read(job.id) != nil, !job.paused,
+                      FileManager.default.isReadableFile(atPath: url.path) else { return }
+                let task = session.uploadTask(with: req, fromFile: url)
+                task.taskDescription = String(index)
+                if delay > 0 { task.earliestBeginDate = Date().addingTimeInterval(delay) }
+                task.resume()
+            }
         } catch { pause() }
     }
 
@@ -261,6 +289,7 @@ final class FileUpload: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     }
 
     private func poll(_ delay: TimeInterval = 0) {
+        guard Outbox.read(job.id) != nil, !job.paused else { return }
         outcome = nil
         let task = session.downloadTask(with: job.request("/api/transfers/\(job.id)/wait", token: token, lan: useLAN))
         task.taskDescription = "wait"
@@ -273,7 +302,7 @@ final class FileUpload: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let key = task.taskDescription, Outbox.read(job.id) != nil, !job.paused else { return }
+        guard (error as? URLError)?.code != .cancelled, let key = task.taskDescription, Outbox.read(job.id) != nil, !job.paused else { return }
         let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200, error == nil else {
             let attempt = retries[key, default: 0]
@@ -298,7 +327,7 @@ final class FileUpload: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
                 content.body = job.name
                 UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: job.id, content: content, trigger: nil))
             }
-            try? FileManager.default.removeItem(at: job.directory)
+            discardStagedFiles()
             session.finishTasksAndInvalidate()
         } else { poll() }
     }

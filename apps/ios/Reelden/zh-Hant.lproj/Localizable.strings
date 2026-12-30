@@ -104,7 +104,7 @@
 "player.bookmarks" = "書籤";
 "player.bookmark_add" = "在目前時間加書籤";
 "player.bookmark_note" = "備註（可留空）";
-"player.bookmark_empty" = "還沒有書籤。播放時點左上角的書籤就能記下這一刻。";
+"player.bookmark_empty" = "還沒有書籤。";
 "player.bookmark_save" = "儲存";
 "player.bookmark_delete" = "刪除";
 "player.bookmark_done" = "完成";
@@ -207,7 +207,10 @@
 "settings.disk_missing" = "未接上";
 "settings.segments" = "片段";
 "settings.mark_segments" = "標記可略過的片段";
-"settings.mark_segments_hint" = "下載時找出可略過的片段，播放時標成章節，由你自己決定要不要略過（不會更動原始檔）。";
+"settings.mark_segments_hint" = "主機開啟標記後，新下載的 YouTube 影片會查詢 SponsorBlock，標記業配、宣傳和訂閱提醒。自動略過只影響這支手機的播放。";
+"settings.host_enabled" = "主機已開啟";
+"settings.host_disabled" = "主機已關閉";
+"settings.segments_retry" = "無法確認主機設定，點此重試";
 "settings.auto_skip" = "播放時自動略過這些片段";
 "settings.about" = "關於";
 
@@ -242,6 +245,7 @@
 "error.pairing_used" = "配對碼已被使用，請在電腦重新產生。";
 "error.pairing_changed" = "配對請求已更新，請重新掃描。";
 "error.invalid" = "這個網址無法加入下載。";
+"error.invalid_subfolder" = "請確認主機已更新至 0.9.0 以上，並檢查上層資料夾與子資料夾名稱。";
 "error.invalid_folder" = "請選擇有效的資料夾。";
 "error.disk" = "電腦上的影片硬碟沒有接上。";
 "error.too_many" = "一次最多加入 30 個網址。";

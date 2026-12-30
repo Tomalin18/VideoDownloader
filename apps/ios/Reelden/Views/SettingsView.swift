@@ -12,7 +12,11 @@ struct SettingsView: View {
     @State private var confirmRecover = false
     #endif
     @State private var pairing = false
-    @State private var markSegments = false
+    @State private var markSegments: Bool?
+    @State private var canManage = false
+    @State private var saving = false
+    @State private var loadFailed = false
+    @State private var reload = 0
 
     /// Required attribution for the skippable-segment data. Shown verbatim in
     /// English; this is the only place a third-party name appears in the app.
@@ -54,12 +58,25 @@ struct SettingsView: View {
                 Text("settings.auto_compact_slow_hint")
             }
             Section {
-                Toggle("settings.mark_segments", isOn: Binding(
-                    get: { markSegments },
-                    set: { setMarkSegments($0) }))
-                if markSegments {
-                    Toggle("settings.auto_skip", isOn: $autoSkip)
+                if let markSegments {
+                    if canManage {
+                        Toggle("settings.mark_segments", isOn: Binding(
+                            get: { markSegments },
+                            set: { setMarkSegments($0) }))
+                            .disabled(saving)
+                    } else {
+                        LabeledContent("settings.mark_segments") {
+                            Text(markSegments ? "settings.host_enabled" : "settings.host_disabled")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else if !loadFailed {
+                    ProgressView()
                 }
+                if loadFailed {
+                    Button("settings.segments_retry") { reload += 1 }
+                }
+                Toggle("settings.auto_skip", isOn: $autoSkip)
             } header: {
                 Text("settings.segments")
             } footer: {
@@ -110,18 +127,38 @@ struct SettingsView: View {
         .background(Theme.background)
         .navigationTitle("tab.settings")
         .sheet(isPresented: $pairing) { PairingView(dismissible: true) }
-        .task { markSegments = (try? await model.api?.settings())?.sponsorblock ?? false }
+        .task(id: reload) {
+            guard !saving, let api = model.api else { return }
+            loadFailed = false
+            markSegments = nil
+            do {
+                async let editable = api.canManageSettings()
+                let settings = try await api.settings()
+                let owner = try await editable
+                try Task.checkCancellation()
+                canManage = owner
+                markSegments = settings.sponsorblock
+            } catch {
+                if !Task.isCancelled { loadFailed = true }
+            }
+        }
     }
 
-    /// Writes the host-side toggle; on failure (for example a non-owner device)
-    /// the switch snaps back so it always reflects the host's real state.
     private func setMarkSegments(_ enabled: Bool) {
+        guard canManage, !saving, let api = model.api else { return }
+        saving = true
+        loadFailed = false
         markSegments = enabled
         Task {
+            defer { saving = false }
             do {
-                try await model.api?.setSponsorblock(enabled)
+                try await api.setSponsorblock(enabled)
+                let actual = try await api.settings().sponsorblock
+                markSegments = actual
+                loadFailed = actual != enabled
             } catch {
-                markSegments = !enabled
+                markSegments = nil
+                loadFailed = true
             }
         }
     }

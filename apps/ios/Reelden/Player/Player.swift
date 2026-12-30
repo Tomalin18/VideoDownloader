@@ -38,7 +38,6 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     private var skipObserver: Any?
     /// Auto-skip skippable segments during playback (Settings; default off).
     static let autoSkipKey = "autoSkipSegments"
-    private var bookmarkButton: UIView?
     /// Artwork shown behind the controls for an audio item (the player is otherwise black).
     private var audioArtwork: UIHostingController<AudioStage>?
     private let network = NWPathMonitor()
@@ -156,7 +155,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         controller.modalPresentationStyle = .fullScreen
         if overlay == nil { addOverlay() }
         if skipButton == nil { addSkipButton() }
-        if bookmarkButton == nil { addBookmarkButton() }
+        if controller.bookmarkButton == nil { addBookmarkButton() }
+        controller.showBookmark(true)
         top.present(controller, animated: true)
     }
 
@@ -178,7 +178,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         skipButton = host.view
     }
 
-    /// A small always-visible button (top-leading) that opens the bookmarks list.
+    /// Leave the top toolbar and the bottom timeline to AVKit.
     @MainActor
     private func addBookmarkButton() {
         let host = UIHostingController(rootView: BookmarkButton(player: self))
@@ -190,9 +190,10 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         host.didMove(toParent: controller)
         NSLayoutConstraint.activate([
             host.view.leadingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            host.view.topAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            NSLayoutConstraint(item: host.view!, attribute: .centerY, relatedBy: .equal,
+                               toItem: controller.view, attribute: .centerY, multiplier: 0.7, constant: 0),
         ])
-        bookmarkButton = host.view
+        controller.installBookmark(host.view)
     }
 
     @MainActor
@@ -256,6 +257,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     @MainActor
     func presentBookmarks() {
         guard let video, let api = model?.api else { return }
+        controller.showBookmark(false)
         let sheet = UIHostingController(rootView: BookmarksSheet(player: self, api: api, video: video))
         controller.present(sheet, animated: true)
     }
@@ -398,12 +400,60 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     }
 }
 
+@MainActor
+private final class BookmarkTapDelegate: NSObject, UIGestureRecognizerDelegate {
+    weak var button: UIView?
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        var view = touch.view
+        while let current = view {
+            if current === button || current is UIControl { return false }
+            view = current.superview
+        }
+        return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
+    }
+}
+
 /// Tells the player when it was closed (close button or swipe down).
 final class PlayerController: AVPlayerViewController {
     var disappeared: (() -> Void)?
+    private(set) weak var bookmarkButton: UIView?
+    private var hideBookmark: Task<Void, Never>?
+    private let bookmarkTapDelegate = BookmarkTapDelegate()
+
+    func installBookmark(_ button: UIView) {
+        bookmarkButton = button
+        bookmarkTapDelegate.button = button
+        let tap = UITapGestureRecognizer(target: self, action: #selector(toggleBookmark))
+        tap.cancelsTouchesInView = false
+        tap.delegate = bookmarkTapDelegate
+        view.addGestureRecognizer(tap)
+    }
+
+    // AVKit's transport-bar visibility callback is tvOS-only. Follow taps
+    // without claiming AVKit's gestures, and expire the button independently.
+    @objc private func toggleBookmark() {
+        showBookmark(bookmarkButton?.isHidden == true)
+    }
+
+    func showBookmark(_ visible: Bool) {
+        hideBookmark?.cancel()
+        bookmarkButton?.isHidden = !visible
+        guard visible, !UIAccessibility.isVoiceOverRunning else { return }
+        hideBookmark = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            self?.bookmarkButton?.isHidden = true
+        }
+    }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        showBookmark(false)
         if isBeingDismissed || presentingViewController == nil { disappeared?() }
     }
 }

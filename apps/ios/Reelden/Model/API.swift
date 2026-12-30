@@ -277,7 +277,12 @@ struct API {
     @discardableResult
     func addFolder(_ name: String, category: String) async throws -> String {
         if host.isDemo { return await DemoBackend.shared.addFolder(name, category: category) }
-        let data = try await send(request("/api/folders", method: "POST", body: ["name": name, "category": category]))
+        let data: Data
+        do {
+            data = try await send(request("/api/folders", method: "POST", body: ["name": name, "category": category]))
+        } catch let error as APIError where error.code == "invalid_folder" && category.contains("/") {
+            throw APIError(code: "invalid_subfolder", status: error.status)
+        }
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["folder"] as? String ?? "\(category)/\(name)"
     }
 
@@ -360,6 +365,18 @@ struct API {
     func settings() async throws -> AppSettings {
         if host.isDemo { return await DemoBackend.shared.settings() }
         return try JSONDecoder().decode(AppSettings.self, from: try await send(request("/api/settings")))
+    }
+
+    /// Older hosts don't expose the role in settings. HEAD checks the
+    /// owner-only page without fetching the list of paired devices.
+    func canManageSettings() async throws -> Bool {
+        if host.isDemo { return true }
+        do {
+            try await send(request("/devices", method: "HEAD"))
+            return true
+        } catch let error as APIError where error.status == 403 {
+            return false
+        }
     }
 
     /// Turns segment marking on or off (owner only; a non-owner request throws).
