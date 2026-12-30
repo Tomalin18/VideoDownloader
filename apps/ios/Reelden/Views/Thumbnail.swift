@@ -18,7 +18,12 @@ extension Image {
 
 /// Thumbnail from the host (needs the device cookie, so AsyncImage can't load it).
 struct Thumbnail: View {
+    #if os(macOS)
+    // AppKit may lay out a reused table cell outside the library's environment.
+    let model: AppModel
+    #else
     @Environment(AppModel.self) private var model
+    #endif
     let video: Video
     @State private var image: PlatformImage?
 
