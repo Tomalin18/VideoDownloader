@@ -916,7 +916,7 @@ async function refresh() {
       folderCategory.value = data.categories.includes(category) || names.includes(category) ? category : defaultCategory();
     }
     submit.disabled = !disk || submitting || !names.includes(saveFolder.value);
-    pickEpisodes.disabled = submit.disabled;
+    updateLinkActions();
     showFeeds.disabled = submitting;
     const active = jobs.filter(job => job.status !== "done");
     transfers.hidden = active.length === 0;
@@ -949,6 +949,17 @@ async function refresh() {
   }
 }
 
+// Match the share-text delimiters used by source::links. The host still
+// validates, canonicalizes and deduplicates the entire submission.
+function updateLinkActions() {
+  if (!labels) return;
+  const count = input.value.match(/https?:\/\/[^\s<>"「」【】《》，。！？、]+/gi)?.length ?? 0;
+  const label = count > 1 ? labels.add_batch.replace("{count}", count) : labels.add;
+  if (submit.textContent !== label) submit.textContent = label;
+  pickEpisodes.disabled = submit.disabled || count > 1;
+}
+input.addEventListener("input", updateLinkActions);
+
 form.addEventListener("submit", async event => {
   event.preventDefault();
   if (!labels || submit.disabled || switching || submitting || !input.value.trim() || !latest.folders.includes(saveFolder.value)) return;
@@ -956,6 +967,7 @@ form.addEventListener("submit", async event => {
   saveHost.disabled = true;
   const folder = saveFolder.value;
   submit.disabled = true;
+  updateLinkActions();
   input.readOnly = true;
   feedback.textContent = labels.checking;
   try {
@@ -972,6 +984,7 @@ form.addEventListener("submit", async event => {
   } finally {
     submitting = false;
     input.readOnly = false;
+    updateLinkActions();
     saveHost.disabled = false;
     await refresh();
   }

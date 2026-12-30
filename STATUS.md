@@ -2,6 +2,11 @@
 
 核對於 2026-12-30。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
+## 批次下載 · feat/batch-links
+
+- 以開發線合入 v0.9.0 後的 431e822 為基準，未發布。Mac／iPhone 多行貼上、Mac 多網址拖入、三端送出數量、拒絕網址保留。沿用既有 POST /api/jobs，未改排程。
+- Mac 7、iOS 模擬器 119、Web 3 與規則通過。隔離 XCTest 模擬多筆送出及部分拒絕；隔離 0.9.0 主機以模擬下載器確認多筆去重、音訊與子資料夾、31 筆和共用檔名拒絕。未下載真實媒體，待三端畫面驗收。
+
 ## 0.8.5 已發布 · 主機
 
 - [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.8.5) 對應 249ee05，修正 Mac 切換資料夾及搜尋的列表、縮圖取用片庫模型。隔離測試重現缺少 AppModel 的斷言，修正後通過，Mac 原有 7 項通過。待 MacBook Air 更新並切換分類驗收。

@@ -131,7 +131,8 @@
 /* Add */
 "add.title" = "加入下載";
 "add.url" = "影片網址";
-"add.url_hint" = "貼上網址";
+"add.url_hint" = "貼上網址，每行一個，最多 30 個";
+"add.batch %lld" = "加入 %lld 個網址";
 "add.name" = "檔名（選填）";
 "add.name_hint" = "留空則用影片標題";
 "add.audio" = "只下載音訊";
@@ -352,5 +353,5 @@
 "error.removed" = "影片是私人或已移除。";
 "error.not_found" = "找不到影片。";
 "error.download_failed" = "這個網址無法下載。";
-"error.some_rejected" = "部分網址無法下載，其餘已加入。";
+"error.some_rejected" = "無法下載的網址已留在輸入框。";
 "add.checking" = "正在確認能否下載…";
