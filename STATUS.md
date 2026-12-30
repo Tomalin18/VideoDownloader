@@ -1,11 +1,11 @@
 # 工作接續
 
-核對於 2026-12-30。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
+核對於 2026-12-31。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
-## iPhone 0.9.0 第二個內測版 · fix/transfer-cancel
+## iPhone 0.9.0 內測版 · fix/player-bookmarks
 
 - 基於 v0.9.0，含 iPhone 批次加入、子資料夾錯誤提示與取消傳檔修正。隔離模擬器在建立上傳任務前強制取消可重現 NSInvalidArgumentException，修正後同樣時序通過。既有 iOS 119 項通過。未取得使用者該次崩潰報告，仍需實機驗收。
-- 預定 build 202612301453，上傳及處理狀態以 App Store Connect 為準。
+- 202612301453 已進入內測。202612301500 加入書籤收合與片段設定權限修正，119 項通過。待確認 TestFlight 狀態與實機播放、主機狀態。
 
 ## 0.8.5 已發布 · 主機
 

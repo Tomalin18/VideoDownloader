@@ -21,7 +21,7 @@ struct BookmarkButton: View {
             Image(systemName: "bookmark")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 40, height: 40)
+                .frame(width: 44, height: 44)
                 .background(.ultraThinMaterial, in: .circle)
         }
         .accessibilityLabel(Text("player.bookmarks"))

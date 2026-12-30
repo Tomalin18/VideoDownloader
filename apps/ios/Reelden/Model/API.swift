@@ -367,6 +367,18 @@ struct API {
         return try JSONDecoder().decode(AppSettings.self, from: try await send(request("/api/settings")))
     }
 
+    /// Older hosts don't expose the role in settings. HEAD checks the
+    /// owner-only page without fetching the list of paired devices.
+    func canManageSettings() async throws -> Bool {
+        if host.isDemo { return true }
+        do {
+            try await send(request("/devices", method: "HEAD"))
+            return true
+        } catch let error as APIError where error.status == 403 {
+            return false
+        }
+    }
+
     /// Turns segment marking on or off (owner only; a non-owner request throws).
     func setSponsorblock(_ enabled: Bool) async throws {
         if host.isDemo { return await DemoBackend.shared.setSponsorblock(enabled) }
