@@ -2,6 +2,11 @@
 
 核對於 2026-12-31。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
+## Mac CI 排隊 · fix/mac-ci-capacity
+
+- 由 dev 的 ebbde7e 分支處理。0.8.3 至 0.9.0 查核的 10 次首次失敗，13 個取消工作均為未分配到 GitHub 執行機。一般 CI 的 Mac 工作由三個合為一個，版本標籤省去重複試打包，保留正式打包。處置方式見 docs/GIT.md。
+- 兩份工作流程通過 actionlint 1.7.12，已比對所有 CI 執行命令、平台與試打包觸發條件，verify-helper 測試通過。尚未推送，待遠端驗證。iPhone 後續內測修正及批次下載留在 feat/batch-links。
+
 ## 0.9.0 已發布 · 主機
 
 - [公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.9.0) 對應 7f381db，Mac、iPhone、網頁可新增多層資料夾。先更新主機，舊主機會拒絕子路徑。未替換已安裝的主機。iPhone 同版 202612301431 已進入內測，後續內測修正不在此標籤。

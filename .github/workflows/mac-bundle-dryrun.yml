@@ -17,6 +17,8 @@ on:
   # No secrets are used, permissions stay read-only (see below).
   workflow_dispatch:
   push:
+    # Branches use path filters. Release tags already build the signed bundle.
+    branches: ['**']
     paths:
       - 'apps/host/**'
       # Any iOS source: the Mac helper binary and its version come from here.
