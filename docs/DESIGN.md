@@ -5,7 +5,7 @@
 - 沿用各端現有元件與語意色。iOS 以 apps/ios/Reelden/Views/Theme.swift 為準，深色底、暖金操作、次要資訊降階；危險操作用 destructive 角色加圖示。需二次確認的左滑入口用 DeletePromptButton，只在確認時執行刪除，依主機回傳結果更新清單。原生字體樣式支援動態字級，點按區至少 44pt，純圖示保留語音標籤，尊重減少動態效果。
 - 畫面只保留操作、結果與可行動的錯誤。避免重複提示或內部狀態。網頁文案放 crates/engine/web/zh-TW.json、apps/host/ui/zh-TW.json，原生與分享擴充各用 zh-Hant.lproj/Localizable.strings。網頁樣式及 CI 覆蓋見 [UI guards](ui-guards.md)。
 - 操作前明確告知雲端資料用途。載入、空白、離線、失敗彼此區分；換主機立即清掉前一台內容。沿用原生 TabView、NavigationStack、List、Menu、Picker、swipeActions。
-- Mac、iPhone 與網頁播放器只在右上角保留一個「⋯」播放選項入口，不另放倍速或書籤按鈕。Mac 隨滑鼠移動顯示，iPhone 輕點畫面切換，避開系統上方工具列。三秒後隱藏並停止攔截點按，原生端使用 VoiceOver 或打開選單時不計時。網頁在暫停時保持控制列可見。
+- Mac、iPhone 與網頁播放器右下角的「⋯」整合倍速、書籤與畫質，原生避開時間軸、略過片段及下一集，網頁置於控制列最右側。右上角用波形圖示切換音軌，只在有多條可播放音軌時顯示。同名音軌以編號區分，字幕維持系統設定。Mac 隨滑鼠移動顯示，iPhone 輕點畫面切換，避開系統上方工具列。三秒後隱藏並停止攔截點按，原生端使用 VoiceOver 或打開選單時不計時。網頁在暫停時保持控制列可見。
 - 播放選項以 SwiftUI popover、sheet 或網頁 dialog 呈現。倍速使用 Slider 或 range，搭配 ±0.01、±0.1 及常用倍率。書籤可跳轉與管理備註，只有可切換的影片才顯示畫質。原生保留 AVKit 播放控制，網頁將時間軸、音量及裝置支援的全螢幕、子母畫面和 AirPlay 放在影片下緣。
 
 ## 下載目的地

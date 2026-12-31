@@ -156,6 +156,8 @@
   "continue_watching": "繼續觀看",
   "search": "搜尋片庫",
   "search_empty": "找不到符合的影片",
+  "audio_tracks": "音軌",
+  "audio_number": "音軌 {number}",
   "player_options": "播放選項",
   "player_play": "播放",
   "player_pause": "暫停",

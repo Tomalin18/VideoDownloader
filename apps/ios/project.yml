@@ -135,6 +135,7 @@ targets:
     sources:
       - path: Mac
       - path: Reelden/Model
+      - path: Reelden/Player/AudioTrackMenu.swift
       - path: Reelden/Player/PlaybackSpeed.swift
       - path: Reelden/Player/BookmarksSheet.swift
       - path: Reelden/Views/Theme.swift

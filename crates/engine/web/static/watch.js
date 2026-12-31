@@ -217,6 +217,50 @@ options.addEventListener("click", event => {
 });
 document.querySelector("#close-options").addEventListener("click", closeOptions);
 
+// Audio tracks and text tracks are independent. Some browsers do not
+// expose alternate audio tracks, even when the media has several.
+const trackControl = document.querySelector("#audio-tracks");
+const trackChoice = document.querySelector("#audio-choice");
+function trackNames(tracks) {
+  const locale = document.documentElement.lang;
+  const names = Intl.DisplayNames && new Intl.DisplayNames([locale], {type: "language"});
+  const labels = tracks.map(track => {
+    if (track.label) return track.label;
+    if (!track.language || track.language === "und") return "";
+    try { return names?.of(track.language) || track.language; }
+    catch { return track.language; }
+  });
+  return labels.map((label, index) => {
+    if (label && labels.indexOf(label) === labels.lastIndexOf(label)) return label;
+    const number = trackChoice.dataset.number.replace("{number}", index + 1);
+    return label ? number + " · " + label : number;
+  });
+}
+function refreshAudioTracks() {
+  const tracks = Array.from(video.audioTracks || []);
+  trackControl.hidden = tracks.length < 2;
+  if (trackControl.hidden) return;
+  trackChoice.replaceChildren(...trackNames(tracks).map((name, index) => new Option(name, String(index))));
+  trackChoice.selectedIndex = tracks.findIndex(track => track.enabled);
+}
+if (video.audioTracks) {
+  for (const type of ["addtrack", "removetrack", "change"]) {
+    video.audioTracks.addEventListener(type, refreshAudioTracks);
+  }
+  video.addEventListener("loadedmetadata", refreshAudioTracks);
+  video.addEventListener("emptied", () => { trackControl.hidden = true; });
+  trackChoice.addEventListener("change", () => {
+    const tracks = Array.from(video.audioTracks);
+    const selected = tracks[trackChoice.selectedIndex];
+    if (!selected) return;
+    selected.enabled = true;
+    for (const track of tracks) if (track !== selected) track.enabled = false;
+    refreshAudioTracks();
+    reveal();
+  });
+  refreshAudioTracks();
+}
+
 function timecode(seconds) {
   const n = Number.isFinite(seconds) ? Math.round(Math.max(0, seconds)) : 0;
   const parts = [Math.floor(n / 60) % 60, n % 60];
@@ -242,6 +286,7 @@ function togglePlay() {
   else video.pause();
 }
 function restoreNative() {
+  stage.insertBefore(more, bar);
   video.controls = true;
   bar.hidden = true;
   stage.classList.remove("custom");
@@ -258,6 +303,7 @@ async function toggleFullScreen() {
 }
 
 if (options.showModal) {
+  bar.append(more);
   bar.hidden = false;
   stage.classList.add("custom");
   video.controls = false;

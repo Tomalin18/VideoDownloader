@@ -169,8 +169,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate, PlaybackMenuSource
         controller.view.addSubview(host.view)
         host.didMove(toParent: controller)
         NSLayoutConstraint.activate([
-            host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            host.view.bottomAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.bottomAnchor, constant: -110),
+            host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -72),
+            host.view.bottomAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.bottomAnchor, constant: -94),
         ])
         skipButton = host.view
     }
@@ -178,20 +178,28 @@ final class Player: NSObject, AVPlayerViewControllerDelegate, PlaybackMenuSource
     /// Leave the top toolbar and the bottom timeline to AVKit.
     @MainActor
     private func addOptionsButton() {
-        let host = UIHostingController(rootView: PlaybackMenu(source: self) { [weak controller] expanded in
-            controller?.menuExpanded = expanded
-        })
+        let expanded: (Bool) -> Void = { [weak controller] open in controller?.menuExpanded = open }
+        let options = installControl(PlaybackMenu(source: self, onExpansion: expanded))
+        let audio = installControl(AudioTrackMenu(player: player, onExpansion: expanded))
+        let safe = controller.view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            options.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -94),
+            audio.topAnchor.constraint(equalTo: safe.topAnchor, constant: 58),
+        ])
+        controller.installOptions(options, audio: audio)
+    }
+
+    @MainActor
+    private func installControl<Content: View>(_ content: Content) -> UIView {
+        let host = UIHostingController(rootView: content)
         host.view.backgroundColor = .clear
         host.sizingOptions = .intrinsicContentSize
         host.view.translatesAutoresizingMaskIntoConstraints = false
         controller.addChild(host)
         controller.view.addSubview(host.view)
         host.didMove(toParent: controller)
-        NSLayoutConstraint.activate([
-            host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            host.view.topAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.topAnchor, constant: 58),
-        ])
-        controller.installOptions(host.view)
+        host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -16).isActive = true
+        return host.view
     }
 
     @MainActor
@@ -224,7 +232,8 @@ final class Player: NSObject, AVPlayerViewControllerDelegate, PlaybackMenuSource
         controller.view.addSubview(host.view)
         host.didMove(toParent: controller)
         NSLayoutConstraint.activate([
-            host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -72),
+            host.view.leadingAnchor.constraint(greaterThanOrEqualTo: controller.view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             host.view.bottomAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.bottomAnchor, constant: -72),
             host.view.widthAnchor.constraint(lessThanOrEqualToConstant: 340),
         ])
@@ -407,11 +416,12 @@ final class Player: NSObject, AVPlayerViewControllerDelegate, PlaybackMenuSource
 @MainActor
 private final class OptionsTapDelegate: NSObject, UIGestureRecognizerDelegate {
     weak var button: UIView?
+    weak var audio: UIView?
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         var view = touch.view
         while let current = view {
-            if current === button || current is UIControl { return false }
+            if current === button || current === audio || current is UIControl { return false }
             view = current.superview
         }
         return true
@@ -433,7 +443,8 @@ final class PlayerController: AVPlayerViewController {
     private var hideOptions: Task<Void, Never>?
     private let optionsTapDelegate = OptionsTapDelegate()
 
-    func installOptions(_ button: UIView) {
+    func installOptions(_ button: UIView, audio: UIView) {
+        optionsTapDelegate.audio = audio
         optionsButton = button
         optionsTapDelegate.button = button
         let tap = UITapGestureRecognizer(target: self, action: #selector(toggleOptions))
@@ -451,10 +462,11 @@ final class PlayerController: AVPlayerViewController {
     func showOptions(_ visible: Bool) {
         hideOptions?.cancel()
         optionsButton?.isHidden = !visible
+        optionsTapDelegate.audio?.isHidden = !visible
         guard visible, !menuExpanded, !UIAccessibility.isVoiceOverRunning else { return }
         hideOptions = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            self?.optionsButton?.isHidden = true
+            self?.showOptions(false)
         }
     }
 

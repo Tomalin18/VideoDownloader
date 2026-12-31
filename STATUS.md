@@ -2,6 +2,11 @@
 
 核對於 2027-01-01。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
+## 播放控制位置與音軌 · feat/player-control-layout
+
+- 從 dev f156c5b 開發。「⋯」移到右下，右上角只在有多條音軌時顯示切換入口。原生共用 AudioTrackMenu.swift，保留 AVKit 控制列及其音訊／字幕入口。網頁用 audioTracks，瀏覽器未提供時隱藏。
+- Mac 7、iOS 119、Web 3 項及 UI 規則通過。以合成影片驗證 Mac 暫停與 1.37 倍播放中切換英日音軌時字幕選擇不變、單音軌隱藏，Node 檢查語系、重名與無可選音軌情況。尚未合併或部署，待實機確認橫直向、全螢幕及多音軌選單。
+
 ## 播放選單與倍速 · dev 4d855ad · Mac mini 與 TestFlight
 
 - 三端已整合倍速、共用書籤及畫質，原生見 PlaybackMenu 和 BookmarksSheet，網頁見 watch.html、watch.js。CI、UI guards 通過，另查 macOS 試打包 53035685568。main 與公開更新不變。
