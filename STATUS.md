@@ -2,17 +2,12 @@
 
 核對於 2027-01-01。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
-## 播放選單 · feat/player-menu
+## 播放選單與倍速 · dev 4d855ad · Mac mini 與 TestFlight
 
-- 基於 dev 7a8f34a。三端整合倍速、書籤及畫質，原生共用 PlaybackMenu 和 BookmarksSheet，網頁見 watch.html、watch.js。尚未合併、部署或上傳。
+- 三端已整合倍速、共用書籤及畫質，原生見 PlaybackMenu 和 BookmarksSheet，網頁見 watch.html、watch.js。CI、UI guards 通過，另查 macOS 試打包 53035685568。main 與公開更新不變。
+- Mac mini 本機測試版 0.9.0（arm64，Developer ID 簽章，未公證），片庫 build 202612312045。先隔離啟動驗證，停機後備份 App 與完整狀態至 ~/Library/Application Support/VideoDownloader.backup-20270101-4d855ad（Reelden.app 與 state）。主機與片庫已啟動，HTTPS 回傳的 watch.js、app.css 逐位元一致。41 筆工作、15 台配對裝置、進度、書籤、邀請、傳送及設定未變，117 個片庫檔案的路徑、大小與修改時間一致。
+- iPhone 0.9.0（202612312045）含分享擴充，ASC a48aae1e-39cf-455f-90cf-7a55ab199d2f 為 VALID、IN_BETA_TESTING，已核對內部測試群組。未送外測或 App Store 審核。
 - Mac 7、iOS 119、引擎書籤 8、Web 3 項及 UI 規則通過。Mac 合成影片驗證 176 個倍速設定、暫停與播放中換畫質，Node 驗證倍速、語系鍵、書籤請求與錯誤處理。待使用者驗收三端選單、全螢幕、手勢、子母畫面、AirPlay 及跨裝置書籤。瀏覽器僅支援影片原生全螢幕時，需先退出全螢幕才能開啟網頁選單。
-
-## 倍速微調 · dev 71ef0d5 · Mac mini 與 TestFlight
-
-- Mac、iPhone 與網頁已合入 dev，CI、UI guards 與 macOS 試打包通過。原生共用 Reelden/Player/PlaybackSpeed.swift，網頁在 watch.html 和 watch.js。正式版 main 與公開更新不變。
-- Mac mini 本機測試版 0.9.0（arm64，Developer ID 簽章，未公證），片庫 build 202612312028。第一次缺少 updater 設定，已還原舊版，補齊打包設定後用隔離主機驗證再切換。回復點在 ~/Library/Application Support/VideoDownloader.backup-20270101-71ef0d5-r2（Reelden.app 與 state）。主機與片庫已啟動，HTTPS 回傳的 watch.js、app.css 逐位元一致，41 筆工作、15 台配對裝置、進度、書籤、傳送與設定未變，117 個片庫檔案的路徑、大小與修改時間一致。
-- iPhone 0.9.0（202612312028）含分享擴充，ASC cdf5b441-6ab3-4a4f-867b-e8127a1ddc40 為 VALID、IN_BETA_TESTING，已核對內部測試群組。未送外測或 App Store 審核。
-- 既有測試 Mac 7、iOS 119、Web 3 及 UI 規則通過。Mac 合成影片驗證 176 個設定值、邊界、記憶、暫停與續播，抽測 5 個速度的時間進度。Node 以模擬媒體物件驗證 176 個值、切換畫質及儲存受限。待使用者驗收三端面板、全螢幕及實際串流播放。
 
 ## 已整合 · dev
 
