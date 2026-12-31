@@ -24,6 +24,10 @@
     <div class="watch-meta">
       <span>{{ folder }}</span>
       <div class="watch-actions">
+        <button id="speed-toggle" class="small" aria-expanded="false" aria-controls="speed-panel"
+                data-format="{{ t.speed_value }}" hidden>
+          <span class="sr-only">{{ t.speed }}</span><span id="speed-current"></span>
+        </button>
         <label class="quality" hidden><span class="sr-only">{{ t.quality }}</span>
           <select id="quality">
             <option value="">{{ t.quality_original }}</option>
@@ -33,6 +37,17 @@
         <a class="btn small" href="{{ file_url }}">{{ t.save }}</a>
       </div>
     </div>
+    <section id="speed-panel" aria-label="{{ t.speed }}" hidden>
+      <div class="speed-row">
+        <button data-step="-10">{{ t.speed_down_tenth }}</button>
+        <button data-step="-1">{{ t.speed_down }}</button>
+        <output for="speed-slider"></output>
+        <button data-step="1">{{ t.speed_up }}</button>
+        <button data-step="10">{{ t.speed_up_tenth }}</button>
+      </div>
+      <input type="range" id="speed-slider" aria-label="{{ t.speed }}" min="25" max="200" step="1" value="100">
+      <div class="speed-row" id="speed-presets"></div>
+    </section>
     <div class="watch-next">{{ next_link }}</div>
   </main>
 </body>

@@ -36,6 +36,78 @@ let stalledSince = 0;
 let lastSaved = 0;
 let reported = false;
 
+const SPEED_KEY = "video-speed-hundredths";
+const speedToggle = document.querySelector("#speed-toggle");
+const speedPanel = document.querySelector("#speed-panel");
+const speedSlider = document.querySelector("#speed-slider");
+const speedLabel = value => speedToggle.dataset.format.replace("{value}", (value / 100).toFixed(2));
+const minSpeed = Number(speedSlider.min);
+const maxSpeed = Number(speedSlider.max);
+let speed = 100;
+
+function preference(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+function remember(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* Session-only when storage is blocked. */ }
+}
+
+const savedSpeed = Number(preference(SPEED_KEY));
+if (Number.isInteger(savedSpeed) && savedSpeed >= minSpeed && savedSpeed <= maxSpeed) speed = savedSpeed;
+
+function displaySpeed() {
+  const label = speedLabel(speed);
+  document.querySelector("#speed-current").textContent = label;
+  speedPanel.querySelector("output").value = label;
+  speedSlider.value = speed;
+  speedSlider.setAttribute("aria-valuetext", label);
+  for (const button of speedPanel.querySelectorAll("[data-step]")) {
+    button.disabled = Number(button.dataset.step) < 0 ? speed === minSpeed : speed === maxSpeed;
+  }
+  for (const button of speedPanel.querySelectorAll("[data-speed]")) {
+    button.setAttribute("aria-pressed", String(Number(button.dataset.speed) === speed));
+  }
+}
+
+function applySpeed(value) {
+  speed = Math.max(minSpeed, Math.min(maxSpeed, value));
+  video.defaultPlaybackRate = speed / 100;
+  video.playbackRate = speed / 100;
+  remember(SPEED_KEY, speed);
+  displaySpeed();
+}
+
+for (const value of [50, 100, 125, 150, 200]) {
+  const button = document.createElement("button");
+  button.dataset.speed = value;
+  button.textContent = speedLabel(value);
+  button.addEventListener("click", () => applySpeed(value));
+  document.querySelector("#speed-presets").append(button);
+}
+for (const button of speedPanel.querySelectorAll("[data-step]")) {
+  button.addEventListener("click", () => applySpeed(speed + Number(button.dataset.step)));
+}
+speedSlider.addEventListener("input", () => applySpeed(speedSlider.valueAsNumber));
+speedToggle.addEventListener("click", () => {
+  speedPanel.hidden = !speedPanel.hidden;
+  speedToggle.setAttribute("aria-expanded", String(!speedPanel.hidden));
+});
+speedPanel.addEventListener("keydown", event => {
+  if (event.key === "Escape") {
+    speedToggle.click();
+    speedToggle.focus();
+  }
+});
+// A native speed selection also becomes the default for subsequent loads.
+video.addEventListener("ratechange", () => {
+  if (!video.readyState) return;
+  const value = Math.round(video.playbackRate * 100);
+  if (value >= minSpeed && value <= maxSpeed && value !== speed) applySpeed(value);
+});
+displaySpeed();
+speedToggle.hidden = false;
+
 function sourceFor(choice) {
   if (!original) return `${src}?q=${choice === "compact" && variants.includes("compact") ? "compact" : "compat"}`;
   return choice === "compact" && variants.includes("compact") ? `${src}?q=compact` : src;
@@ -45,8 +117,10 @@ function load(choice, at) {
   resumeAt = at;
   requestedAt = performance.now();
   startupMs = null;
+  video.defaultPlaybackRate = speed / 100;
   video.src = sourceFor(choice);
   video.load();
+  video.playbackRate = speed / 100;
 }
 
 function save(final = false) {
@@ -95,9 +169,9 @@ window.addEventListener("pagehide", () => save(true));
 
 if (variants.includes("compact")) {
   quality.closest(".quality").hidden = false;
-  quality.value = localStorage.getItem(QUALITY_KEY) === "compact" ? "compact" : "";
+  quality.value = preference(QUALITY_KEY) === "compact" ? "compact" : "";
   quality.addEventListener("change", () => {
-    localStorage.setItem(QUALITY_KEY, quality.value);
+    remember(QUALITY_KEY, quality.value);
     const at = video.currentTime;
     const playing = !video.paused;
     load(quality.value, at);

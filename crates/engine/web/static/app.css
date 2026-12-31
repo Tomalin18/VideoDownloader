@@ -382,7 +382,16 @@ body.audio .watch-page video { grid-row: 2; aspect-ratio: auto; height: auto; ma
 .plus { width: 18px; height: 18px; }
 
 /* ---------- Watch extras ---------- */
-.watch-actions { display: flex; align-items: center; gap: 8px; }
+#speed-panel {
+  width: min(100% - 24px, 380px); margin: 12px 12px 0 auto; padding: 12px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg);
+}
+.speed-row { display: flex; align-items: center; gap: 4px; }
+.speed-row button { flex: 1; padding: 0; min-width: 44px; font-size: .85rem; }
+.speed-row button[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
+.speed-row output, #speed-current { font-variant-numeric: tabular-nums; }
+#speed-slider { width: 100%; accent-color: var(--accent); padding: 0; cursor: pointer; }
+.watch-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .quality select { min-height: 36px; padding: 0 34px 0 12px; font-size: .85rem; border-radius: 999px; }
 .watch-next { margin-top: 18px; }
 .watch-next:empty { display: none; }

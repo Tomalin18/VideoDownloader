@@ -359,3 +359,10 @@
 "error.download_failed" = "這個網址無法下載。";
 "error.some_rejected" = "無法下載的網址已留在輸入框。";
 "add.checking" = "正在確認能否下載…";
+
+"player.speed" = "播放速度";
+"player.speed_value" = "%.2f×";
+"player.speed_down_tenth" = "−0.1";
+"player.speed_down" = "−0.01";
+"player.speed_up" = "+0.01";
+"player.speed_up_tenth" = "+0.1";

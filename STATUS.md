@@ -1,6 +1,11 @@
 # 工作接續
 
-核對於 2026-12-31。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
+核對於 2027-01-01。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
+
+## 倍速微調 · feat/playback-speed
+
+- 從 dev 84959d2 開發，原生共用 Reelden/Player/PlaybackSpeed.swift，網頁在 watch.html 和 watch.js。尚未合併或部署。
+- 既有測試 Mac 7、iOS 119、Web 3 及 UI 規則通過。Mac 合成影片驗證 176 個設定值、邊界、記憶、暫停與續播，抽測 5 個速度的時間進度。Node 以模擬媒體物件驗證 176 個值、切換畫質及儲存受限。待使用者驗收三端面板、全螢幕及實際串流播放。
 
 ## 已整合 · dev
 

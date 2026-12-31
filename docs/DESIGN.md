@@ -5,6 +5,7 @@
 - 沿用各端現有元件與語意色。iOS 以 apps/ios/Reelden/Views/Theme.swift 為準，深色底、暖金操作、次要資訊降階；危險操作用 destructive 角色加圖示。需二次確認的左滑入口用 DeletePromptButton，只在確認時執行刪除，依主機回傳結果更新清單。原生字體樣式支援動態字級，點按區至少 44pt，純圖示保留語音標籤，尊重減少動態效果。
 - 畫面只保留操作、結果與可行動的錯誤。避免重複提示或內部狀態。網頁文案放 crates/engine/web/zh-TW.json、apps/host/ui/zh-TW.json，原生與分享擴充各用 zh-Hant.lproj/Localizable.strings。網頁樣式及 CI 覆蓋見 [UI guards](ui-guards.md)。
 - 操作前明確告知雲端資料用途。載入、空白、離線、失敗彼此區分；換主機立即清掉前一台內容。沿用原生 TabView、NavigationStack、List、Menu、Picker、swipeActions。
+- 倍速入口顯示目前倍率。iPhone 在書籤下方，Mac 在播放器右上角，隨滑鼠移動顯示，網頁在播放頁的畫質與儲存操作旁。原生使用 Slider，網頁使用 range，搭配 ±0.01、±0.1 與 0.5、1、1.25、1.5、2 倍快捷按鈕。保留系統控制列。
 
 ## 下載目的地
 

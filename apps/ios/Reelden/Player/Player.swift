@@ -123,6 +123,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
             player.seek(to: CMTime(seconds: resumeAt, preferredTimescale: 600))
         }
         lastSaved = resumeAt ?? 0
+        PlaybackSpeed.restore(on: player)
         player.play()
         present()
         showOverlay(false)
@@ -181,7 +182,12 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     /// Leave the top toolbar and the bottom timeline to AVKit.
     @MainActor
     private func addBookmarkButton() {
-        let host = UIHostingController(rootView: BookmarkButton(player: self))
+        let host = UIHostingController(rootView: VStack(spacing: 6) {
+            BookmarkButton(player: self)
+            PlaybackSpeedButton(player: player) { [weak controller] expanded in
+                controller?.speedExpanded = expanded
+            }
+        })
         host.view.backgroundColor = .clear
         host.sizingOptions = .intrinsicContentSize
         host.view.translatesAutoresizingMaskIntoConstraints = false
@@ -191,7 +197,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         NSLayoutConstraint.activate([
             host.view.leadingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
             NSLayoutConstraint(item: host.view!, attribute: .centerY, relatedBy: .equal,
-                               toItem: controller.view, attribute: .centerY, multiplier: 0.7, constant: 0),
+                               toItem: controller.view, attribute: .centerY, multiplier: 0.85, constant: 0),
         ])
         controller.installBookmark(host.view)
     }
@@ -423,6 +429,9 @@ private final class BookmarkTapDelegate: NSObject, UIGestureRecognizerDelegate {
 final class PlayerController: AVPlayerViewController {
     var disappeared: (() -> Void)?
     private(set) weak var bookmarkButton: UIView?
+    var speedExpanded = false {
+        didSet { showBookmark(true) }
+    }
     private var hideBookmark: Task<Void, Never>?
     private let bookmarkTapDelegate = BookmarkTapDelegate()
 
@@ -444,7 +453,7 @@ final class PlayerController: AVPlayerViewController {
     func showBookmark(_ visible: Bool) {
         hideBookmark?.cancel()
         bookmarkButton?.isHidden = !visible
-        guard visible, !UIAccessibility.isVoiceOverRunning else { return }
+        guard visible, !speedExpanded, !UIAccessibility.isVoiceOverRunning else { return }
         hideBookmark = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
             self?.bookmarkButton?.isHidden = true

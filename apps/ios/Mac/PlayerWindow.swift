@@ -10,6 +10,13 @@ struct PlayerWindow: View {
     let videoID: String?
     @State private var playback = Playback()
 
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var speedExpanded = false
+    @State private var lastMotion = Date()
+    @State private var showSpeed = true
+
+    private var speedVisible: Bool { showSpeed || speedExpanded || voiceOver }
+
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             Color.black
@@ -17,6 +24,11 @@ struct PlayerWindow: View {
                           audio: playback.video?.isAudio ?? false,
                           artKey: playback.video?.artKey ?? "",
                           title: playback.video?.title ?? "")
+            PlaybackSpeedButton(player: playback.player) { speedExpanded = $0 }
+                .opacity(speedVisible ? 1 : 0)
+                .allowsHitTesting(speedVisible)
+                .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
             if let next = playback.upNext {
                 UpNext(model: model, video: next, countdown: playback.countdown,
                        play: { playback.play(next, model: model) },
@@ -26,6 +38,16 @@ struct PlayerWindow: View {
             if playback.failed {
                 ContentUnavailableView("player.failed", systemImage: "exclamationmark.triangle")
             }
+        }
+        .onContinuousHover { phase in
+            if case .active = phase, Date().timeIntervalSince(lastMotion) > 0.2 {
+                lastMotion = Date()
+                showSpeed = true
+            }
+        }
+        .task(id: lastMotion) {
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            showSpeed = false
         }
         .ignoresSafeArea()
         .frame(minWidth: 480, minHeight: 270)
@@ -70,6 +92,7 @@ final class Playback {
             player.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
         }
         lastSaved = video.resume ?? 0
+        PlaybackSpeed.restore(on: player)
         player.play()
     }
 
