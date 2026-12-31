@@ -54,6 +54,8 @@ cargo build --release --locked -p video-engine
 (cd apps/host && cargo tauri build --bundles app) # 僅外殼
 ```
 
+本機測試包若啟用自動更新，編譯時也要合併 tauri.release.conf.json，讓 plugins.updater 隨主程式編入。只在 bundle 階段補設定會導致啟動失敗。僅安裝本機 App 時可另覆寫 bundle.createUpdaterArtifacts 為 false，先用隔離狀態驗證能啟動及回傳網頁資源。
+
 ## Mac 原生片庫視窗
 
 `Reelden.app/Contents/Helpers/Reelden Library.app`（SwiftUI，macOS 14 以上；更舊的系統改開內嵌網頁的片庫視窗）。Release 流程在打包前執行 `apps/ios/mac-build.sh`，以 `APPLE_CERTIFICATE`／`APPLE_SIGNING_IDENTITY` 先用 Developer ID 簽好（Hardened Runtime＋時間戳），再由 `tauri.mac-helper.conf.json` 放進主機 App；外層簽章與公證會一併涵蓋，App 自動更新也一起更新。

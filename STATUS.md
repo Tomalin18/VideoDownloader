@@ -2,9 +2,11 @@
 
 核對於 2027-01-01。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
-## 倍速微調 · feat/playback-speed
+## 倍速微調 · dev 71ef0d5 · Mac mini 與 TestFlight
 
-- 從 dev 84959d2 開發，原生共用 Reelden/Player/PlaybackSpeed.swift，網頁在 watch.html 和 watch.js。尚未合併或部署。
+- Mac、iPhone 與網頁已合入 dev，CI、UI guards 與 macOS 試打包通過。原生共用 Reelden/Player/PlaybackSpeed.swift，網頁在 watch.html 和 watch.js。正式版 main 與公開更新不變。
+- Mac mini 本機測試版 0.9.0（arm64，Developer ID 簽章，未公證），片庫 build 202612312028。第一次缺少 updater 設定，已還原舊版，補齊打包設定後用隔離主機驗證再切換。回復點在 ~/Library/Application Support/VideoDownloader.backup-20270101-71ef0d5-r2（Reelden.app 與 state）。主機與片庫已啟動，HTTPS 回傳的 watch.js、app.css 逐位元一致，41 筆工作、15 台配對裝置、進度、書籤、傳送與設定未變，117 個片庫檔案的路徑、大小與修改時間一致。
+- iPhone 0.9.0（202612312028）含分享擴充，ASC cdf5b441-6ab3-4a4f-867b-e8127a1ddc40 為 VALID、IN_BETA_TESTING，已核對內部測試群組。未送外測或 App Store 審核。
 - 既有測試 Mac 7、iOS 119、Web 3 及 UI 規則通過。Mac 合成影片驗證 176 個設定值、邊界、記憶、暫停與續播，抽測 5 個速度的時間進度。Node 以模擬媒體物件驗證 176 個值、切換畫質及儲存受限。待使用者驗收三端面板、全螢幕及實際串流播放。
 
 ## 已整合 · dev
