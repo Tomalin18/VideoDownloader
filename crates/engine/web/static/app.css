@@ -300,6 +300,7 @@ dialog label + select, dialog label + input { margin-bottom: 14px; }
 .watch-page { width: min(100% - 32px, 1180px); padding-top: calc(20px + env(safe-area-inset-top)); }
 .watch-page nav { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
 .player {
+  position: relative;
   border-radius: var(--radius-lg); overflow: hidden; background: #000;
   border: 1px solid var(--line); box-shadow: 0 50px 100px -40px rgba(0, 0, 0, 1), 0 0 0 1px rgba(255, 255, 255, .02);
 }
@@ -382,7 +383,71 @@ body.audio .watch-page video { grid-row: 2; aspect-ratio: auto; height: auto; ma
 .plus { width: 18px; height: 18px; }
 
 /* ---------- Watch extras ---------- */
-.watch-actions { display: flex; align-items: center; gap: 8px; }
+/* The fullscreen container owns the controls as well as the media. */
+.player:fullscreen { display: grid; place-items: center; border: 0; border-radius: 0; }
+.player:fullscreen video { height: 100%; max-height: none; object-fit: contain; }
+.player.custom video { cursor: pointer; }
+.player.custom.idle video { cursor: none; }
+body.audio .player.custom video { height: 0; }
+.transport {
+  position: absolute; inset: auto 0 0; display: flex; align-items: center;
+  padding: 0 max(8px, env(safe-area-inset-right)) max(4px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+  background: linear-gradient(transparent, var(--bg)); flex-wrap: wrap;
+}
+#audio-tracks, .player > #player-options {
+  position: absolute; right: max(8px, env(safe-area-inset-right));
+  width: 44px; height: 44px; margin: 0; padding: 0; border-radius: 50%;
+  background: var(--surface-2); color: var(--text);
+}
+#audio-tracks { top: max(8px, env(safe-area-inset-top)); display: grid; place-items: center; }
+#audio-tracks .icon { width: 20px; height: 20px; }
+#audio-choice { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
+#audio-tracks:focus-within { outline: 2px solid var(--accent); }
+.player > #player-options { bottom: 72px; }
+.transport button { width: 44px; padding: 0; background: transparent; border: none; }
+.transport button:hover { color: var(--accent); }
+.transport .icon, #player-options .icon { width: 20px; height: 20px; }
+.transport input { background: transparent; border: none; accent-color: var(--accent); cursor: pointer; margin: 0; padding: 0; }
+#timeline { flex: 0 0 100%; min-height: 30px; }
+#volume { width: min(14vw, 120px); }
+#clock { margin-right: auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .8rem; font-variant-numeric: tabular-nums; }
+#player-failed { position: absolute; inset: 40% 0 auto; text-align: center; pointer-events: none; }
+.player.idle > :is(.transport, #player-options, #audio-tracks):not(:has(:focus-visible)):not(:focus-visible):not(:hover) {
+  opacity: 0; pointer-events: none;
+}
+#options-panel {
+  position: fixed; inset: auto max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) auto;
+  max-height: calc(100dvh - 48px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  margin: 0; padding: 16px; overscroll-behavior: contain;
+}
+#options-panel::backdrop { background: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; }
+#options-panel header, #options-panel .quality {
+  display: flex; align-items: center; justify-content: space-between; min-height: 48px;
+}
+#options-panel select { width: auto; }
+#options-panel .quality, #bookmarks { border-top: 1px solid var(--line); }
+#speed-panel { margin: 12px 0; }
+#bookmarks summary { cursor: pointer; padding: 14px 0; }
+#mark-form, #marks li { display: flex; align-items: center; gap: 4px; padding: 4px 0; }
+#mark-form input { flex: 1; min-width: 0; }
+#marks button, #mark-form button { padding: 0 8px; }
+#marks button:first-child { flex: 1; justify-content: flex-start; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+#marks button:last-child { color: var(--danger); }
+#mark-empty, #mark-error { margin-top: 8px; color: var(--text-2); }
+@media (max-width: 600px) {
+  #volume { display: none; }
+  #options-panel { inset: auto 0 0; margin: auto; width: 100%; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+}
+@media (max-width: 380px) {
+  .transport button { width: 36px; }
+  #clock { font-size: .72rem; }
+  #options-panel { padding-inline: 10px; }
+}
+.speed-row { display: flex; align-items: center; gap: 4px; }
+.speed-row button { flex: 1; padding: 0; min-width: 44px; font-size: .85rem; }
+.speed-row button[aria-pressed="true"] { color: var(--accent); border-color: currentColor; }
+.speed-row output { font-variant-numeric: tabular-nums; }
+#speed-slider { width: 100%; accent-color: var(--accent); padding: 0; cursor: pointer; }
 .quality select { min-height: 36px; padding: 0 34px 0 12px; font-size: .85rem; border-radius: 999px; }
 .watch-next { margin-top: 18px; }
 .watch-next:empty { display: none; }

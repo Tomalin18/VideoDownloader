@@ -270,11 +270,16 @@ struct AddDownloadView: View {
     @State private var message: String?
 
     var body: some View {
+        let links = DownloadLinks(url)
         Form {
-            TextField("add.url", text: $url, prompt: Text("add.url_hint"))
+            TextField("add.url", text: $url, prompt: Text("add.url_hint"), axis: .vertical)
+                .lineLimit(2...6)
+                .autocorrectionDisabled()
             // The audio toggle sits next to the URL: it changes what is fetched.
             Toggle("add.audio", isOn: $audio).help("add.audio_hint")
-            TextField("add.name", text: $name, prompt: Text("add.name_hint"))
+            if !links.isBatch {
+                TextField("add.name", text: $name, prompt: Text("add.name_hint"))
+            }
             Picker("add.folder", selection: $folder) {
                 ForEach(model.categories, id: \.self) { category in
                     Section(category) {
@@ -284,46 +289,56 @@ struct AddDownloadView: View {
                     }
                 }
             }
-            if let api = model.api { SeriesActions(api: api, url: url, folder: folder, audio: audio) }
+            if !links.isBatch, let api = model.api { SeriesActions(api: api, url: url, folder: folder, audio: audio) }
             if sending { Text("add.checking").foregroundStyle(Theme.secondary) }
             if let message {
                 Text(message).foregroundStyle(Theme.danger)
             }
         }
+        .disabled(sending)
         .formStyle(.grouped)
         .frame(width: 480)
         .navigationTitle(Text("add.title"))
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("add.cancel") { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
-                Button("add.send") { send() }
-                    .disabled(sending || url.trimmingCharacters(in: .whitespaces).isEmpty || folder.isEmpty)
+                Button { send() } label: {
+                    if links.isBatch { Text("add.batch \(links.urls.count)") } else { Text("add.send") }
+                }
+                .disabled(sending || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || folder.isEmpty)
             }
         }
         .onAppear {
             audio = SharedStore.defaults.bool(forKey: "lastAudioOnly")
             let last = SharedStore.defaults.string(forKey: "lastFolder")
             folder = model.folders.contains(last ?? "") ? last! : (model.unfiled.isEmpty ? model.folders.first ?? "" : model.unfiled)
-            if url.isEmpty, let copied = NSPasteboard.general.string(forType: .string),
-               let link = URL(string: copied.trimmingCharacters(in: .whitespacesAndNewlines)),
-               ["http", "https"].contains(link.scheme ?? "") {
-                url = link.absoluteString
+            if url.isEmpty, let copied = NSPasteboard.general.string(forType: .string) {
+                let text = copied.trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.lowercased().hasPrefix("https://") || text.lowercased().hasPrefix("http://") {
+                    url = text
+                }
             }
         }
     }
 
     private func send() {
+        guard !sending, let api = model.api else { return }
         sending = true
         message = nil
         Task {
             do {
-                try await model.api?.add(url: url.trimmingCharacters(in: .whitespaces), folder: folder,
+                try await api.add(url: url.trimmingCharacters(in: .whitespacesAndNewlines), folder: folder,
                                           name: name.trimmingCharacters(in: .whitespaces), audio: audio)
                 SharedStore.defaults.set(folder, forKey: "lastFolder")
                 SharedStore.defaults.set(audio, forKey: "lastAudioOnly")
                 await model.refresh()
                 dismiss()
             } catch {
+                if let failure = error as? APIError, !failure.rejectedURLs.isEmpty {
+                    url = failure.rejectedURLs.joined(separator: "\n")
+                    name = ""
+                    await model.refresh()
+                }
                 message = errorMessage(error)
             }
             sending = false

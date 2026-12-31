@@ -76,7 +76,7 @@ node tests/ui/server.mjs 8799   # 開 http://127.0.0.1:8799/
 
 ## CI 接線
 
-新檔 `.github/workflows/ui-checks.yml`。`changes` job **一定會跑**，用 git diff 做 path filter（`crates/engine/web/`、`apps/host/ui/`、`tools/`、`tests/ui/`、`package*.json`、本 workflow），只有碰到這些檔案才把 `ui-rules`、`ui-browser` 跑起來；沒碰的 PR 這兩個 job 以 `if` 乾淨略過。既有 job 名稱（`test`、`mac-library-tests`、`packaging-guard`、`web-tests`）完全沒動。
+新檔 `.github/workflows/ui-checks.yml`。`changes` job **一定會跑**，用 git diff 做 path filter（`crates/engine/web/`、`apps/host/ui/`、`tools/`、`tests/ui/`、`package*.json`、本 workflow），只有碰到這些檔案才把 `ui-rules`、`ui-browser` 跑起來；沒碰的 PR 這兩個 job 以 `if` 乾淨略過。原生片庫測試和打包檢查由 CI 的 `test (macos-latest)` 執行。
 
 - **要設為必要檢查就設 `ui-guards` 這個 job**（PR #61 QA P3.8）：它 `if: always()` 一定會跑並回報，在 guard 跑綠或乾淨略過時成功、只有真的跑失敗才紅，所以設成 required 也不會卡住沒碰前端的 PR。
 - **供應鏈強化（P3.3／3.4／3.5）**：所有 action 釘 commit SHA（`checkout`、`setup-node`、`cache`、`upload-artifact`）；checkout 一律 `persist-credentials: false`；`npm ci --ignore-scripts`（瀏覽器由獨立的 `playwright install` 步驟取得）；`run` 內所有 `${{ }}` 一律先進 `env` 再在 shell 以雙引號取用，避免 expression injection。

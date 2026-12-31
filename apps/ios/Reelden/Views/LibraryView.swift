@@ -129,11 +129,14 @@ struct FolderView: View {
     var body: some View {
         let videos = model.videos(in: folder)
         let children = model.children(of: folder)
-        List(selection: $selection) {
+        // Keep selection handling off navigation rows while browsing.
+        List(selection: editMode.isEditing ? $selection : nil) {
             ForEach(children, id: \.self) { child in
-                NavigationLink(value: child) { FolderRow(folder: child) }
-                    .selectionDisabled()
-                    .disabled(editMode.isEditing)
+                if editMode.isEditing {
+                    FolderRow(folder: child).selectionDisabled().disabled(true)
+                } else {
+                    NavigationLink(value: child) { FolderRow(folder: child) }
+                }
             }
             if videos.isEmpty && children.isEmpty {
                 Text("library.empty_folder").foregroundStyle(Theme.secondary)

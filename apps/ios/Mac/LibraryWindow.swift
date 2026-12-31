@@ -51,8 +51,9 @@ struct LibraryWindow: View {
         .sheet(item: $adding) { request in AddDownloadView(url: request.url) }
         // Drop a link (from the browser's address bar or a page) to download it.
         .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first(where: { ["http", "https"].contains($0.scheme ?? "") }) else { return false }
-            adding = AddRequest(url: url.absoluteString)
+            let links = urls.filter { ["http", "https"].contains($0.scheme?.lowercased() ?? "") }
+            guard !links.isEmpty else { return false }
+            adding = AddRequest(url: links.map(\.absoluteString).joined(separator: "\n"))
             return true
         } isTargeted: { dropping = $0 }
         .overlay {

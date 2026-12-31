@@ -1,5 +1,5 @@
-// A player window per video: system controls (picture in picture, full screen, AirPlay,
-// speed), resume where you left off, progress saved to the computer, next episode.
+// A player window per video: system controls (picture in picture, full screen, AirPlay),
+// resume where you left off, progress saved to the computer, next episode.
 
 import AVKit
 import Observation
@@ -13,7 +13,7 @@ struct PlayerWindow: View {
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             Color.black
-            PlayerSurface(player: playback.player,
+            PlayerSurface(playback: playback,
                           audio: playback.video?.isAudio ?? false,
                           artKey: playback.video?.artKey ?? "",
                           title: playback.video?.title ?? "")
@@ -22,6 +22,7 @@ struct PlayerWindow: View {
                        play: { playback.play(next, model: model) },
                        cancel: { playback.cancelNext() })
                     .padding(28)
+                    .padding(.trailing, 44)
             }
             if playback.failed {
                 ContentUnavailableView("player.failed", systemImage: "exclamationmark.triangle")
@@ -40,14 +41,15 @@ struct PlayerWindow: View {
 
 @MainActor
 @Observable
-final class Playback {
+final class Playback: PlaybackMenuSource {
     let player = AVPlayer()
     private(set) var video: Video?
     private(set) var upNext: Video?
     private(set) var countdown = 0
     private(set) var failed = false
     private weak var model: AppModel?
-    private var api: API?
+    private(set) var api: API?
+    private(set) var quality: Quality = .original
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var statusObserver: NSKeyValueObservation?
@@ -63,14 +65,26 @@ final class Playback {
         upNext = nil
         failed = false
         countdownTask?.cancel()
-        let item = AVPlayerItem(asset: api.asset(video, quality: .original))
+        quality = .original
+        let item = AVPlayerItem(asset: api.asset(video, quality: quality))
         player.replaceCurrentItem(with: item)
         observe(item)
         if let resume = video.resume {
             player.seek(to: CMTime(seconds: resume, preferredTimescale: 600))
         }
         lastSaved = video.resume ?? 0
+        PlaybackSpeed.restore(on: player)
         player.play()
+    }
+
+    func changeQuality(_ choice: Quality) {
+        guard let video, let api, quality != choice else { return }
+        cancelNext()
+        failed = false
+        quality = choice
+        let item = AVPlayerItem(asset: api.asset(video, quality: choice))
+        player.switchQuality(to: item)
+        observe(item)
     }
 
     func stop() {
@@ -99,9 +113,12 @@ final class Playback {
                                                              queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.ended() }
         }
-        statusObserver = item.observe(\.status) { [weak self] item, _ in
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             let failed = item.status == .failed
-            Task { @MainActor in self?.failed = failed }
+            Task { @MainActor in
+                guard self?.player.currentItem === item else { return }
+                self?.failed = failed
+            }
         }
     }
 
@@ -145,29 +162,80 @@ final class Playback {
 /// For an audio item it shows artwork (gradient + glyph + title) behind the controls
 /// and turns off picture in picture (there is no picture).
 struct PlayerSurface: NSViewRepresentable {
-    let player: AVPlayer
+    let playback: Playback
     var audio = false
     var artKey = ""
     var title = ""
 
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
-        view.player = player
+        view.player = playback.player
         view.controlsStyle = .floating
+        view.speeds = []
         view.showsFullScreenToggleButton = true
         view.showsSharingServiceButton = false
+        context.coordinator.installMenu(for: playback, in: view)
         return view
     }
 
     func updateNSView(_ view: AVPlayerView, context: Context) {
-        if view.player !== player { view.player = player }
+        if view.player !== playback.player { view.player = playback.player }
         view.allowsPictureInPicturePlayback = !audio
         context.coordinator.update(audio: audio, key: artKey, title: title, in: view)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    final class Coordinator {
+    @MainActor
+    final class Coordinator: NSObject {
+        private weak var options: NSView?
+        private weak var tracks: NSView?
+        private var menuExpanded = false
+        private var hideTask: Task<Void, Never>?
+
+        // AVKit can move its view into a separate fullscreen window. Keep
+        // the menu attached to the player, not the original window.
+        func installMenu(for playback: Playback, in view: AVPlayerView) {
+            let expanded: (Bool) -> Void = { [weak self] open in
+                self?.menuExpanded = open
+                self?.reveal()
+            }
+            let button = NSHostingView(rootView: PlaybackMenu(source: playback, onExpansion: expanded))
+            let audio = NSHostingView(rootView: AudioTrackMenu(player: playback.player, onExpansion: expanded))
+            let safe = view.safeAreaLayoutGuide
+            for control: NSView in [button, audio] {
+                control.translatesAutoresizingMaskIntoConstraints = false
+                view.addSubview(control, positioned: .above, relativeTo: nil)
+                control.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16).isActive = true
+            }
+            NSLayoutConstraint.activate([
+                button.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -90),
+                audio.topAnchor.constraint(equalTo: safe.topAnchor, constant: 16),
+            ])
+            options = button
+            tracks = audio
+            view.addTrackingArea(NSTrackingArea(rect: .zero,
+                options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited],
+                owner: self, userInfo: nil))
+            reveal()
+        }
+
+        @objc func mouseEntered(with event: NSEvent) { reveal() }
+        @objc func mouseMoved(with event: NSEvent) { reveal() }
+        @objc func mouseExited(with event: NSEvent) { reveal() }
+
+        private func reveal() {
+            hideTask?.cancel()
+            options?.isHidden = false
+            tracks?.isHidden = false
+            guard !menuExpanded, !NSWorkspace.shared.isVoiceOverEnabled else { return }
+            hideTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                self?.options?.isHidden = true
+                self?.tracks?.isHidden = true
+            }
+        }
+
         private var artwork: NSHostingController<AudioStage>?
         private var shown: String?
 
