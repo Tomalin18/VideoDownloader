@@ -2,9 +2,11 @@
 
 核對於 2027-01-01。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
-## 0.10.1 · fix/remove-player-track-menu
+## 0.10.1 已發布 · main、dev
 
-- 完整合併 dev 0db26ef，包含批次下載、播放器、iPhone 修正、網站登入、相容轉檔、網站解析與 Chrome／Edge 擴充。移除三端額外的音軌選單，保留右下角播放選項與系統音量。1.0.0 和 0.10.0 候選未公開。待驗證跨平台發布與更新。
+- 完整合併 dev 0db26ef，包含批次下載、播放器、iPhone 修正、網站登入、相容轉檔、網站解析與 Chrome／Edge 擴充。移除三端額外的音軌選單，保留右下角播放選項與系統音量。1.0.0 和 0.10.0 候選未公開。[公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.10.1) 對應 1c288e9。
+- Release 53042328058、CI、UI guards 與 macOS 試打包通過。核對雙架構主程式與片庫、Developer ID、Apple 公證、DMG 校驗、六筆更新簽章及九份公開下載，均與草稿核對一致。隔離啟動正式包，確認播放器 JS、CSS 與原始碼一致。
+- Mac 7、iOS 119、Web 3 及 UI 規則通過。未實機操作播放器、驗收 Windows 安裝或使用真實網站帳號。Windows 安裝檔無 Authenticode 簽章。
 - iOS 暫停送審，未上傳 1.0.0 封存。上次 TestFlight 0.9.0（202612312107）已在內測群組。上架偏好為繁中、免費、台灣、手動發布，日後可使用模擬器示範片庫截圖。
 - Mac mini 安裝 0.9.0 本機測試版（098957b），備份在 ~/Library/Application Support/VideoDownloader.backup-20270101-098957b。未操作正式資料，待實機驗收。
 
