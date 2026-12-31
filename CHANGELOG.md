@@ -4,9 +4,9 @@
 
 ## Unreleased
 
-## 0.10.0 - 2027-01-01
+## 0.10.1 - 2027-01-01
 
-- Mac、iPhone 和網頁統一從播放器右下角「⋯」調整倍速、管理共用書籤及切換可用畫質。多音軌影片可從右上角切換音軌，網頁視瀏覽器支援而定。
+- Mac、iPhone 和網頁統一從播放器右下角「⋯」調整倍速、管理共用書籤及切換可用畫質。
 - Mac、iPhone 和網頁播放器可用滑桿、±0.01 和 ±0.1 微調 0.25 至 2 倍的播放速度，並在本機記住選擇。
 - 修正 iPhone 點選子資料夾可能沒有反應。
 - iPhone 片段設定顯示主機狀態，可單獨設定本機自動略過。
@@ -23,7 +23,7 @@
 - Chrome／Edge 擴充功能可從指定網站分享播放來源至片庫草稿。
 - 管理裝置可在「裝置管理」匯入網站的 cookies.txt，用自己的登入狀態下載需要登入的影片。只交給同一網站的下載，內容不回傳也不寫入診斷。
 
-- [公開版本](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.10.0) · [完整差異](https://github.com/Tomalin18/VideoDownloader/compare/v0.9.0...v0.10.0)
+- [公開版本](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.10.1) · [完整差異](https://github.com/Tomalin18/VideoDownloader/compare/v0.9.0...v0.10.1)
 
 ## 0.9.0 - 2026-12-30
 

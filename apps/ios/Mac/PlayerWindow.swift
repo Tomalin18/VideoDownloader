@@ -189,31 +189,23 @@ struct PlayerSurface: NSViewRepresentable {
     @MainActor
     final class Coordinator: NSObject {
         private weak var options: NSView?
-        private weak var tracks: NSView?
         private var menuExpanded = false
         private var hideTask: Task<Void, Never>?
 
         // AVKit can move its view into a separate fullscreen window. Keep
         // the menu attached to the player, not the original window.
         func installMenu(for playback: Playback, in view: AVPlayerView) {
-            let expanded: (Bool) -> Void = { [weak self] open in
-                self?.menuExpanded = open
+            let button = NSHostingView(rootView: PlaybackMenu(source: playback) { [weak self] expanded in
+                self?.menuExpanded = expanded
                 self?.reveal()
-            }
-            let button = NSHostingView(rootView: PlaybackMenu(source: playback, onExpansion: expanded))
-            let audio = NSHostingView(rootView: AudioTrackMenu(player: playback.player, onExpansion: expanded))
-            let safe = view.safeAreaLayoutGuide
-            for control: NSView in [button, audio] {
-                control.translatesAutoresizingMaskIntoConstraints = false
-                view.addSubview(control, positioned: .above, relativeTo: nil)
-                control.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16).isActive = true
-            }
+            })
+            button.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(button, positioned: .above, relativeTo: nil)
             NSLayoutConstraint.activate([
-                button.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -90),
-                audio.topAnchor.constraint(equalTo: safe.topAnchor, constant: 16),
+                button.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+                button.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -90),
             ])
             options = button
-            tracks = audio
             view.addTrackingArea(NSTrackingArea(rect: .zero,
                 options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited],
                 owner: self, userInfo: nil))
@@ -227,12 +219,10 @@ struct PlayerSurface: NSViewRepresentable {
         private func reveal() {
             hideTask?.cancel()
             options?.isHidden = false
-            tracks?.isHidden = false
             guard !menuExpanded, !NSWorkspace.shared.isVoiceOverEnabled else { return }
             hideTask = Task { [weak self] in
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
                 self?.options?.isHidden = true
-                self?.tracks?.isHidden = true
             }
         }
 
