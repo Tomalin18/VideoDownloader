@@ -2,6 +2,11 @@
 
 核對於 2027-01-01。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
+## 播放選單 · feat/player-menu
+
+- 基於 dev 7a8f34a。三端整合倍速、書籤及畫質，原生共用 PlaybackMenu 和 BookmarksSheet，網頁見 watch.html、watch.js。尚未合併、部署或上傳。
+- Mac 7、iOS 119、引擎書籤 8、Web 3 項及 UI 規則通過。Mac 合成影片驗證 176 個倍速設定、暫停與播放中換畫質，Node 驗證倍速、語系鍵、書籤請求與錯誤處理。待使用者驗收三端選單、全螢幕、手勢、子母畫面、AirPlay 及跨裝置書籤。瀏覽器僅支援影片原生全螢幕時，需先退出全螢幕才能開啟網頁選單。
+
 ## 倍速微調 · dev 71ef0d5 · Mac mini 與 TestFlight
 
 - Mac、iPhone 與網頁已合入 dev，CI、UI guards 與 macOS 試打包通過。原生共用 Reelden/Player/PlaybackSpeed.swift，網頁在 watch.html 和 watch.js。正式版 main 與公開更新不變。

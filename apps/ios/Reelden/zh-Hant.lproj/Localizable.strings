@@ -366,3 +366,5 @@
 "player.speed_down" = "−0.01";
 "player.speed_up" = "+0.01";
 "player.speed_up_tenth" = "+0.1";
+"player.options" = "播放選項";
+"player.bookmark_edit" = "編輯書籤";

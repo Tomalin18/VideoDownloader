@@ -19,35 +19,67 @@
              data-src="{{ stream_url }}" data-job="{{ job_id }}" data-position="{{ position }}"
              data-resume="{{ resume }}" data-variants="{{ variants }}" data-original="{{ original }}"
              data-kind="{{ kind }}"></video>
-    </div>
-    <h1>{{ title }}</h1>
-    <div class="watch-meta">
-      <span>{{ folder }}</span>
-      <div class="watch-actions">
-        <button id="speed-toggle" class="small" aria-expanded="false" aria-controls="speed-panel"
-                data-format="{{ t.speed_value }}" hidden>
-          <span class="sr-only">{{ t.speed }}</span><span id="speed-current"></span>
+      <button id="player-options" aria-label="{{ t.player_options }}" aria-haspopup="dialog" aria-controls="options-panel" hidden>
+        <svg class="icon fill" viewBox="0 0 24 24" aria-hidden="true"><circle cx="4" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="20" cy="12" r="2"/></svg>
+      </button>
+      <div class="transport" hidden>
+        <input type="range" id="timeline" min="0" max="0" step="0.1" value="0" aria-label="{{ t.player_seek }}" disabled>
+        <button id="play" aria-label="{{ t.player_play }}" data-alt="{{ t.player_pause }}">
+          <svg class="icon fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3v18l16-9Z"/><path hidden d="M5 3h5v18H5zm9 0h5v18h-5z"/></svg>
         </button>
-        <label class="quality" hidden><span class="sr-only">{{ t.quality }}</span>
+        <span id="clock"></span>
+        <button id="mute" aria-label="{{ t.player_mute }}" data-alt="{{ t.player_unmute }}">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l6 5V4L7 9zM17 8q4 4 0 8"/><path hidden d="M3 9v6h4l6 5V4L7 9zM16 9l6 6m0-6-6 6"/></svg>
+        </button>
+        <input type="range" id="volume" min="0" max="1" step="0.01" value="1" aria-label="{{ t.player_volume }}">
+        <button id="airplay" aria-label="{{ t.player_airplay }}" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16H2V4h20v12h-3M6 21l6-7 6 7Z"/></svg>
+        </button>
+        <button id="pip" aria-label="{{ t.player_pip }}" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="11" y="11" width="8" height="6" rx="1"/></svg>
+        </button>
+        <button id="fullscreen" aria-label="{{ t.player_fullscreen }}" data-alt="{{ t.player_exit }}" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6"/><path hidden d="M9 3v6H3m12-6v6h6m0 6h-6v6m-6 0v-6H3"/></svg>
+        </button>
+      </div>
+      <span id="player-failed" role="alert" hidden>{{ t.player_failed }}</span>
+      <dialog id="options-panel" aria-label="{{ t.player_options }}" data-format="{{ t.speed_value }}">
+        <header><strong>{{ t.speed }}</strong><button class="small" id="close-options">{{ t.close }}</button></header>
+        <section id="speed-panel" aria-label="{{ t.speed }}">
+          <div class="speed-row">
+            <button data-step="-10">{{ t.speed_down_tenth }}</button>
+            <button data-step="-1">{{ t.speed_down }}</button>
+            <output for="speed-slider"></output>
+            <button data-step="1">{{ t.speed_up }}</button>
+            <button data-step="10">{{ t.speed_up_tenth }}</button>
+          </div>
+          <input type="range" id="speed-slider" aria-label="{{ t.speed }}" min="25" max="200" step="1" value="100">
+          <div class="speed-row" id="speed-presets"></div>
+        </section>
+        <label class="quality" hidden><span>{{ t.quality }}</span>
           <select id="quality">
             <option value="">{{ t.quality_original }}</option>
             <option value="compact">{{ t.quality_compact }}</option>
           </select>
         </label>
-        <a class="btn small" href="{{ file_url }}">{{ t.save }}</a>
-      </div>
+        <details id="bookmarks">
+          <summary>{{ t.bookmarks }}</summary>
+          <form id="mark-form">
+            <input id="mark-note" maxlength="500" aria-label="{{ t.bookmark_note }}" placeholder="{{ t.bookmark_note }}">
+            <button type="submit" data-save="{{ t.save_changes }}">{{ t.bookmark_add }}</button>
+            <button type="button" id="cancel-edit" hidden>{{ t.cancel }}</button>
+          </form>
+          <div id="mark-error" role="alert" hidden>{{ t.bookmark_failed }} <button class="small">{{ t.retry }}</button></div>
+          <p id="mark-empty" hidden>{{ t.bookmark_empty }}</p>
+          <ul id="marks" data-edit="{{ t.bookmark_edit }}" data-delete="{{ t.bookmark_delete }}" data-confirm="{{ t.bookmark_confirm }}"></ul>
+        </details>
+      </dialog>
     </div>
-    <section id="speed-panel" aria-label="{{ t.speed }}" hidden>
-      <div class="speed-row">
-        <button data-step="-10">{{ t.speed_down_tenth }}</button>
-        <button data-step="-1">{{ t.speed_down }}</button>
-        <output for="speed-slider"></output>
-        <button data-step="1">{{ t.speed_up }}</button>
-        <button data-step="10">{{ t.speed_up_tenth }}</button>
-      </div>
-      <input type="range" id="speed-slider" aria-label="{{ t.speed }}" min="25" max="200" step="1" value="100">
-      <div class="speed-row" id="speed-presets"></div>
-    </section>
+    <h1>{{ title }}</h1>
+    <div class="watch-meta">
+      <span>{{ folder }}</span>
+      <a class="btn small" href="{{ file_url }}">{{ t.save }}</a>
+    </div>
     <div class="watch-next">{{ next_link }}</div>
   </main>
 </body>

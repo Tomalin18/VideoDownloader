@@ -1,6 +1,6 @@
 // Playback: one AVPlayerViewController for the whole app.
 //
-// System controls give picture in picture, AirPlay, speed, lock screen and
+// System controls give picture in picture, AirPlay, lock screen and
 // background audio. On top: resume where you left off, progress saved to the
 // computer (shared by all devices), the next episode of the folder, and the
 // 720p copy on cellular data.
@@ -11,7 +11,7 @@ import Observation
 import SwiftUI
 
 @Observable
-final class Player: NSObject, AVPlayerViewControllerDelegate {
+final class Player: NSObject, AVPlayerViewControllerDelegate, PlaybackMenuSource {
     private(set) var video: Video?
     /// Next episode, offered when the current one ends.
     private(set) var upNext: Video?
@@ -23,9 +23,10 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
 
     let controller = PlayerController()
     private var pictureInPicture = false
-    private let player = AVPlayer()
+    let player = AVPlayer()
+    private(set) var quality: Quality = .original
     private weak var model: AppModel?
-    private var api: API?
+    private(set) var api: API?
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var statusObserver: NSKeyValueObservation?
@@ -51,6 +52,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     override init() {
         super.init()
         controller.player = player
+        controller.speeds = []
         controller.delegate = self
         controller.allowsPictureInPicturePlayback = true
         controller.canStartPictureInPictureAutomaticallyFromInline = true
@@ -89,21 +91,15 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
             compactOnCellular: UserDefaults.standard.bool(forKey: Self.compactKey),
             connectionSlow: model?.connectionKind.isSlow ?? false,
             autoOnSlow: UserDefaults.standard.bool(forKey: Self.autoCompactKey))
-        let streamed = api.asset(video, quality: compact ? .compact : .original)
+        quality = compact && video.variants.contains("compact") ? .compact : .original
+        let streamed = api.asset(video, quality: quality)
         #if OFFLINE_DOWNLOADS
         // Play the downloaded copy when present (works with no network); otherwise stream.
         let asset = Player.playbackAsset(localFile: model?.offlineFileURL(for: video), streamed: streamed)
         #else
         let asset = streamed
         #endif
-        let item = AVPlayerItem(asset: asset)
-        let title = AVMutableMetadataItem()
-        title.identifier = .commonIdentifierTitle
-        title.value = video.title as NSString
-        let album = AVMutableMetadataItem()
-        album.identifier = .commonIdentifierAlbumName
-        album.value = video.folder.leaf as NSString
-        item.externalMetadata = [title, album]
+        let item = makeItem(video, asset: asset)
         player.replaceCurrentItem(with: item)
         observe(item)
         chapters = []
@@ -149,15 +145,15 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         audioArtwork = host
     }
 
-    /// Full screen with the system controls (close button, swipe down, PiP, AirPlay, speed).
+    /// Full screen with the system controls (close button, swipe down, PiP, AirPlay).
     @MainActor
     private func present() {
         guard controller.presentingViewController == nil, let top = Self.topController() else { return }
         controller.modalPresentationStyle = .fullScreen
         if overlay == nil { addOverlay() }
         if skipButton == nil { addSkipButton() }
-        if controller.bookmarkButton == nil { addBookmarkButton() }
-        controller.showBookmark(true)
+        if controller.optionsButton == nil { addOptionsButton() }
+        controller.showOptions(true)
         top.present(controller, animated: true)
     }
 
@@ -181,12 +177,9 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
 
     /// Leave the top toolbar and the bottom timeline to AVKit.
     @MainActor
-    private func addBookmarkButton() {
-        let host = UIHostingController(rootView: VStack(spacing: 6) {
-            BookmarkButton(player: self)
-            PlaybackSpeedButton(player: player) { [weak controller] expanded in
-                controller?.speedExpanded = expanded
-            }
+    private func addOptionsButton() {
+        let host = UIHostingController(rootView: PlaybackMenu(source: self) { [weak controller] expanded in
+            controller?.menuExpanded = expanded
         })
         host.view.backgroundColor = .clear
         host.sizingOptions = .intrinsicContentSize
@@ -195,11 +188,10 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         controller.view.addSubview(host.view)
         host.didMove(toParent: controller)
         NSLayoutConstraint.activate([
-            host.view.leadingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            NSLayoutConstraint(item: host.view!, attribute: .centerY, relatedBy: .equal,
-                               toItem: controller.view, attribute: .centerY, multiplier: 0.85, constant: 0),
+            host.view.trailingAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+            host.view.topAnchor.constraint(equalTo: controller.view.safeAreaLayoutGuide.topAnchor, constant: 58),
         ])
-        controller.installBookmark(host.view)
+        controller.installOptions(host.view)
     }
 
     @MainActor
@@ -245,27 +237,29 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         if visible, let overlay { overlay.superview?.bringSubviewToFront(overlay) }
     }
 
-    // MARK: Bookmarks
-
-    /// The current playback position in seconds (0 when nothing is loaded yet).
-    var positionSeconds: Double {
-        let seconds = player.currentItem?.currentTime().seconds ?? 0
-        return seconds.isFinite ? max(0, seconds) : 0
+    private func makeItem(_ video: Video, asset: AVAsset) -> AVPlayerItem {
+        let item = AVPlayerItem(asset: asset)
+        let title = AVMutableMetadataItem()
+        title.identifier = .commonIdentifierTitle
+        title.value = video.title as NSString
+        let album = AVMutableMetadataItem()
+        album.identifier = .commonIdentifierAlbumName
+        album.value = video.folder.leaf as NSString
+        item.externalMetadata = [title, album]
+        return item
     }
 
-    /// Jumps to `seconds` (used when a bookmark is tapped).
     @MainActor
-    func seek(to seconds: Double) {
-        player.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600))
-    }
-
-    /// Presents the bookmarks list over the player.
-    @MainActor
-    func presentBookmarks() {
-        guard let video, let api = model?.api else { return }
-        controller.showBookmark(false)
-        let sheet = UIHostingController(rootView: BookmarksSheet(player: self, api: api, video: video))
-        controller.present(sheet, animated: true)
+    func changeQuality(_ choice: Quality) {
+        guard let video, let api, quality != choice else { return }
+        cancelNext()
+        failed = false
+        showOverlay(false)
+        quality = choice
+        let item = makeItem(video, asset: api.asset(video, quality: choice))
+        player.switchQuality(to: item)
+        observe(item)
+        loadChapters(for: video, into: item)
     }
 
     @MainActor
@@ -286,16 +280,19 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
     private func observe(_ item: AVPlayerItem) {
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 1), queue: .main) { [weak self] time in
-            guard let self, abs(time.seconds - self.lastSaved) >= 10 else { return }
-            self.saveNow()
+            MainActor.assumeIsolated {
+                guard let self, abs(time.seconds - self.lastSaved) >= 10 else { return }
+                self.saveNow()
+            }
         }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.finished() }
         }
-        statusObserver = item.observe(\.status) { [weak self] item, _ in
+        statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             if item.status == .failed {
                 DispatchQueue.main.async {
+                    guard self?.player.currentItem === item else { return }
                     self?.failed = true
                     self?.showOverlay(true)
                 }
@@ -348,6 +345,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
         skipTarget = nil
     }
 
+    @MainActor
     private func saveNow() {
         guard let api, let video, let item = player.currentItem else { return }
         let seconds = item.currentTime().seconds
@@ -407,7 +405,7 @@ final class Player: NSObject, AVPlayerViewControllerDelegate {
 }
 
 @MainActor
-private final class BookmarkTapDelegate: NSObject, UIGestureRecognizerDelegate {
+private final class OptionsTapDelegate: NSObject, UIGestureRecognizerDelegate {
     weak var button: UIView?
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -428,41 +426,41 @@ private final class BookmarkTapDelegate: NSObject, UIGestureRecognizerDelegate {
 /// Tells the player when it was closed (close button or swipe down).
 final class PlayerController: AVPlayerViewController {
     var disappeared: (() -> Void)?
-    private(set) weak var bookmarkButton: UIView?
-    var speedExpanded = false {
-        didSet { showBookmark(true) }
+    private(set) weak var optionsButton: UIView?
+    var menuExpanded = false {
+        didSet { showOptions(true) }
     }
-    private var hideBookmark: Task<Void, Never>?
-    private let bookmarkTapDelegate = BookmarkTapDelegate()
+    private var hideOptions: Task<Void, Never>?
+    private let optionsTapDelegate = OptionsTapDelegate()
 
-    func installBookmark(_ button: UIView) {
-        bookmarkButton = button
-        bookmarkTapDelegate.button = button
-        let tap = UITapGestureRecognizer(target: self, action: #selector(toggleBookmark))
+    func installOptions(_ button: UIView) {
+        optionsButton = button
+        optionsTapDelegate.button = button
+        let tap = UITapGestureRecognizer(target: self, action: #selector(toggleOptions))
         tap.cancelsTouchesInView = false
-        tap.delegate = bookmarkTapDelegate
+        tap.delegate = optionsTapDelegate
         view.addGestureRecognizer(tap)
     }
 
     // AVKit's transport-bar visibility callback is tvOS-only. Follow taps
     // without claiming AVKit's gestures, and expire the button independently.
-    @objc private func toggleBookmark() {
-        showBookmark(bookmarkButton?.isHidden == true)
+    @objc private func toggleOptions() {
+        if !menuExpanded && !UIAccessibility.isVoiceOverRunning { showOptions(optionsButton?.isHidden == true) }
     }
 
-    func showBookmark(_ visible: Bool) {
-        hideBookmark?.cancel()
-        bookmarkButton?.isHidden = !visible
-        guard visible, !speedExpanded, !UIAccessibility.isVoiceOverRunning else { return }
-        hideBookmark = Task { [weak self] in
+    func showOptions(_ visible: Bool) {
+        hideOptions?.cancel()
+        optionsButton?.isHidden = !visible
+        guard visible, !menuExpanded, !UIAccessibility.isVoiceOverRunning else { return }
+        hideOptions = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            self?.bookmarkButton?.isHidden = true
+            self?.optionsButton?.isHidden = true
         }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        showBookmark(false)
+        showOptions(false)
         if isBeingDismissed || presentingViewController == nil { disappeared?() }
     }
 }

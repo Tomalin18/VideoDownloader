@@ -1,8 +1,7 @@
 import AVFoundation
 import SwiftUI
 
-// Hundredths keep repeated ±0.01 adjustments exact. AVKit's own speed menu
-// updates defaultRate too, so keep each window's controls tied to its player.
+// Hundredths keep repeated ±0.01 adjustments exact.
 enum PlaybackSpeed {
     static let range = 25...200
     static let key = "playbackSpeedHundredths"
@@ -13,17 +12,114 @@ enum PlaybackSpeed {
     }
 
     static func apply(_ value: Int, to player: AVPlayer) {
-        let rate = Float(min(range.upperBound, max(range.lowerBound, value))) / 100
+        let clamped = min(range.upperBound, max(range.lowerBound, value))
+        let rate = Float(clamped) / 100
         let playing = player.rate > 0
+        UserDefaults.standard.set(clamped, forKey: key)
         player.defaultRate = rate
         if playing { player.rate = rate }
     }
 }
 
-struct PlaybackSpeedButton: View {
-    let player: AVPlayer
+extension AVPlayer {
+    @MainActor
+    func switchQuality(to item: AVPlayerItem) {
+        let time = currentTime()
+        let playing = timeControlStatus != .paused
+        let speed = defaultRate
+        pause()
+        replaceCurrentItem(with: item)
+        defaultRate = speed
+        if time.isNumeric { seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) }
+        if playing { play() }
+    }
+}
+
+protocol PlaybackMenuSource: AnyObject {
+    @MainActor var player: AVPlayer { get }
+    @MainActor var video: Video? { get }
+    @MainActor var api: API? { get }
+    @MainActor var quality: Quality { get }
+    @MainActor func changeQuality(_ choice: Quality)
+}
+
+struct PlaybackMenu: View {
+    let source: any PlaybackMenuSource
     let onExpansion: (Bool) -> Void
     @State private var expanded = false
+    @State private var bookmarks = false
+
+    var body: some View {
+        Button {
+            bookmarks = false
+            expanded = true
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.headline)
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(.ultraThinMaterial, in: Circle())
+                .environment(\.colorScheme, .dark)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("player.options"))
+        .onChange(of: expanded) { _, value in onExpansion(value) }
+        .onChange(of: source.video?.id) { _, _ in expanded = false }
+        #if os(iOS)
+        .sheet(isPresented: $expanded) {
+            panel
+                .presentationDetents([.height(380), .large])
+                .presentationDragIndicator(.visible)
+        }
+        #else
+        .popover(isPresented: $expanded) {
+            panel.frame(width: 370, height: bookmarks ? 430 : 340)
+        }
+        #endif
+    }
+
+    @ViewBuilder private var panel: some View {
+        if bookmarks, let api = source.api, let video = source.video {
+            BookmarksSheet(player: source.player, api: api, video: video,
+                           back: { bookmarks = false }, close: { expanded = false })
+                .id(video.id)
+        } else {
+            ScrollView {
+                VStack(spacing: 0) {
+                    SpeedControls(player: source.player)
+                    Divider()
+                    Button { bookmarks = true } label: {
+                        HStack {
+                            Label("player.bookmarks", systemImage: "bookmark")
+                            Spacer()
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                        }
+                        .frame(minHeight: 48).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if let video = source.video, !video.isAudio,
+                       video.variants.contains("compact"), source.player.currentItem?.asset.isPlayableOffline != true {
+                        Divider()
+                        Picker("player.quality", selection: Binding(get: { source.quality }, set: source.changeQuality)) {
+                            Text("player.quality.original").tag(Quality.original)
+                            Text("player.quality.compact").tag(Quality.compact)
+                        }
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal)
+            }
+        }
+    }
+}
+
+private extension AVAsset {
+    var isPlayableOffline: Bool { (self as? AVURLAsset)?.url.isFileURL == true }
+}
+
+private struct SpeedControls: View {
+    let player: AVPlayer
     @State private var speed = 100
 
     private func label(_ value: Int) -> String {
@@ -31,35 +127,10 @@ struct PlaybackSpeedButton: View {
     }
 
     var body: some View {
-        Button { expanded = true } label: {
-            Text(label(speed))
-                .font(.subheadline.weight(.semibold)).monospacedDigit()
-                .foregroundStyle(.white)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 44)
-                .background(.ultraThinMaterial, in: Capsule())
-        }
-        .onChange(of: expanded) { _, value in onExpansion(value) }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Text("player.speed"))
-        .accessibilityValue(label(speed))
-        .environment(\.colorScheme, .dark)
-        .onAppear { speed = Int((player.defaultRate * 100).rounded()) }
-        .onReceive(player.publisher(for: \.defaultRate, options: [.new]).removeDuplicates()) { rate in
-            let value = Int((rate * 100).rounded())
-            guard PlaybackSpeed.range.contains(value) else { return }
-            speed = value
-            UserDefaults.standard.set(value, forKey: PlaybackSpeed.key)
-        }
-        #if os(iOS)
-        .sheet(isPresented: $expanded) {
-            ScrollView { controls }
-                .presentationDetents([.height(246), .large])
-                .presentationDragIndicator(.visible)
-        }
-        #else
-        .popover(isPresented: $expanded) { controls.frame(width: 360) }
-        #endif
+        controls
+            .onReceive(player.publisher(for: \.defaultRate).removeDuplicates()) { rate in
+                speed = Int((rate * 100).rounded())
+            }
     }
 
     private var controls: some View {
@@ -91,7 +162,7 @@ struct PlaybackSpeedButton: View {
         .lineLimit(1)
         .minimumScaleFactor(0.7)
         .tint(Theme.accent)
-        .padding()
+        .padding(.vertical)
     }
 
     private func adjust(_ delta: Int, _ title: LocalizedStringKey) -> some View {
