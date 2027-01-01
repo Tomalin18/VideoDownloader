@@ -254,6 +254,19 @@ impl Media {
             .collect()
     }
 
+    /// Whether an H.264 file switches encoder settings part-way, as streams with
+    /// spliced-in ads do. The MP4 header describes only the first set; iPhone and
+    /// iPad refuse such a file and may then fail every other video until restarted.
+    /// Copies out just the parameter sets, so this costs one read of the file.
+    /// Other codecs and failed checks count as not mixed.
+    pub fn mixed_h264(&self, path: &Path, cancel: impl Fn() -> bool) -> bool {
+        let Some(ffmpeg) = self.ffmpeg() else { return false };
+        let mut command = media_command(&ffmpeg);
+        command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i"]).arg(path)
+            .args(["-map", "0:V:0", "-c", "copy", "-bsf:v", "filter_units=pass_types=7", "-f", "h264", "pipe:1"]);
+        run_until(&mut command, Duration::from_secs(600), cancel).is_some_and(|stream| distinct_units(&stream) > 1)
+    }
+
     /// Which variants this file should get.
     pub fn wanted(&self, probe: &Probe) -> Vec<Variant> {
         // Audio-only files have no video stream to transcode or shrink.
@@ -291,6 +304,22 @@ impl Media {
     /// Prepare an incompatible Instagram download inside its private job
     /// directory before the original file can be exposed to native players.
     pub fn prepare_mp4(&self, path: &Path, source: &Probe, cancel: impl Fn() -> bool) -> Option<String> {
+        self.convert_mp4(path, source, &[], cancel)
+    }
+
+    /// Re-encodes a file found by [`Self::mixed_h264`] with one set of settings.
+    /// A splice can stamp a single frame minutes ahead, which leaves players waiting
+    /// for a picture: place such a frame right after the previous one. Keep every
+    /// frame's own time, as ads and programme often differ in frame rate.
+    pub fn unify_mp4(&self, path: &Path, source: &Probe, cancel: impl Fn() -> bool) -> Option<String> {
+        self.convert_mp4(path, source, &[
+            "-vf", "setpts='if(gt(PTS-PREV_INPTS,5/TB),PREV_OUTPTS+0.04/TB,PTS)',scale='min(1920,iw)':-2",
+            "-fps_mode", "passthrough", "-enc_time_base:v", "1/90000",
+        ], cancel)
+    }
+
+    /// `extra` comes after the shared arguments, so it overrides them.
+    fn convert_mp4(&self, path: &Path, source: &Probe, extra: &[&str], cancel: impl Fn() -> bool) -> Option<String> {
         let target = path.with_extension("mp4");
         if target != path && target.exists() { return None; }
         let name = target.file_name()?.to_str()?.to_owned();
@@ -298,7 +327,7 @@ impl Media {
         let mut command = media_command(&self.ffmpeg()?);
         command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-n", "-protocol_whitelist", "file", "-i"])
             .arg(path).args(["-map", "0:V:0", "-map", "0:a:0?", "-sn"])
-            .args(Variant::Compat.arguments()).arg(&tmp);
+            .args(Variant::Compat.arguments()).args(extra).arg(&tmp);
         lower_priority(&mut command);
         let valid = run_until(&mut command, Duration::from_secs(3600), cancel).is_some()
             && self.probe(&tmp).is_some_and(|p| p.web_friendly && p.has_video
@@ -412,6 +441,29 @@ impl Media {
         let _ = fs::remove_file(&temporary);
         None
     }
+}
+
+/// Number of different NAL units in an Annex B stream.
+fn distinct_units(stream: &[u8]) -> usize {
+    let mut units = std::collections::HashSet::new();
+    let (mut start, mut at) = (None, 0);
+    let mut add = |unit: &[u8]| {
+        // Zeros before a start code are padding; a unit never ends in zero.
+        if let Some(end) = unit.iter().rposition(|b| *b != 0) {
+            units.insert(unit[..=end].to_vec());
+        }
+    };
+    while at + 3 <= stream.len() {
+        if stream[at..at + 3] == [0, 0, 1] {
+            if let Some(start) = start { add(&stream[start..at]); }
+            at += 3;
+            start = Some(at);
+        } else {
+            at += 1;
+        }
+    }
+    if let Some(start) = start { add(&stream[start..]); }
+    units.len()
 }
 
 /// ffprobe/ffmpeg can block forever opening a file, e.g. while macOS waits for
@@ -609,6 +661,42 @@ mod tests {
         assert!(media.probe(&copy).unwrap().web_friendly);
         let thumb = media.thumbnail(&source).unwrap();
         assert!(fs::metadata(thumb).unwrap().len() > 500);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Needs ffmpeg/ffprobe on PATH (Homebrew); skipped otherwise.
+    #[test]
+    fn spliced_h264_settings_are_detected_and_unified() {
+        let tools = crate::download::Tools::detect(None, None);
+        let (Some(ffmpeg), Some(ffprobe)) = (tools.find("ffmpeg"), tools.find("ffprobe")) else {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("video-spliced-{}", video_core::devices::token(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let mut joined = Vec::new();
+        for profile in ["main", "high"] {
+            let part = dir.join(format!("{profile}.ts"));
+            assert!(Command::new(&ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24:duration=2",
+                       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", profile])
+                .arg(&part).status().unwrap().success());
+            joined.extend(fs::read(&part).unwrap());
+            let plain = dir.join(format!("{profile}.mp4"));
+            assert!(Command::new(&ffmpeg).args(["-v", "error", "-i"]).arg(&part).args(["-c", "copy"])
+                .arg(&plain).status().unwrap().success());
+        }
+        fs::write(dir.join("joined.ts"), joined).unwrap();
+        let source = dir.join("joined.mp4");
+        assert!(Command::new(&ffmpeg).args(["-v", "error", "-i"]).arg(dir.join("joined.ts")).args(["-c", "copy"])
+            .arg(&source).status().unwrap().success());
+        let media = Media::new(Some(ffmpeg), Some(ffprobe), &dir);
+        assert!(!media.mixed_h264(&dir.join("main.mp4"), || false));
+        assert!(media.mixed_h264(&source, || false));
+        let probe = media.probe(&source).unwrap();
+        assert!(probe.web_friendly, "the header alone looks playable");
+        assert_eq!(media.unify_mp4(&source, &probe, || false).as_deref(), Some("joined.mp4"));
+        assert!(!media.mixed_h264(&source, || false));
         let _ = fs::remove_dir_all(dir);
     }
 

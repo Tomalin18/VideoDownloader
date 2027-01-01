@@ -802,6 +802,19 @@ impl Engine {
                             let _ = std::fs::remove_file(directory.join(&*file));
                             return retry::Step::Retry(reason);
                         }
+                        let stop = || control.canceled() || self.stopping.load(Ordering::SeqCst);
+                        // Spliced streams look fine in the header but break iPhone playback.
+                        // Keep the original if it cannot be unified; it still plays elsewhere.
+                        if let Some(original) = probe.as_ref().filter(|p| !audio && p.has_video && p.web_friendly) {
+                            let path = directory.join(&*file);
+                            if self.media.mixed_h264(&path, stop) {
+                                diag.fixed("  Stage: compatible MP4");
+                                if let Some(converted) = self.media.unify_mp4(&path, original, stop) {
+                                    if converted != *file { let _ = std::fs::remove_file(&path); }
+                                    *file = converted;
+                                }
+                            }
+                        }
                         if let Some(original) = probe.filter(|p| require_video && !p.web_friendly) {
                             diag.fixed("  Stage: compatible MP4");
                             let Some(converted) = self.media.prepare_mp4(&directory.join(&*file), &original,
