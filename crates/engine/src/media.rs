@@ -674,24 +674,20 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("video-spliced-{}", video_core::devices::token(6)));
         fs::create_dir_all(&dir).unwrap();
-        let run = |args: &[&str], input: &Path, output: &Path| {
-            let made = Command::new(&ffmpeg).args(["-v", "error", "-i"]).arg(input).args(args).arg(output).output().unwrap();
+        let run = |args: &[&str], output: &Path| {
+            let made = Command::new(&ffmpeg).args(["-v", "error"]).args(args).arg(output).output().unwrap();
             assert!(made.status.success(), "{args:?}: {} {}", made.status, String::from_utf8_lossy(&made.stderr));
         };
-        let mut joined = Vec::new();
+        // Join MP4 parts directly: the static Linux build of ffmpeg 7.0.2 crashes
+        // when it copies an MPEG-TS file into MP4.
         for profile in ["main", "high"] {
-            let part = dir.join(format!("{profile}.ts"));
-            let made = Command::new(&ffmpeg)
-                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24:duration=2",
-                       "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", profile])
-                .arg(&part).output().unwrap();
-            assert!(made.status.success(), "{} {}", made.status, String::from_utf8_lossy(&made.stderr));
-            joined.extend(fs::read(&part).unwrap());
-            run(&["-c", "copy"], &part, &dir.join(format!("{profile}.mp4")));
+            run(&["-f", "lavfi", "-i", "testsrc=size=320x240:rate=24:duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                  "-profile:v", profile, "-x264-params", "repeat-headers=1"], &dir.join(format!("{profile}.mp4")));
         }
-        fs::write(dir.join("joined.ts"), joined).unwrap();
+        let list = dir.join("parts.txt");
+        fs::write(&list, "file 'main.mp4'\nfile 'high.mp4'\n").unwrap();
         let source = dir.join("joined.mp4");
-        run(&["-c", "copy"], &dir.join("joined.ts"), &source);
+        run(&["-f", "concat", "-i", list.to_str().unwrap(), "-c", "copy"], &source);
         let media = Media::new(Some(ffmpeg), Some(ffprobe), &dir);
         assert!(!media.mixed_h264(&dir.join("main.mp4"), || false));
         assert!(media.mixed_h264(&source, || false));
