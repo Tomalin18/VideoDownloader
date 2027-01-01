@@ -82,6 +82,7 @@ pub fn router(engine: Shared) -> Router {
         .route("/api/bookmark/{bookmark_id}/{action}", post(change_bookmark))
         .route("/api/trim/{job_id}/{position}", get(trim_status).post(start_trim))
         .route("/api/trim/{job_id}/{position}/cancel", post(cancel_trim))
+        .route("/api/trims/{trim_id}/{action}", post(change_trim))
         .route("/api/origins", get(origins))
         .route("/api/connection", get(connection))
         .route("/api/lan", get(lan_descriptor))
@@ -370,7 +371,7 @@ async fn list_jobs(State(engine): State<Shared>) -> Response {
     }));
     Json(json!({
         "jobs": jobs, "folders": folders, "categories": engine.layout.categories(), "unfiled": engine.unfiled(),
-        "disk": mounted, "space": space,
+        "disk": mounted, "space": space, "trims": engine.trim_list(),
     })).into_response()
 }
 
@@ -1083,6 +1084,11 @@ async fn start_trim(State(engine): State<Shared>, Params((job_id, position)): Pa
 
 async fn cancel_trim(State(engine): State<Shared>, Params((job_id, position)): Params<(String, usize)>) -> Response {
     outcome(engine.cancel_trim(&job_id, position))
+}
+
+/// Cancels a cut in the activity list or removes a settled one from it.
+async fn change_trim(State(engine): State<Shared>, Params((trim_id, action)): Params<(String, String)>) -> Response {
+    outcome(engine.change_trim(&trim_id, &action))
 }
 
 async fn manifest(State(engine): State<Shared>) -> Response {

@@ -262,3 +262,36 @@ struct TrimSheet: View {
         }
     }
 }
+
+/// A cut in the downloads list: what it does, how far it is, or why it failed.
+struct TrimRow: View {
+    let trim: TrimTask
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(trim.title).font(.subheadline.weight(.medium)).lineLimit(2)
+            HStack {
+                if let name = trim.saved_as { Text("trim.saving_as \(name)").lineLimit(1) } else { Text("trim.removing") }
+                Spacer()
+                status.foregroundStyle(trim.status == "failed" ? Theme.danger : Theme.secondary).monospacedDigit()
+            }
+            .font(.caption).foregroundStyle(Theme.secondary)
+            if trim.status == "running" { ProgressView(value: Double(trim.percent), total: 100).controlSize(.small) }
+            if trim.status == "failed" {
+                Text(errorMessage(APIError(code: trim.error ?? "trim_failed", status: 409)))
+                    .font(.caption).foregroundStyle(Theme.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var status: Text {
+        switch trim.status {
+        case "queued": Text("downloads.queued")
+        case "running": Text("trim.running \(trim.percent)")
+        case "done": Text("trim.done")
+        default: Text("downloads.failed")
+        }
+    }
+}

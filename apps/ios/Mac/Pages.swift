@@ -119,17 +119,20 @@ struct Poster: View {
 
 struct DownloadsPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
     @Binding var adding: AddRequest?
 
     var body: some View {
         List {
+            ForEach(model.trims.filter(\.isActive)) { trimLine($0) }
             ForEach(model.downloading) { job in
                 JobLine(job: job)
                     .contextMenu { actions(job) }
             }
+            ForEach(model.trims.filter { !$0.isActive }) { trimLine($0) }
         }
         .overlay {
-            if model.downloading.isEmpty {
+            if model.downloading.isEmpty && model.trims.isEmpty {
                 ContentUnavailableView {
                     Label("downloads.empty", systemImage: "arrow.down.circle")
                 } actions: {
@@ -138,6 +141,26 @@ struct DownloadsPage: View {
             }
         }
         .navigationTitle(Text("tab.downloads"))
+    }
+
+    private func trimLine(_ trim: TrimTask) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: trim.status == "failed" ? "exclamationmark.circle" : "scissors")
+                .foregroundStyle(trim.status == "failed" ? Theme.danger : Theme.accent)
+            TrimRow(trim: trim)
+            if trim.isActive {
+                Button("downloads.cancel") { change(trim, "cancel") }
+            } else {
+                if let video = model.result(of: trim), video.isPlayable {
+                    Button("video.play") { openWindow(id: "player", value: video.id) }
+                }
+                Button("downloads.remove") { change(trim, "remove") }
+            }
+        }
+    }
+
+    private func change(_ trim: TrimTask, _ action: String) {
+        Task { _ = await model.change { try await $0.change(trim, action) } }
     }
 
     @ViewBuilder

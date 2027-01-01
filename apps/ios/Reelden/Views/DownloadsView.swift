@@ -12,7 +12,11 @@ struct DownloadsView: View {
         let files = center.filter != .media && model.api?.host.isDemo == false
         let media = center.filter != .files
         let jobs = media ? model.downloading : []
-        let videos = media ? model.videos : []
+        let trims = media ? model.trims : []
+        let trimmed = trims.filter(\.isDone)
+        // A cut's own row already opens its video.
+        let results = Set(trimmed.map(\.resultID))
+        let videos = media ? model.videos.filter { !results.contains($0.id) } : []
         let complete = files ? center.items.filter { $0.status == "done" } : []
         List {
             if model.api?.host.isDemo == false {
@@ -30,11 +34,28 @@ struct DownloadsView: View {
                     .foregroundStyle(Theme.danger)
             }
             if files && center.offline { Label("transfer.offline", systemImage: "wifi.slash") }
-            group("downloads.active", jobs.filter(\.isActive), files ? center.active : [], files && center.importing)
-            group("downloads.attention", jobs.filter { !$0.isActive }, files ? center.failed : [], false)
-            if !complete.isEmpty || !videos.isEmpty {
+            group("downloads.active", jobs.filter(\.isActive), files ? center.active : [], files && center.importing,
+                  trims.filter(\.isActive))
+            group("downloads.attention", jobs.filter { !$0.isActive }, files ? center.failed : [], false,
+                  trims.filter { $0.status == "failed" })
+            if !complete.isEmpty || !videos.isEmpty || !trimmed.isEmpty {
                 Section("downloads.completed") {
                     fileRows(Array(complete.prefix(expanded ? complete.count : 3)))
+                    ForEach(trimmed.prefix(expanded ? trimmed.count : 3)) { trim in
+                        Group {
+                            if let video = model.result(of: trim) {
+                                PlayButton(video: video) {
+                                    HStack {
+                                        trimLabel(trim)
+                                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.secondary)
+                                    }.contentShape(.rect)
+                                }
+                            } else {
+                                trimLabel(trim)
+                            }
+                        }
+                        .swipeActions(allowsFullSwipe: false) { remove(trim) }
+                    }
                     ForEach(videos.prefix(expanded ? videos.count : 3)) { video in
                         PlayButton(video: video) {
                             HStack {
@@ -49,11 +70,11 @@ struct DownloadsView: View {
                             }.contentShape(.rect).padding(.vertical, 4)
                         }
                     }
-                    if complete.count > 3 || videos.count > 3 {
+                    if complete.count > 3 || videos.count > 3 || trimmed.count > 3 {
                         Button(expanded ? "downloads.less" : "downloads.more") { expanded.toggle() }
                     }
                 }
-            } else if jobs.isEmpty && (!files || (center.active.isEmpty && center.failed.isEmpty && !center.importing && !center.offline)) {
+            } else if jobs.isEmpty && trims.isEmpty && (!files || (center.active.isEmpty && center.failed.isEmpty && !center.importing && !center.offline)) {
                 ContentUnavailableView("downloads.none", systemImage: "tray").listRowBackground(Color.clear)
             }
         }
@@ -80,11 +101,21 @@ struct DownloadsView: View {
     }
 
     @ViewBuilder
-    private func group(_ title: LocalizedStringKey, _ jobs: [Job], _ files: [Transfer], _ preparing: Bool) -> some View {
-        if preparing || !jobs.isEmpty || !files.isEmpty {
+    private func group(_ title: LocalizedStringKey, _ jobs: [Job], _ files: [Transfer], _ preparing: Bool,
+                       _ trims: [TrimTask]) -> some View {
+        if preparing || !jobs.isEmpty || !files.isEmpty || !trims.isEmpty {
             Section(title) {
                 if preparing { ProgressView("transfer.preparing") }
                 fileRows(files)
+                ForEach(trims) { trim in
+                    trimLabel(trim).swipeActions(allowsFullSwipe: false) {
+                        if trim.isActive {
+                            Button("downloads.cancel", systemImage: "xmark", role: .destructive) { change(trim, "cancel") }.labelStyle(.iconOnly)
+                        } else {
+                            remove(trim)
+                        }
+                    }
+                }
                 ForEach(jobs) { job in
                     HStack {
                         Image(systemName: job.isActive ? "arrow.down.circle" : "exclamationmark.circle")
@@ -156,6 +187,25 @@ struct DownloadsView: View {
             } else {
                 notifications = (try? await service.requestAuthorization(options: [.alert, .sound])) == true
             }
+        }
+    }
+
+    private func trimLabel(_ trim: TrimTask) -> some View {
+        HStack {
+            Image(systemName: trim.status == "failed" ? "exclamationmark.circle" : "scissors")
+                .foregroundStyle(trim.status == "failed" ? Theme.danger : Theme.accent)
+            TrimRow(trim: trim)
+        }
+    }
+
+    private func remove(_ trim: TrimTask) -> some View {
+        Button("downloads.remove", systemImage: "trash", role: .destructive) { change(trim, "remove") }.labelStyle(.iconOnly)
+    }
+
+    private func change(_ trim: TrimTask, _ action: String) {
+        Task {
+            do { try await model.api?.change(trim, action) } catch { center.showError = true }
+            await model.refresh()
         }
     }
 

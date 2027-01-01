@@ -370,6 +370,10 @@
 "player.bookmark_edit" = "編輯書籤";
 
 /* Cutting */
+"trim.removing" = "剪掉片段";
+"trim.saving_as %@" = "存成「%@」";
+"trim.running %lld" = "剪輯中 %lld%%";
+"trim.done" = "剪輯完成";
 "player.trim" = "剪輯";
 "player.trim_remove" = "剪掉這段";
 "player.trim_save" = "存成新影片";
@@ -383,7 +387,7 @@
 "player.trim_loading" = "影片還在載入，請稍後再試。";
 "player.trim_invalid" = "請填開始和結束時間，例如 1:20。結束要晚於開始，且不能超過影片長度。";
 "player.trim_name_missing" = "請輸入檔名。";
-"player.trim_background" = "可以關閉這個畫面，電腦會繼續處理。";
+"player.trim_background" = "可以關閉這個畫面，電腦會繼續處理，進度也會顯示在「下載」。";
 "player.trim_saved" = "已存成新影片「%@」。";
 "player.trim_canceled" = "已取消，原片沒有變更。";
 "player.trim_interrupted" = "剪輯中斷，原片沒有變更，請再試一次。";

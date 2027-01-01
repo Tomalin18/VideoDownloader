@@ -11,7 +11,6 @@ use crate::media::Media;
 use crate::{Engine, MIN_FREE};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 const MAX_CUTS: usize = 50;
+/// Settled cuts kept for the activity list, which lasts until the host restarts.
+const MAX_SETTLED: usize = 50;
 /// Shortest video a cut may leave behind, in seconds.
 const MIN_LEFT: f64 = 1.0;
 /// How far the length the viewer saw may be from the file's.
@@ -30,25 +31,63 @@ const SPARE: u64 = if cfg!(test) { 0 } else { MIN_FREE };
 pub(crate) type Range = (f64, f64);
 type Key = (String, usize);
 
+/// Every cut since start, oldest first.
 #[derive(Default)]
 pub(crate) struct Store {
-    tasks: HashMap<Key, Task>,
-    queue: VecDeque<Key>,
+    tasks: Vec<Task>,
+}
+
+impl Store {
+    fn get(&mut self, id: &str) -> Option<&mut Task> {
+        self.tasks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// The latest cut of a file.
+    fn latest(&mut self, key: &Key) -> Option<&mut Task> {
+        self.tasks.iter_mut().rfind(|t| t.key == *key)
+    }
+
+    fn add(&mut self, task: Task) {
+        self.tasks.push(task);
+        let extra = self.tasks.iter().filter(|t| !t.active()).count().saturating_sub(MAX_SETTLED);
+        for _ in 0..extra {
+            if let Some(oldest) = self.tasks.iter().position(|t| !t.active()) {
+                self.tasks.remove(oldest);
+            }
+        }
+    }
 }
 
 struct Task {
+    id: String,
+    key: Key,
+    /// Title of the video when it was asked for; the video may be gone later.
+    title: String,
     status: &'static str,
     percent: u64,
     error: Option<&'static str>,
     cuts: Vec<Range>,
     /// Name of the new video; `None` replaces the original.
     save_as: Option<String>,
+    /// Job of the new video, once it is in the library.
+    saved_job: Option<String>,
     cancel: Arc<AtomicBool>,
 }
 
 impl Task {
     fn active(&self) -> bool {
         matches!(self.status, "queued" | "running")
+    }
+
+    fn stop(&mut self) -> Outcome {
+        if !self.active() {
+            return Err("job_changed");
+        }
+        self.cancel.store(true, Ordering::SeqCst);
+        if self.status == "queued" {
+            self.status = "canceled";
+        }
+        Ok(())
     }
 }
 
@@ -180,30 +219,57 @@ impl Engine {
         let cuts = plan(duration).ok_or("invalid_trim")?;
         let key = (job_id.to_string(), position);
         self.can_trim(&key, &found.path, save_as.as_deref())?;
+        let title = self.video_title(&key, &found.path);
         let mut store = self.trims.lock().unwrap();
-        if store.tasks.get(&key).is_some_and(Task::active) {
+        if store.latest(&key).is_some_and(|t| t.active()) {
             return Err("trim_busy");
         }
-        store.tasks.insert(key.clone(), Task { status: "queued", percent: 0, error: None, cuts, save_as, cancel: Arc::default() });
-        store.queue.push_back(key);
+        store.add(Task {
+            id: video_core::devices::token(16), key, title, status: "queued", percent: 0, error: None, cuts, save_as,
+            saved_job: None, cancel: Arc::default(),
+        });
         Ok(())
     }
 
     pub(crate) fn cancel_trim(&self, job_id: &str, position: usize) -> Outcome {
+        self.trims.lock().unwrap().latest(&(job_id.to_string(), position)).ok_or("job_changed")?.stop()
+    }
+
+    /// Cancels a cut from the activity list, or takes a settled one off it.
+    pub(crate) fn change_trim(&self, id: &str, action: &str) -> Outcome {
         let mut store = self.trims.lock().unwrap();
-        let key = (job_id.to_string(), position);
-        let task = store.tasks.get_mut(&key).filter(|t| t.active()).ok_or("job_changed")?;
-        task.cancel.store(true, Ordering::SeqCst);
-        if task.status == "queued" {
-            task.status = "canceled";
-            store.queue.retain(|k| *k != key);
+        let task = store.get(id).ok_or("missing")?;
+        match action {
+            "cancel" => task.stop(),
+            "remove" if !task.active() => {
+                store.tasks.retain(|t| t.id != id);
+                Ok(())
+            }
+            "remove" => Err("job_changed"),
+            _ => Err("missing"),
         }
-        Ok(())
+    }
+
+    /// Cuts for the activity list, newest first. Canceled ones need no attention.
+    pub(crate) fn trim_list(&self) -> Vec<Value> {
+        self.trims.lock().unwrap().tasks.iter().rev().filter(|t| t.status != "canceled").map(|t| json!({
+            "id": t.id, "job": t.key.0, "position": t.key.1, "title": t.title, "status": t.status,
+            "percent": t.percent, "error": t.error, "saved_as": t.save_as, "saved_job": t.saved_job,
+        })).collect()
+    }
+
+    /// The title clients show: the job's, or the file's in a download of several.
+    fn video_title(&self, key: &Key, path: &Path) -> String {
+        let job: Option<(String, String)> = self.db.lock().unwrap()
+            .query_row("SELECT title,files FROM jobs WHERE id=?1", params![key.0], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+        let single = job.filter(|(_, files)| serde_json::from_str::<Vec<String>>(files).is_ok_and(|f| f.len() == 1));
+        single.map(|(title, _)| title)
+            .unwrap_or_else(|| path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string())
     }
 
     /// Progress of the latest cut of a file; `idle` when there was none since start.
     pub(crate) fn trim_status(&self, job_id: &str, position: usize) -> Value {
-        match self.trims.lock().unwrap().tasks.get(&(job_id.to_string(), position)) {
+        match self.trims.lock().unwrap().latest(&(job_id.to_string(), position)) {
             Some(t) => json!({ "status": t.status, "percent": t.percent, "error": t.error, "cuts": t.cuts, "saved_as": t.save_as }),
             None => json!({ "status": "idle", "percent": 0, "error": null, "cuts": [], "saved_as": null }),
         }
@@ -229,17 +295,16 @@ impl Engine {
 
     /// Runs the next queued cut; false when there was nothing to do.
     fn trim_next(&self) -> bool {
-        let (key, cuts, save_as, cancel) = {
+        let (id, key, cuts, save_as, cancel) = {
             let mut store = self.trims.lock().unwrap();
-            let Some(key) = store.queue.pop_front() else { return false };
-            let Some(task) = store.tasks.get_mut(&key) else { return true };
+            let Some(task) = store.tasks.iter_mut().find(|t| t.status == "queued") else { return false };
             task.status = "running";
             let (cuts, save_as, cancel) = (task.cuts.clone(), task.save_as.clone(), task.cancel.clone());
-            (key, cuts, save_as, cancel)
+            (task.id.clone(), task.key.clone(), cuts, save_as, cancel)
         };
-        let result = self.trim(&key, &cuts, save_as.as_deref(), &cancel);
+        let result = self.trim(&id, &key, &cuts, save_as.as_deref(), &cancel);
         let _ = fs::remove_dir_all(self.trim_workspace());
-        if let Some(task) = self.trims.lock().unwrap().tasks.get_mut(&key) {
+        if let Some(task) = self.trims.lock().unwrap().get(&id) {
             (task.status, task.error) = match result {
                 Ok(()) => ("done", None),
                 Err(_) if cancel.load(Ordering::SeqCst) => ("canceled", None),
@@ -249,7 +314,7 @@ impl Engine {
         true
     }
 
-    fn trim(&self, key: &Key, cuts: &[Range], save_as: Option<&str>, cancel: &AtomicBool) -> Outcome {
+    fn trim(&self, id: &str, key: &Key, cuts: &[Range], save_as: Option<&str>, cancel: &AtomicBool) -> Outcome {
         let (job_id, position) = (key.0.as_str(), key.1);
         let source = self.locate(job_id, position).ok_or("missing")?.path;
         let before = stamp(&source).ok_or("missing")?;
@@ -260,13 +325,16 @@ impl Engine {
         let result = workspace.join("result").with_extension(Path::new(&result_name(name)).extension().unwrap_or_default());
         let stop = || cancel.load(Ordering::SeqCst) || self.stopping.load(Ordering::SeqCst);
         let duration = self.media.cut(&source, &result, cuts, stop, |percent| {
-            if let Some(task) = self.trims.lock().unwrap().tasks.get_mut(key) {
+            if let Some(task) = self.trims.lock().unwrap().get(id) {
                 task.percent = percent;
             }
         })?;
         if let Some(name) = save_as {
-            let (id, target) = self.save_clip(job_id, position, &result, name, cancel)?;
-            self.scan_chapters(&id, 0, &target);
+            let (saved, target) = self.save_clip(job_id, position, &result, name, cancel)?;
+            self.scan_chapters(&saved, 0, &target);
+            if let Some(task) = self.trims.lock().unwrap().get(id) {
+                task.saved_job = Some(saved);
+            }
             return Ok(());
         }
         let target = self.replace_trimmed(job_id, position, before, &result, cuts, duration, cancel)?;
@@ -510,6 +578,7 @@ mod tests {
         let mut pending = crate::sync::Pending::default();
         (0..3).for_each(|_| engine.sync_library(&mut pending));
         let db = engine.db.lock().unwrap();
+        let saved: String = db.query_row("SELECT id FROM jobs WHERE title='綠色'", [], |r| r.get(0)).unwrap();
         let titles: Vec<String> = db.prepare("SELECT title FROM jobs ORDER BY title").unwrap()
             .query_map([], |r| r.get(0)).unwrap().flatten().collect();
         assert_eq!(titles, ["t", "綠色"]);
@@ -517,6 +586,19 @@ mod tests {
         assert_eq!(mark, 5.0);
         drop(db);
         assert_eq!(engine.start_clip(JOB, 0, (2.0, 4.0), "綠色", None), Err("name_exists"));
+
+        // A second cut of the same video keeps the first result in the list.
+        engine.start_clip(JOB, 0, (0.0, 2.0), "紅色", None).unwrap();
+        let list = engine.trim_list();
+        assert_eq!(list.iter().map(|t| (t["saved_as"].as_str().unwrap(), t["status"].as_str().unwrap())).collect::<Vec<_>>(),
+            [("紅色", "queued"), ("綠色", "done")]);
+        assert_eq!((&list[1]["saved_job"], &list[1]["title"]), (&json!(saved), &json!("t")));
+        let (waiting, done) = (list[0]["id"].as_str().unwrap(), list[1]["id"].as_str().unwrap());
+        assert_eq!(engine.change_trim(waiting, "remove"), Err("job_changed"));
+        assert_eq!(engine.change_trim(done, "cancel"), Err("job_changed"));
+        assert_eq!((engine.change_trim(done, "remove"), engine.change_trim(waiting, "cancel")), (Ok(()), Ok(())));
+        assert!(engine.trim_list().is_empty() && !engine.trim_next());
+        assert_eq!(engine.change_trim(done, "remove"), Err("missing"));
     }
 
     #[test]
@@ -540,7 +622,7 @@ mod tests {
         let original = fs::read(&path).unwrap();
         engine.start_trim(JOB, 0, &[(2.0, 4.0)], None).unwrap();
         // As if canceled while it was already running.
-        engine.trims.lock().unwrap().tasks.values().for_each(|t| t.cancel.store(true, Ordering::SeqCst));
+        engine.trims.lock().unwrap().tasks.iter().for_each(|t| t.cancel.store(true, Ordering::SeqCst));
         engine.trim_next();
         assert_eq!(engine.trim_status(JOB, 0)["status"], "canceled");
 

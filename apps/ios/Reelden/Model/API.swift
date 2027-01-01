@@ -10,6 +10,8 @@ struct JobList: Decodable {
     let categories: [String]?
     let unfiled: String?
     let disk: Bool
+    /// Cuts since the computer app started, newest first. Missing from older hosts.
+    var trims: [TrimTask]?
 }
 
 struct Job: Decodable, Identifiable, Hashable {
@@ -151,6 +153,25 @@ struct Trim: Decodable, Equatable {
     func shifted(_ seconds: Double) -> Double {
         seconds - cuts.filter { $0.count == 2 }.reduce(0) { $0 + max(0, min(seconds, $1[1]) - $1[0]) }
     }
+}
+
+/// A cut in the activity list.
+struct TrimTask: Decodable, Identifiable, Hashable {
+    let id: String
+    let job: String
+    let position: Int
+    /// Title of the video it was cut from.
+    let title: String
+    let status: String
+    let percent: Int
+    let error: String?
+    let saved_as: String?
+    let saved_job: String?
+
+    var isActive: Bool { ["queued", "running"].contains(status) }
+    var isDone: Bool { status == "done" }
+    /// The video to open once done: the new one, or the one that was cut.
+    var resultID: String { saved_job.map { "\($0)/0" } ?? "\(job)/\(position)" }
 }
 
 private struct BookmarkList: Decodable {
@@ -453,6 +474,11 @@ struct API {
 
     func cancelTrim(_ video: Video) async throws {
         try await trimRequest(video, "/cancel", body: [:])
+    }
+
+    /// `cancel` while it is active, `remove` once it settled.
+    func change(_ trim: TrimTask, _ action: String) async throws {
+        try await send(request("/api/trims/\(trim.id)/\(action)", method: "POST", body: [:]))
     }
 
     @discardableResult

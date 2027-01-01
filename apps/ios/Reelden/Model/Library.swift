@@ -54,6 +54,7 @@ final class AppModel {
     /// the slow-path quality drop). Re-probed when the host or connection changes.
     private(set) var connectionKind: ConnectionKind = .unknown
     private(set) var jobs: [Job] = []
+    private(set) var trims: [TrimTask] = []
     private(set) var folders: [String] = []
     private(set) var diskReady = true
     /// The host's categories and default folder.
@@ -145,6 +146,7 @@ final class AppModel {
     func ingest(_ list: JobList, categories: [String], unfiled: String, token: Int) {
         guard token == generation else { return }
         jobs = list.jobs
+        trims = list.trims ?? []
         folders = list.folders
         diskReady = list.disk
         connection = .ready
@@ -170,7 +172,7 @@ final class AppModel {
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
-                let busy = self?.jobs.contains(where: \.isActive) ?? false
+                let busy = self.map { $0.jobs.contains(where: \.isActive) || $0.trims.contains(where: \.isActive) } ?? false
                 try? await Task.sleep(for: .seconds(busy ? 2 : 10))
             }
         }
@@ -191,6 +193,7 @@ final class AppModel {
         let gen = generation
         hosts.select(host)
         jobs = []
+        trims = []
         folders = []
         categoryNames = []
         unfiled = ""
@@ -205,6 +208,7 @@ final class AppModel {
         generation += 1
         hosts.save(host)
         jobs = []
+        trims = []
         folders = []
         categoryNames = []
         unfiled = ""
@@ -223,6 +227,7 @@ final class AppModel {
         #endif
         hosts.remove(host)
         jobs = []
+        trims = []
         folders = []
         categoryNames = []
         unfiled = ""
@@ -247,6 +252,11 @@ final class AppModel {
     var recent: [Video] { Array(videos.prefix(20)) }
 
     var downloading: [Job] { jobs.filter { $0.isActive || $0.status == "failed" } }
+
+    /// The video a finished cut left behind, while it is still in the library.
+    func result(of trim: TrimTask) -> Video? {
+        trim.isDone ? videos.first { $0.id == trim.resultID } : nil
+    }
 
     /// Top-level categories (the part before "/"), in the host's order.
     var categories: [String] {

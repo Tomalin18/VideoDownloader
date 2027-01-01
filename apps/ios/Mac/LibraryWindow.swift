@@ -72,7 +72,7 @@ struct LibraryWindow: View {
             Section {
                 Label("tab.home", systemImage: "house").tag(SidebarItem.home)
                 Label("tab.downloads", systemImage: "arrow.down.circle")
-                    .badge(model.downloading.filter(\.isActive).count)
+                    .badge(model.downloading.filter(\.isActive).count + model.trims.filter(\.isActive).count)
                     .tag(SidebarItem.downloads)
             }
             ForEach(model.categories, id: \.self) { category in
