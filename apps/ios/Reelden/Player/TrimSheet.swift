@@ -144,7 +144,10 @@ struct TrimSheet: View {
     @Bindable var trimmer: Trimmer
     let back: () -> Void
     let close: () -> Void
-    @FocusState private var typing: Bool
+    private enum Field: Hashable {
+        case start, end, name
+    }
+    @FocusState private var focus: Field?
 
     private var duration: Double {
         let seconds = source.player.currentItem?.duration.seconds ?? 0
@@ -161,14 +164,24 @@ struct TrimSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                if let state = trimmer.state {
-                    running(state)
-                } else {
-                    editor
+            ScrollViewReader { scroll in
+                Form {
+                    if let state = trimmer.state {
+                        running(state)
+                    } else {
+                        editor
+                    }
                 }
+                .formStyle(.grouped)
+                #if os(iOS)
+                // In landscape the keyboard leaves room for two rows. The system shows the
+                // edited one at the bottom, hiding the next; move it up once the keyboard is in.
+                .task(id: focus) {
+                    guard let focus, (try? await Task.sleep(for: .milliseconds(400))) != nil else { return }
+                    withAnimation { scroll.scrollTo(focus, anchor: .top) }
+                }
+                #endif
             }
-            .formStyle(.grouped)
             .navigationTitle(Text("player.trim"))
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -208,14 +221,11 @@ struct TrimSheet: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            time("player.trim_start", text: $trimmer.start)
-            time("player.trim_end", text: $trimmer.end)
+            time("player.trim_start", text: $trimmer.start, .start)
+            time("player.trim_end", text: $trimmer.end, .end)
             if trimmer.mode == .save {
-                LabeledContent("player.trim_name") {
+                row("player.trim_name", .name) {
                     TextField("player.trim_name", text: $trimmer.name, prompt: Text("player.trim_name_prompt"))
-                        .labelsHidden()
-                        .multilineTextAlignment(.trailing)
-                        .focused($typing)
                 }
             }
         }
@@ -244,21 +254,46 @@ struct TrimSheet: View {
     }
 
     private func submit() {
-        typing = false
+        focus = nil
         trimmer.start(video, range: range, duration: duration, source: source, api: api)
     }
 
-    private func time(_ title: LocalizedStringKey, text: Binding<String>) -> some View {
-        LabeledContent(title) {
+    private func time(_ title: LocalizedStringKey, text: Binding<String>, _ field: Field) -> some View {
+        row(title, field) {
             TextField(title, text: text, prompt: Text(verbatim: "0:00"))
-                .labelsHidden()
-                .multilineTextAlignment(.trailing)
                 .monospacedDigit()
                 #if os(iOS)
                 .keyboardType(.numbersAndPunctuation)
                 #endif
                 .autocorrectionDisabled()
-                .focused($typing)
+        }
+    }
+
+    /// A field whose whole row can be tapped, not just its line of text.
+    private func row(_ title: LocalizedStringKey, _ field: Field, @ViewBuilder input: () -> some View) -> some View {
+        let next = next(after: field)
+        return LabeledContent(title) {
+            input()
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .focused($focus, equals: field)
+                .submitLabel(next == nil ? .done : .next)
+                .onSubmit { focus = next }
+        }
+        #if os(iOS)
+        .frame(minHeight: 44)
+        .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20))
+        #endif
+        .contentShape(.rect)
+        .onTapGesture { focus = field }
+        .id(field)
+    }
+
+    private func next(after field: Field) -> Field? {
+        switch field {
+        case .start: .end
+        case .end: trimmer.mode == .save ? .name : nil
+        case .name: nil
         }
     }
 }
