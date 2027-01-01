@@ -4,13 +4,13 @@
 
 ## 影片剪輯 · dev
 
-- 主機（crates/engine/src/trim.rs、media.rs）與 iPhone、Mac 播放選項已實作，網頁未做。填開始與結束後一鍵剪掉並覆蓋原片，或輸入檔名存成同資料夾的新影片。已移除多段、帶入目前位置與二次確認。
-- 使用者回報舊版點剪輯沒反應，未在實機重現。已排除按鈕停用不說明與錯誤訊息在畫面外兩個可能原因，待使用者確認是否解決。
-- Rust 全套、iOS 119、Mac 7 與 UI 規則通過。隔離引擎經 HTTP 驗證另存、同名拒絕、錯誤輸入、剪掉覆蓋，同步後不重複。未操作介面。離線下載功能（預設關閉）的手機副本不隨剪輯更新。尚未公開發布。
-- Mac mini 已安裝本機測試版（5b0400a，片庫 202701011238，版號仍為 0.10.1，arm64，Developer ID 簽章，未公證）。隔離啟動後停機更換，HTTPS 與剪輯路由正常，41 筆工作、15 台配對、書籤、進度、設定與 40 個片庫檔案一致。
-- 回復用備份為 ~/Library/Application Support/VideoDownloader.backup-20270101-5b0400a（前一測試版與 state）。依使用者指示已刪除 backup-20270101-5e893b9，公開版 0.10.1 改由 GitHub Release 取得。
-- iOS 0.10.1（202701011238）含分享擴充，來源 5b0400a，Xcode 26.4.1 封存，主程式 SHA256 3c3e1d46d6f40c015585fc54accbfd8cdfbb08414a02a2dd654bdfdda59d7975。ASC 63dba1e0-18cd-46d0-95bb-4911dbc45e76 為 VALID、IN_BETA_TESTING，已確認內部測試群組。未送外測或 App Store 審核。
-- 下一步為 iPhone、Mac 實機驗收兩種剪輯模式。
+- 主機（crates/engine/src/trim.rs、media.rs）與 iPhone、Mac 播放選項已實作，網頁未做。填開始與結束後一鍵剪掉並覆蓋原片，或輸入檔名存成同資料夾的新影片。
+- iPhone、Mac「下載」頁列出每次剪輯的進度、取消、失敗原因與結果，完成後可播放。清單只存在主機記憶體，重啟後清空，最多保留 50 筆已結束紀錄。
+- Rust 全套、iOS 119、Mac 7 與 UI 規則通過。隔離引擎經 HTTP 驗證兩種剪輯、進度、取消、同名失敗、移除與未配對拒絕。未操作介面。正式主機上使用者已成功剪掉一次片段。離線下載功能（預設關閉）的手機副本不隨剪輯更新。尚未公開發布。
+- Mac mini 已安裝本機測試版（911ac92，片庫 202701011251，版號仍為 0.10.1，arm64，Developer ID 簽章，未公證）。隔離啟動後等進行中的剪輯完成才停機更換，HTTPS 與新路由正常，41 筆工作、15 台配對、書籤、進度、設定與 40 個片庫檔案一致。
+- 唯一的回復用備份為 ~/Library/Application Support/VideoDownloader.backup-20270101-911ac92（前一測試版 5b0400a 與 state）。公開版 0.10.1 由 GitHub Release 取得。
+- iOS 0.10.1（202701011254）含分享擴充，來源 911ac92，Xcode 26.4.1 封存，主程式 SHA256 8888466d0c7a415680466b4b649581f6ddeffeff9ae8254509096292e0b54758。ASC 6383f65a-aed3-4c95-9995-a7ed4bae4742 為 VALID、IN_BETA_TESTING，已確認內部測試群組。未送外測或 App Store 審核。
+- 下一步為 iPhone、Mac 實機驗收「下載」頁的剪輯狀態與「存成新影片」。
 
 ## 0.10.1 已發布 · main、dev
 
