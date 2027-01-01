@@ -13,7 +13,7 @@ pub(crate) type Outcome = Result<(), &'static str>;
 pub(crate) struct Finished {
     pub(crate) files: Vec<String>,
     pub(crate) directory: PathBuf,
-    folder: Option<String>,
+    pub(crate) folder: Option<String>,
 }
 
 /// Statuses that may still write into a job's folder.

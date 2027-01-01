@@ -1,13 +1,15 @@
-//! Cutting time ranges out of a finished video, in place.
+//! Cutting time ranges out of a finished video, in place, or saving one range as a
+//! new video next to it.
 //!
 //! The result is encoded next to the library (`<library>/Web/.trim`) and checked
 //! before one rename replaces the original, so a failure, a cancel or a crash
 //! leaves the original untouched. Bookmarks and resume points move with the cut.
 
+use crate::download::chosen_name;
 use crate::manage::{real, Outcome};
 use crate::media::Media;
 use crate::{Engine, MIN_FREE};
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -39,6 +41,8 @@ struct Task {
     percent: u64,
     error: Option<&'static str>,
     cuts: Vec<Range>,
+    /// Name of the new video; `None` replaces the original.
+    save_as: Option<String>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -78,6 +82,14 @@ pub(crate) fn shifted(at: f64, cuts: &[Range]) -> f64 {
     at - cuts.iter().map(|(start, end)| (at.min(*end) - start).max(0.0)).sum::<f64>()
 }
 
+/// The cuts that leave only `keep`; `None` when it is malformed or too short.
+fn around((start, end): Range, duration: f64) -> Option<Vec<Range>> {
+    if !(start.is_finite() && end.is_finite() && start >= 0.0 && end.min(duration) - start >= MIN_LEFT) {
+        return None;
+    }
+    Some([(0.0, start), (end, duration)].into_iter().filter(|(from, to)| from < to).collect())
+}
+
 /// The parts to keep; the last one is open-ended when it runs to the end.
 pub(crate) fn kept(cuts: &[Range], duration: f64) -> Vec<(f64, Option<f64>)> {
     let mut parts = Vec::new();
@@ -110,11 +122,29 @@ fn result_name(name: &str) -> String {
 }
 
 impl Engine {
+    /// Folder and path of a new video called `name` next to an existing one.
+    fn clip_target(&self, db: &Connection, job_id: &str, position: usize, name: &str) -> Result<(String, PathBuf), &'static str> {
+        let job = self.finished_job(db, job_id)?;
+        let file = job.files.get(position).ok_or("missing")?;
+        let folder = job.folder.unwrap_or_else(|| self.unfiled());
+        let directory = self.layout.safe_folder(&folder).ok_or("invalid_folder")?;
+        let result = result_name(file);
+        let extension = Path::new(&result).extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+        let target = directory.join(format!("{name}.{extension}"));
+        if target.exists() {
+            return Err("name_exists");
+        }
+        Ok((folder, target))
+    }
+
     /// Known obstacles, checked when asked and again before the long encode.
-    fn can_trim(&self, source: &Path) -> Outcome {
+    fn can_trim(&self, key: &Key, source: &Path, save_as: Option<&str>) -> Outcome {
         let size = stamp(source).ok_or("missing")?.0;
         if self.space().is_some_and(|(free, _)| free < size + SPARE) {
             return Err("trim_space");
+        }
+        if let Some(name) = save_as {
+            return self.clip_target(&self.db.lock().unwrap(), &key.0, key.1, name).map(|_| ());
         }
         let name = source.file_name().and_then(|n| n.to_str()).ok_or("trim_failed")?;
         let renamed = result_name(name);
@@ -124,8 +154,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Checks a request and queues it. `seen` is the length the viewer's player shows.
+    /// Queues cutting `cuts` out of a video. `seen` is the length the viewer's player shows.
     pub(crate) fn start_trim(&self, job_id: &str, position: usize, cuts: &[Range], seen: Option<f64>) -> Outcome {
+        self.queue_trim(job_id, position, |duration| normalize(cuts, duration), None, seen)
+    }
+
+    /// Queues saving `keep` as a new video called `name` in the same folder.
+    pub(crate) fn start_clip(&self, job_id: &str, position: usize, keep: Range, name: &str, seen: Option<f64>) -> Outcome {
+        let name = chosen_name(name).ok_or("invalid_name")?;
+        self.queue_trim(job_id, position, |duration| around(keep, duration), Some(name), seen)
+    }
+
+    fn queue_trim(&self, job_id: &str, position: usize, plan: impl FnOnce(f64) -> Option<Vec<Range>>,
+                  save_as: Option<String>, seen: Option<f64>) -> Outcome {
         let found = self.locate(job_id, position).ok_or("missing")?;
         if !self.media.available() {
             return Err("trim_unavailable");
@@ -136,14 +177,14 @@ impl Engine {
         if seen.is_some_and(|seen| (seen - duration).abs() > SEEN_TOLERANCE) {
             return Err("trim_changed");
         }
-        let cuts = normalize(cuts, duration).ok_or("invalid_trim")?;
-        self.can_trim(&found.path)?;
+        let cuts = plan(duration).ok_or("invalid_trim")?;
         let key = (job_id.to_string(), position);
+        self.can_trim(&key, &found.path, save_as.as_deref())?;
         let mut store = self.trims.lock().unwrap();
         if store.tasks.get(&key).is_some_and(Task::active) {
             return Err("trim_busy");
         }
-        store.tasks.insert(key.clone(), Task { status: "queued", percent: 0, error: None, cuts, cancel: Arc::default() });
+        store.tasks.insert(key.clone(), Task { status: "queued", percent: 0, error: None, cuts, save_as, cancel: Arc::default() });
         store.queue.push_back(key);
         Ok(())
     }
@@ -163,8 +204,8 @@ impl Engine {
     /// Progress of the latest cut of a file; `idle` when there was none since start.
     pub(crate) fn trim_status(&self, job_id: &str, position: usize) -> Value {
         match self.trims.lock().unwrap().tasks.get(&(job_id.to_string(), position)) {
-            Some(t) => json!({ "status": t.status, "percent": t.percent, "error": t.error, "cuts": t.cuts }),
-            None => json!({ "status": "idle", "percent": 0, "error": null, "cuts": [] }),
+            Some(t) => json!({ "status": t.status, "percent": t.percent, "error": t.error, "cuts": t.cuts, "saved_as": t.save_as }),
+            None => json!({ "status": "idle", "percent": 0, "error": null, "cuts": [], "saved_as": null }),
         }
     }
 
@@ -188,15 +229,15 @@ impl Engine {
 
     /// Runs the next queued cut; false when there was nothing to do.
     fn trim_next(&self) -> bool {
-        let (key, cuts, cancel) = {
+        let (key, cuts, save_as, cancel) = {
             let mut store = self.trims.lock().unwrap();
             let Some(key) = store.queue.pop_front() else { return false };
             let Some(task) = store.tasks.get_mut(&key) else { return true };
             task.status = "running";
-            let (cuts, cancel) = (task.cuts.clone(), task.cancel.clone());
-            (key, cuts, cancel)
+            let (cuts, save_as, cancel) = (task.cuts.clone(), task.save_as.clone(), task.cancel.clone());
+            (key, cuts, save_as, cancel)
         };
-        let result = self.trim(&key, &cuts, &cancel);
+        let result = self.trim(&key, &cuts, save_as.as_deref(), &cancel);
         let _ = fs::remove_dir_all(self.trim_workspace());
         if let Some(task) = self.trims.lock().unwrap().tasks.get_mut(&key) {
             (task.status, task.error) = match result {
@@ -208,11 +249,11 @@ impl Engine {
         true
     }
 
-    fn trim(&self, key: &Key, cuts: &[Range], cancel: &AtomicBool) -> Outcome {
+    fn trim(&self, key: &Key, cuts: &[Range], save_as: Option<&str>, cancel: &AtomicBool) -> Outcome {
         let (job_id, position) = (key.0.as_str(), key.1);
         let source = self.locate(job_id, position).ok_or("missing")?.path;
         let before = stamp(&source).ok_or("missing")?;
-        self.can_trim(&source)?;
+        self.can_trim(key, &source, save_as)?;
         let workspace = self.trim_workspace();
         fs::create_dir_all(&workspace).map_err(|_| "trim_failed")?;
         let name = source.file_name().and_then(|n| n.to_str()).ok_or("trim_failed")?;
@@ -223,9 +264,37 @@ impl Engine {
                 task.percent = percent;
             }
         })?;
+        if let Some(name) = save_as {
+            let (id, target) = self.save_clip(job_id, position, &result, name, cancel)?;
+            self.scan_chapters(&id, 0, &target);
+            return Ok(());
+        }
         let target = self.replace_trimmed(job_id, position, before, &result, cuts, duration, cancel)?;
         self.scan_chapters(job_id, position, &target);
         Ok(())
+    }
+
+    /// Adds a checked result to the library as its own video. Holding the database
+    /// keeps the folder sync from adding the same file.
+    fn save_clip(&self, job_id: &str, position: usize, result: &Path, name: &str, cancel: &AtomicBool) -> Result<(String, PathBuf), &'static str> {
+        let db = self.db.lock().unwrap();
+        let (folder, target) = self.clip_target(&db, job_id, position, name)?;
+        let file = target.file_name().and_then(|n| n.to_str()).ok_or("trim_failed")?;
+        let id = video_core::devices::token(16);
+        let tx = db.unchecked_transaction().map_err(|_| "trim_failed")?;
+        tx.execute(
+            "INSERT INTO jobs(id,url,title,host,status,folder,files,kind) VALUES(?1,'',?2,'','done',?3,?4,'video')",
+            params![id, name, folder, json!([file]).to_string()],
+        ).map_err(|_| "trim_failed")?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("trim_failed");
+        }
+        fs::rename(result, &target).map_err(|_| "trim_failed")?;
+        if tx.commit().is_err() {
+            let _ = fs::remove_file(&target);
+            return Err("trim_failed");
+        }
+        Ok((id, target))
     }
 
     /// Puts a checked result in place of the original, which may have been renamed
@@ -413,6 +482,41 @@ mod tests {
         check(&f, "clip.mp4");
         // A viewer that still shows the uncut video must not cut by its old times.
         assert_eq!(f.engine.start_trim(JOB, 0, &[(1.0, 2.0)], Some(7.0)), Err("trim_changed"));
+    }
+
+    #[test]
+    fn range_is_saved_as_a_new_video() {
+        assert_eq!(around((2.0, 4.0), 6.0), Some(vec![(0.0, 2.0), (4.0, 6.0)]));
+        assert_eq!(around((0.0, 9.0), 6.0), Some(vec![]), "the whole video is a copy");
+        for bad in [(4.0, 2.0), (-1.0, 3.0), (5.5, 9.0), (7.0, 9.0), (f64::NAN, 3.0)] {
+            assert_eq!(around(bad, 6.0), None, "{bad:?}");
+        }
+        let Some(f) = fixture("clip.webm", &["-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-c:a", "libopus"]) else { return };
+        let (engine, path) = (&f.engine, f.folder.join("clip.webm"));
+        let original = fs::read(&path).unwrap();
+        assert_eq!(engine.start_clip(JOB, 0, (2.0, 4.0), " .. ", Some(6.0)), Err("invalid_name"));
+        assert_eq!(engine.start_clip(JOB, 0, (2.0, 4.0), "綠色", Some(6.0)), Ok(()));
+        assert!(engine.trim_next());
+        let status = engine.trim_status(JOB, 0);
+        assert_eq!((&status["status"], &status["saved_as"]), (&json!("done"), &json!("綠色")), "{status}");
+
+        assert_eq!(fs::read(&path).unwrap(), original, "the original is untouched");
+        let made = f.folder.join("綠色.mp4");
+        let length: f64 = probe(&made, &["-show_entries", "format=duration"]).parse().unwrap();
+        assert!((length - 2.0).abs() < 0.1, "{length}");
+        let middle = color(&made, "1.0");
+        assert!(middle[1] > 90 && middle[0] < 60 && middle[2] < 60, "only green: {middle:?}");
+        // The folder sync must not list the file a second time.
+        let mut pending = crate::sync::Pending::default();
+        (0..3).for_each(|_| engine.sync_library(&mut pending));
+        let db = engine.db.lock().unwrap();
+        let titles: Vec<String> = db.prepare("SELECT title FROM jobs ORDER BY title").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().flatten().collect();
+        assert_eq!(titles, ["t", "綠色"]);
+        let mark: f64 = db.query_row("SELECT seconds FROM bookmarks", [], |r| r.get(0)).unwrap();
+        assert_eq!(mark, 5.0);
+        drop(db);
+        assert_eq!(engine.start_clip(JOB, 0, (2.0, 4.0), "綠色", None), Err("name_exists"));
     }
 
     #[test]

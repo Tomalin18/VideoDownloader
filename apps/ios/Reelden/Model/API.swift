@@ -142,6 +142,8 @@ struct Trim: Decodable, Equatable {
     let percent: Int
     let error: String?
     let cuts: [[Double]]
+    /// Name of the new video, when the range was saved instead of cut out.
+    var saved_as: String?
 
     var isActive: Bool { ["queued", "running"].contains(status) }
 
@@ -438,10 +440,15 @@ struct API {
         try JSONDecoder().decode(Trim.self, from: try await trimRequest(video))
     }
 
-    /// Cuts `ranges` out of the video on the host, replacing the file there.
+    /// Cuts `range` out of the video on the host, replacing the file there.
     /// `duration` lets the host refuse times taken from an outdated copy.
-    func startTrim(_ video: Video, ranges: [ClosedRange<Double>], duration: Double) async throws {
-        try await trimRequest(video, body: ["cuts": ranges.map { [$0.lowerBound, $0.upperBound] }, "duration": duration])
+    func startTrim(_ video: Video, removing range: ClosedRange<Double>, duration: Double) async throws {
+        try await trimRequest(video, body: ["cuts": [[range.lowerBound, range.upperBound]], "duration": duration])
+    }
+
+    /// Saves `range` as a new video next to this one, which stays as it is.
+    func startClip(_ video: Video, keeping range: ClosedRange<Double>, name: String, duration: Double) async throws {
+        try await trimRequest(video, body: ["keep": [range.lowerBound, range.upperBound], "name": name, "duration": duration])
     }
 
     func cancelTrim(_ video: Video) async throws {

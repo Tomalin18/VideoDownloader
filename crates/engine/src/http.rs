@@ -1065,11 +1065,19 @@ async fn trim_status(State(engine): State<Shared>, Params((job_id, position)): P
 
 /// Cuts time ranges out of a finished video, replacing it:
 /// `{"cuts": [[start, end], …], "duration": length the viewer sees}`, in seconds.
+/// `{"keep": [start, end], "name": …, "duration": …}` saves that range as a new video instead.
 async fn start_trim(State(engine): State<Shared>, Params((job_id, position)): Params<(String, usize)>, Payload(payload): Payload) -> Response {
+    let seen = payload["duration"].as_f64();
+    if payload.get("keep").is_some() {
+        let Ok(keep) = serde_json::from_value::<(f64, f64)>(payload["keep"].clone()) else {
+            return error(StatusCode::BAD_REQUEST, "invalid_trim");
+        };
+        let name = payload["name"].as_str().unwrap_or("").to_string();
+        return outcome(tokio::task::spawn_blocking(move || engine.start_clip(&job_id, position, keep, &name, seen)).await.unwrap_or(Err("trim_failed")));
+    }
     let Ok(cuts) = serde_json::from_value::<Vec<(f64, f64)>>(payload["cuts"].clone()) else {
         return error(StatusCode::BAD_REQUEST, "invalid_trim");
     };
-    let seen = payload["duration"].as_f64();
     outcome(tokio::task::spawn_blocking(move || engine.start_trim(&job_id, position, &cuts, seen)).await.unwrap_or(Err("trim_failed")))
 }
 
