@@ -139,6 +139,7 @@ struct PlayButton<Content: View>: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             DeletePromptButton("manage.delete") { action = .delete }
             Button { action = .move } label: { Label("manage.move", systemImage: "folder") }.tint(.indigo)
+            Button { action = .rename } label: { Label("manage.rename", systemImage: "pencil") }.tint(.gray)
         }
         .modifier(VideoManager(video: video, action: $action))
         .alert("library.preparing", isPresented: $preparing) {} message: { Text("video.preparing") }
