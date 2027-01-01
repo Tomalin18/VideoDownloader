@@ -7,8 +7,8 @@
 - 完整合併 dev 0db26ef，包含批次下載、播放器、iPhone 修正、網站登入、相容轉檔、網站解析與 Chrome／Edge 擴充。移除三端額外的音軌選單，保留右下角播放選項與系統音量。1.0.0 和 0.10.0 候選未公開。[公開版](https://github.com/Tomalin18/VideoDownloader/releases/tag/v0.10.1) 對應 1c288e9。
 - Release 53042328058、CI、UI guards 與 macOS 試打包通過。核對雙架構主程式與片庫、Developer ID、Apple 公證、DMG 校驗、六筆更新簽章及九份公開下載，均與草稿核對一致。隔離啟動正式包，確認播放器 JS、CSS 與原始碼一致。
 - Mac 7、iOS 119、Web 3 及 UI 規則通過。未實機操作播放器、驗收 Windows 安裝或使用真實網站帳號。Windows 安裝檔無 Authenticode 簽章。
-- iOS 暫停送審，未上傳 1.0.0 封存。上次 TestFlight 0.9.0（202612312107）已在內測群組。上架偏好為繁中、免費、台灣、手動發布，日後可使用模擬器示範片庫截圖。
-- Mac mini 安裝 0.9.0 本機測試版（098957b），備份在 ~/Library/Application Support/VideoDownloader.backup-20270101-098957b。未操作正式資料，待實機驗收。
+- iOS 0.10.1（202701010210）含分享擴充，來源 c18155d 與標籤僅差 STATUS.md。Xcode 26.4.1 封存，主程式 SHA256 83fad9a2b0eab77526ad7a71dc44e3ae3cc3beb228cb8af1b7f4255f7876ae78。ASC 138911ab-699b-4a1c-8bf9-c1e83c7f19f4 為 VALID、IN_BETA_TESTING，已確認內部測試群組。未送外測或 App Store 審核。上架偏好為繁中、免費、台灣、手動發布，日後可使用模擬器示範片庫截圖。
+- Mac mini 已安裝公開版 0.10.1（片庫 202612312147），先隔離驗證，再停機備份至 ~/Library/Application Support/VideoDownloader.backup-20270101-0101（Reelden.app 與 state）。主機與片庫已重啟，HTTPS 播放器檔案與正式版一致。41 筆工作、15 台配對、進度、書籤、邀請、傳送與設定未變，117 個媒體庫檔案的路徑、大小與修改時間一致。待實機驗收。
 
 ## 0.9.0 已發布 · 主機
 
