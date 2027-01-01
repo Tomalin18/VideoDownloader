@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 pub(crate) type Outcome = Result<(), &'static str>;
 
-struct Finished {
-    files: Vec<String>,
-    directory: PathBuf,
+pub(crate) struct Finished {
+    pub(crate) files: Vec<String>,
+    pub(crate) directory: PathBuf,
     folder: Option<String>,
 }
 
@@ -31,7 +31,7 @@ fn only_clutter(directory: &Path, names: &[std::ffi::OsString]) -> bool {
     true
 }
 
-fn real(path: &Path) -> PathBuf {
+pub(crate) fn real(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -58,7 +58,7 @@ fn prepared_keys(root: &Path) -> Vec<(String, PathBuf)> {
 }
 
 impl Engine {
-    fn finished_job(&self, db: &Connection, job_id: &str) -> Result<Finished, &'static str> {
+    pub(crate) fn finished_job(&self, db: &Connection, job_id: &str) -> Result<Finished, &'static str> {
         if !self.layout.disk_ready() {
             return Err("disk");
         }

@@ -21,6 +21,7 @@ mod source;
 pub mod push;
 pub mod supervisor;
 pub mod tools;
+mod trim;
 
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -136,6 +137,8 @@ pub(crate) struct Engine {
     devices: Mutex<DeviceStore>,
     library: Vec<(String, LibraryEntry)>,
     media: Media,
+    /// Cuts waiting, running or settled since start.
+    trims: Mutex<trim::Store>,
     /// Files whose playback variants have been handled since start.
     prepared: Mutex<HashSet<String>>,
     stopping: AtomicBool,
@@ -465,6 +468,7 @@ impl Engine {
         Ok(Self {
             transfers: http::transfers::Store::open(&settings.state).map_err(|_| engine_error("state_unwritable"))?,
             media,
+            trims: Mutex::default(),
             prepared: Mutex::new(HashSet::new()),
             layout,
             locale,
@@ -1136,6 +1140,8 @@ pub fn launch(settings: Settings) -> Result<Instance, String> {
     workers.push(std::thread::Builder::new().name("file-transfers".into()).spawn(move || http::transfers::work(processor)).unwrap());
     let transcoder = engine.clone();
     workers.push(std::thread::Builder::new().name("video-transcoder".into()).spawn(move || transcoder.transcoder()).unwrap());
+    let trimmer = engine.clone();
+    workers.push(std::thread::Builder::new().name("video-trimmer".into()).spawn(move || trimmer.trimmer()).unwrap());
     let remover = engine.clone();
     workers.push(std::thread::Builder::new().name("video-remover".into()).spawn(move || remover.remover()).unwrap());
     let syncer = engine.clone();

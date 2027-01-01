@@ -23,8 +23,8 @@ enum PlaybackSpeed {
 
 extension AVPlayer {
     @MainActor
-    func switchQuality(to item: AVPlayerItem) {
-        let time = currentTime()
+    func switchQuality(to item: AVPlayerItem, at position: CMTime? = nil) {
+        let time = position ?? currentTime()
         let playing = timeControlStatus != .paused
         let speed = defaultRate
         pause()
@@ -41,6 +41,8 @@ protocol PlaybackMenuSource: AnyObject {
     @MainActor var api: API? { get }
     @MainActor var quality: Quality { get }
     @MainActor func changeQuality(_ choice: Quality)
+    /// Reopens the video after its file changed on the host, keeping play or pause.
+    @MainActor func reload(_ video: Video, at seconds: Double)
 }
 
 struct PlaybackMenu: View {
@@ -48,10 +50,13 @@ struct PlaybackMenu: View {
     let onExpansion: (Bool) -> Void
     @State private var expanded = false
     @State private var bookmarks = false
+    @State private var trimming = false
+    @State private var trimmer = Trimmer()
 
     var body: some View {
         Button {
             bookmarks = false
+            trimming = false
             expanded = true
         } label: {
             Image(systemName: "ellipsis")
@@ -68,12 +73,12 @@ struct PlaybackMenu: View {
         #if os(iOS)
         .sheet(isPresented: $expanded) {
             panel
-                .presentationDetents([.height(380), .large])
+                .presentationDetents([.height(430), .large])
                 .presentationDragIndicator(.visible)
         }
         #else
         .popover(isPresented: $expanded) {
-            panel.frame(width: 370, height: bookmarks ? 430 : 340)
+            panel.frame(width: 370, height: bookmarks || trimming ? 430 : 390)
         }
         #endif
     }
@@ -82,6 +87,10 @@ struct PlaybackMenu: View {
         if bookmarks, let api = source.api, let video = source.video {
             BookmarksSheet(player: source.player, api: api, video: video,
                            back: { bookmarks = false }, close: { expanded = false })
+                .id(video.id)
+        } else if trimming, let api = source.api, let video = source.video {
+            TrimSheet(source: source, api: api, video: video, trimmer: trimmer,
+                      back: { trimming = false }, close: { expanded = false })
                 .id(video.id)
         } else {
             ScrollView {
@@ -97,6 +106,19 @@ struct PlaybackMenu: View {
                         .frame(minHeight: 48).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    if let video = source.video, !video.isAudio, source.api?.host.isDemo == false,
+                       source.player.currentItem?.asset.isPlayableOffline != true {
+                        Divider()
+                        Button { trimming = true } label: {
+                            HStack {
+                                Label("player.trim", systemImage: "scissors")
+                                Spacer()
+                                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                            }
+                            .frame(minHeight: 48).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
                     if let video = source.video, !video.isAudio,
                        video.variants.contains("compact"), source.player.currentItem?.asset.isPlayableOffline != true {
                         Divider()

@@ -264,6 +264,23 @@ final class Player: NSObject, AVPlayerViewControllerDelegate, PlaybackMenuSource
     }
 
     @MainActor
+    func reload(_ video: Video, at seconds: Double) {
+        guard let api else { return }
+        cancelNext()
+        failed = false
+        showOverlay(false)
+        self.video = video
+        if !video.variants.contains("compact") { quality = .original }
+        let item = makeItem(video, asset: api.asset(video, quality: quality))
+        player.switchQuality(to: item, at: CMTime(seconds: seconds, preferredTimescale: 600))
+        lastSaved = seconds
+        observe(item)
+        chapters = []
+        skipTarget = nil
+        loadChapters(for: video, into: item)
+    }
+
+    @MainActor
     func playNext() {
         guard let next = upNext else { return }
         play(next)

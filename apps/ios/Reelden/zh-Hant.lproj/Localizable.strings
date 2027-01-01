@@ -368,3 +368,34 @@
 "player.speed_up_tenth" = "+0.1";
 "player.options" = "播放選項";
 "player.bookmark_edit" = "編輯書籤";
+
+/* Cutting */
+"player.trim" = "剪輯";
+"player.trim_remove" = "要剪掉的片段";
+"player.trim_start" = "開始";
+"player.trim_end" = "結束";
+"player.trim_use_start %@" = "將開始設為目前位置 %@";
+"player.trim_use_end %@" = "將結束設為目前位置 %@";
+"player.trim_add" = "再加一段";
+"player.trim_delete" = "移除這一段";
+"player.trim_format" = "時間格式為 分:秒，例如 1:20。";
+"player.trim_invalid" = "請檢查時間：結束要晚於開始，且不能超過影片長度或剪掉整部影片。";
+"player.trim_result %@ %@" = "剪完後長度約 %@（原本 %@）。";
+"player.trim_apply" = "剪輯原片";
+"player.trim_confirm" = "剪掉片段並覆蓋原片？";
+"player.trim_confirm_message" = "電腦上的原片會被剪輯後的版本取代，無法復原。";
+"player.trim_waiting" = "排隊中…";
+"player.trim_running %lld" = "電腦剪輯中 %lld%%";
+"player.trim_background" = "可以關閉這個畫面，電腦會繼續處理。完成前原片不變。";
+"player.trim_cancel" = "取消剪輯";
+"player.trim_done" = "剪輯完成，原片已更新。";
+"player.trim_canceled" = "已取消，原片沒有變更。";
+"player.trim_interrupted" = "剪輯中斷，原片沒有變更，請再試一次。";
+"error.invalid_trim" = "請檢查時間：結束要晚於開始，且不能剪掉整部影片。";
+"error.trim_busy" = "這部影片正在剪輯。";
+"error.trim_changed" = "影片已有變更，請重新開啟後再剪輯。";
+"error.trim_failed" = "剪輯失敗，原片沒有變更。";
+"error.trim_space" = "電腦硬碟空間不足，無法剪輯。";
+"error.trim_subtitles" = "影片含有內嵌字幕，剪輯會遺失字幕，因此沒有處理。";
+"error.trim_unavailable" = "電腦正在準備影片工具，請稍後再試。";
+"error.trim_unsupported" = "請先更新電腦上的 Reelden 才能剪輯。";

@@ -87,6 +87,18 @@ final class Playback: PlaybackMenuSource {
         observe(item)
     }
 
+    func reload(_ video: Video, at seconds: Double) {
+        guard let api else { return }
+        cancelNext()
+        failed = false
+        self.video = video
+        if !video.variants.contains("compact") { quality = .original }
+        let item = AVPlayerItem(asset: api.asset(video, quality: quality))
+        player.switchQuality(to: item, at: CMTime(seconds: seconds, preferredTimescale: 600))
+        lastSaved = seconds
+        observe(item)
+    }
+
     func stop() {
         save()
         player.pause()

@@ -80,6 +80,8 @@ pub fn router(engine: Shared) -> Router {
         .route("/api/chapters/{job_id}/{position}", get(list_chapters))
         .route("/api/bookmarks/{job_id}/{position}", get(list_bookmarks).post(add_bookmark))
         .route("/api/bookmark/{bookmark_id}/{action}", post(change_bookmark))
+        .route("/api/trim/{job_id}/{position}", get(trim_status).post(start_trim))
+        .route("/api/trim/{job_id}/{position}/cancel", post(cancel_trim))
         .route("/api/origins", get(origins))
         .route("/api/connection", get(connection))
         .route("/api/lan", get(lan_descriptor))
@@ -1054,6 +1056,25 @@ async fn change_bookmark(State(engine): State<Shared>, Params((bookmark_id, acti
         return error(StatusCode::NOT_FOUND, "missing");
     }
     Json(json!({ "ok": true })).into_response()
+}
+
+/// Progress of the latest cut of a file.
+async fn trim_status(State(engine): State<Shared>, Params((job_id, position)): Params<(String, usize)>) -> Response {
+    Json(engine.trim_status(&job_id, position)).into_response()
+}
+
+/// Cuts time ranges out of a finished video, replacing it:
+/// `{"cuts": [[start, end], …], "duration": length the viewer sees}`, in seconds.
+async fn start_trim(State(engine): State<Shared>, Params((job_id, position)): Params<(String, usize)>, Payload(payload): Payload) -> Response {
+    let Ok(cuts) = serde_json::from_value::<Vec<(f64, f64)>>(payload["cuts"].clone()) else {
+        return error(StatusCode::BAD_REQUEST, "invalid_trim");
+    };
+    let seen = payload["duration"].as_f64();
+    outcome(tokio::task::spawn_blocking(move || engine.start_trim(&job_id, position, &cuts, seen)).await.unwrap_or(Err("trim_failed")))
+}
+
+async fn cancel_trim(State(engine): State<Shared>, Params((job_id, position)): Params<(String, usize)>) -> Response {
+    outcome(engine.cancel_trim(&job_id, position))
 }
 
 async fn manifest(State(engine): State<Shared>) -> Response {

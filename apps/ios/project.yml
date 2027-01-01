@@ -137,6 +137,7 @@ targets:
       - path: Reelden/Model
       - path: Reelden/Player/PlaybackSpeed.swift
       - path: Reelden/Player/BookmarksSheet.swift
+      - path: Reelden/Player/TrimSheet.swift
       - path: Reelden/Views/Theme.swift
       - path: Reelden/Views/Thumbnail.swift
       - path: Reelden/Views/ManageViews.swift

@@ -38,6 +38,7 @@
 - `http` — HTTP API、頁面與串流（axum 0.8）；URL 與 JSON 相容既有前端。
 - `manage` — 片庫管理：成品影片改名／搬移／刪除，資料夾改名／刪除。
 - `media` — ffmpeg／ffprobe：縮圖、`compat`（不相容格式轉 H.264/AAC MP4）、`compact`（高碼率轉 720p ~2.5 Mbps）；快取於 `<state>/media`，以路徑、大小、mtime 為鍵。
+- `trim` — 剪掉影片片段：逐一排隊，在 `<片庫>/Web/.trim` 編碼並驗證，再以單次改名取代原片，同一交易更新書籤與續看位置。進度只存在記憶體，重啟後回到 `idle`，原片不變。
 - `net` — 位址檢查：允許的 peers、Host 名稱、安全下載 URL。
 - `sync` — 片庫與磁碟資料夾同步：Finder 中新增／刪除的分類、資料夾、影片自動反映。
 - `push` — Web Push 通知（VAPID RFC 8292、payload 加密 RFC 8291 aes128gcm），用系統 `curl` 送達。不需另外註冊推播供應商帳號，但仍透過瀏覽器廠商的 Web Push 服務送達——程式白名單只允許 Apple、Google FCM、Mozilla、Windows 的 push 端點（`push.rs` 的 `PUSH_HOSTS`），並以 curl 向訂閱者的 endpoint 發送。
@@ -68,7 +69,7 @@
 ### HTTP 入口（engine）
 
 下載／片庫：`/api/labels`、`/api/jobs`（含每筆任務的 `progress` 下載進度欄位）、`/api/jobs/{job}`、`/api/jobs/{job}/{action}`、`/api/folders`、`/api/folders/{action}`、`/api/categories/{action}`、`/api/origins`。
-播放／檔案：`/files/{job}/{pos}`、`/watch/{job}/{pos}`、`/stream/{job}/{pos}`、`/thumb/{job}/{pos}`、`POST /api/progress`（播放續看進度：`seconds`／`duration`）。
+播放／檔案：`/files/{job}/{pos}`、`/watch/{job}/{pos}`、`/stream/{job}/{pos}`、`/thumb/{job}/{pos}`、`POST /api/progress`（播放續看進度：`seconds`／`duration`）、`/api/trim/{job}/{pos}`（GET 進度、POST 剪輯）、`POST /api/trim/{job}/{pos}/cancel`。
 配對／裝置：`/pair`、`/api/pairing/claim`、`/api/pairing/status`、`/api/pairing/invitations`、`/api/pairing/{invite}/{action}`、`/devices`、`/api/devices`、`/api/devices/{device}/revoke`。
 通知／PWA／交接：`/api/push`、`/api/push/unsubscribe`、`/manifest.webmanifest`、`/sw.js`、`/static/{name}`、`/handoff`、`/handoff/start`。
 

@@ -168,7 +168,13 @@ impl Media {
 
     /// Removes the prepared versions and thumbnail of a file about to be deleted.
     pub fn forget(&self, path: &Path) {
-        let Some(key) = Self::key(path) else { return };
+        if let Some(key) = Self::key(path) {
+            self.discard(&key);
+        }
+    }
+
+    /// Removes everything prepared under a key whose file was replaced.
+    pub fn discard(&self, key: &str) {
         for suffix in Self::suffixes() {
             let _ = fs::remove_file(self.dir.join(format!("{key}.{suffix}")));
         }
@@ -219,6 +225,17 @@ impl Media {
     /// download marked as skippable). Empty when ffprobe is unavailable, the file
     /// has no chapters, or probing fails.
     pub fn chapters(&self, path: &Path) -> Vec<ChapterRow> {
+        self.raw_chapters(path)
+            .into_iter()
+            .map(|(start, end, title)| {
+                let (kind, title) = classify_chapter(&title);
+                ChapterRow { start, end, title, kind }
+            })
+            .collect()
+    }
+
+    /// Chapters as (start, end, title exactly as stored in the file).
+    fn raw_chapters(&self, path: &Path) -> Vec<(f64, f64, String)> {
         let Some(ffprobe) = self.ffprobe() else { return Vec::new() };
         let mut command = Command::new(ffprobe);
         command.args(["-v", "error", "-print_format", "json", "-show_chapters"]).arg(path);
@@ -231,9 +248,8 @@ impl Media {
             .filter_map(|c| {
                 let start = number(&c["start_time"])?;
                 let end = number(&c["end_time"])?;
-                let title = c["tags"]["title"].as_str().unwrap_or("");
-                let (kind, display) = classify_chapter(title);
-                (end > start).then_some(ChapterRow { start, end, title: display, kind })
+                let title = c["tags"]["title"].as_str().unwrap_or("").to_string();
+                (end > start).then_some((start, end, title))
             })
             .collect()
     }
@@ -292,6 +308,86 @@ impl Media {
         None
     }
 
+    /// Encodes `path` without `cuts` into `target` and checks the result, returning
+    /// its length. Cuts land on exact frames, which needs a new encode. `progress`
+    /// gets a percentage. Never touches `path`.
+    pub(crate) fn cut(&self, path: &Path, target: &Path, cuts: &[crate::trim::Range], stop: impl Fn() -> bool,
+                      progress: impl Fn(u64)) -> Result<f64, &'static str> {
+        let (ffmpeg, ffprobe) = (self.ffmpeg().ok_or("trim_unavailable")?, self.ffprobe().ok_or("trim_unavailable")?);
+        let source = self.probe(path).ok_or("trim_failed")?;
+        let duration = source.duration.ok_or("trim_failed")?;
+        let mut command = media_command(&ffprobe);
+        command.args(["-v", "error", "-print_format", "json", "-show_streams"]).arg(path);
+        let info: Value = run_for(&mut command, PROBE_LIMIT)
+            .and_then(|out| serde_json::from_slice(&out).ok()).ok_or("trim_failed")?;
+        let streams = info["streams"].as_array().cloned().unwrap_or_default();
+        // Subtitles cannot follow the cut, and the original is replaced: refuse rather than lose them.
+        if streams.iter().any(|s| s["codec_type"] == "subtitle") {
+            return Err("trim_subtitles");
+        }
+        let video = streams.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1).ok_or("trim_failed")?;
+        let audio = streams.iter().filter(|s| s["codec_type"] == "audio").count();
+
+        let mut graph = String::new();
+        let parts = crate::trim::kept(cuts, duration);
+        let mut labels = String::new();
+        for (i, (start, end)) in parts.iter().enumerate() {
+            let range = end.map_or(format!("start={start:.3}"), |end| format!("start={start:.3}:end={end:.3}"));
+            graph += &format!("[0:V:0]trim={range},setpts=PTS-STARTPTS[v{i}];");
+            labels += &format!("[v{i}]");
+            for a in 0..audio {
+                graph += &format!("[0:a:{a}]atrim={range},asetpts=PTS-STARTPTS[a{i}_{a}];");
+                labels += &format!("[a{i}_{a}]");
+            }
+        }
+        let outputs: String = (0..audio).map(|a| format!("[a{a}]")).collect();
+        // 10-bit (usually HDR) sources stay 10-bit; H.264 players expect 8.
+        let deep = video["pix_fmt"].as_str().is_some_and(|f| f.contains("10") || f.contains("12"));
+        let format = if deep { "yuv420p10le" } else { "yuv420p" };
+        graph += &format!("{labels}concat=n={}:v=1:a={audio}[joined]{outputs};\
+            [joined]fps={},scale=trunc(iw/2)*2:trunc(ih/2)*2,format={format}[v]", parts.len(), frame_rate(video));
+
+        let chapters = target.with_extension("chapters");
+        fs::write(&chapters, chapter_file(&self.raw_chapters(path), cuts)).map_err(|_| "trim_failed")?;
+        let mut command = media_command(&ffmpeg);
+        command.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y",
+                      "-protocol_whitelist", "file,pipe", "-i"]).arg(path)
+            .args(["-f", "ffmetadata", "-i"]).arg(&chapters)
+            .args(["-filter_complex", &graph, "-map", "[v]"]);
+        for a in 0..audio {
+            command.args(["-map", &format!("[a{a}]")]);
+        }
+        command.args(["-map_metadata", "0", "-map_chapters", "1"]);
+        for (a, stream) in streams.iter().filter(|s| s["codec_type"] == "audio").enumerate() {
+            if let Some(language) = stream["tags"]["language"].as_str() {
+                command.args([format!("-metadata:s:a:{a}"), format!("language={language}")]);
+            }
+        }
+        if deep {
+            command.args(["-c:v", "libx265", "-preset", "fast", "-crf", "20", "-tag:v", "hvc1", "-x265-params", "log-level=error"]);
+        } else {
+            command.args(["-c:v", "libx264", "-preset", "fast", "-crf", "19"]);
+        }
+        for (flag, field) in [("-color_primaries", "color_primaries"), ("-color_trc", "color_transfer"),
+                              ("-colorspace", "color_space"), ("-color_range", "color_range")] {
+            if let Some(value) = video[field].as_str().filter(|v| *v != "unknown") {
+                command.args([flag, value]);
+            }
+        }
+        command.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]).arg(target);
+        lower_priority(&mut command);
+
+        let expected = crate::trim::shifted(duration, cuts);
+        let done = run_reporting(&mut command, stop, |seconds| progress((seconds / expected * 100.0).clamp(0.0, 99.0) as u64));
+        if !done {
+            return Err("trim_failed");
+        }
+        let made = self.probe(target).filter(|p| {
+            p.web_friendly && p.has_video && p.has_audio == source.has_audio && !p.incomplete(Some(expected), false)
+        });
+        made.and_then(|p| p.duration).filter(|length| *length <= expected + 3.0).ok_or("trim_failed")
+    }
+
     /// Cached JPEG poster frame, generated on first request.
     pub fn thumbnail(&self, path: &Path) -> Option<PathBuf> {
         let target = self.dir.join(format!("{}.jpg", Self::key(path)?));
@@ -321,6 +417,9 @@ impl Media {
 /// ffprobe/ffmpeg can block forever opening a file, e.g. while macOS waits for
 /// the user to allow access to an external drive; never let that wedge a worker.
 const PROBE_LIMIT: Duration = Duration::from_secs(30);
+/// Longest a cut may go without encoding anything; skipping a long cut and the
+/// final faststart pass over a big file both look idle.
+const STALL_LIMIT: Duration = Duration::from_secs(1800);
 const THUMBNAIL_LIMIT: Duration = Duration::from_secs(60);
 
 /// Builds a `Command` for a media tool (ffmpeg/ffprobe) with proxy environment
@@ -367,6 +466,79 @@ fn run_until(command: &mut Command, limit: Duration, cancel: impl Fn() -> bool) 
     };
     let output = reader.join().ok()??;
     status.filter(|s| s.success()).map(|_| output)
+}
+
+/// Frame rate as ffmpeg takes it. Cut parts lose theirs, and the encoder would guess.
+fn frame_rate(video: &Value) -> String {
+    for field in ["avg_frame_rate", "r_frame_rate"] {
+        let Some(text) = video[field].as_str() else { continue };
+        let Some((Ok(n), Ok(d))) = text.split_once('/').map(|(n, d)| (n.parse::<f64>(), d.parse::<f64>())) else { continue };
+        if d > 0.0 && (1.0..=240.0).contains(&(n / d)) {
+            return text.to_string();
+        }
+    }
+    "30".into()
+}
+
+/// The chapters left after `cuts`, in ffmpeg's metadata format.
+fn chapter_file(chapters: &[(f64, f64, String)], cuts: &[crate::trim::Range]) -> String {
+    let mut text = String::from(";FFMETADATA1\n");
+    for (start, end, title) in chapters {
+        let (start, end) = (crate::trim::shifted(*start, cuts), crate::trim::shifted(*end, cuts));
+        if end - start < 0.5 {
+            continue;
+        }
+        let mut escaped = String::new();
+        for c in title.chars() {
+            if matches!(c, '=' | ';' | '#' | '\\' | '\n') {
+                escaped.push('\\');
+            }
+            escaped.push(c);
+        }
+        text += &format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={:.0}\nEND={:.0}\ntitle={escaped}\n", start * 1000.0, end * 1000.0);
+    }
+    text
+}
+
+/// Runs ffmpeg with `-progress pipe:1`, reporting encoded seconds. Long videos take
+/// as long as they need; only a stall, `stop` or an error ends it early.
+fn run_reporting(command: &mut Command, stop: impl Fn() -> bool, report: impl Fn(f64)) -> bool {
+    use std::io::BufRead;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let Ok(mut child) = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
+    let Some(stdout) = child.stdout.take() else { return false };
+    let (sender, lines) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(seconds) = line.strip_prefix("out_time_us=").and_then(|v| v.parse::<f64>().ok()) {
+                let _ = sender.send(seconds / 1e6);
+            }
+        }
+    });
+    let (mut furthest, mut moved) = (0.0, Instant::now());
+    let ok = loop {
+        while let Ok(seconds) = lines.try_recv() {
+            if seconds > furthest {
+                (furthest, moved) = (seconds, Instant::now());
+                report(seconds);
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if !stop() && moved.elapsed() < STALL_LIMIT => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    let _ = reader.join();
+    ok
 }
 
 #[cfg(unix)]

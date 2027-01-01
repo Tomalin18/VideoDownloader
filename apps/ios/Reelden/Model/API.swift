@@ -136,6 +136,21 @@ struct Bookmark: Decodable, Identifiable, Hashable {
     let updated_at: Int64
 }
 
+/// State of a cut running on the host. `cuts` are the ranges as the host applied them.
+struct Trim: Decodable, Equatable {
+    let status: String
+    let percent: Int
+    let error: String?
+    let cuts: [[Double]]
+
+    var isActive: Bool { ["queued", "running"].contains(status) }
+
+    /// Where a moment of the uncut video is now.
+    func shifted(_ seconds: Double) -> Double {
+        seconds - cuts.filter { $0.count == 2 }.reduce(0) { $0 + max(0, min(seconds, $1[1]) - $1[0]) }
+    }
+}
+
 private struct BookmarkList: Decodable {
     let bookmarks: [Bookmark]
 }
@@ -414,6 +429,34 @@ struct API {
     func deleteBookmark(_ id: String) async throws {
         if host.isDemo { return await DemoBackend.shared.deleteBookmark(id) }
         try await send(request("/api/bookmark/\(id)/delete", method: "POST", body: [:]))
+    }
+
+    // MARK: Cutting
+
+    /// Progress of the latest cut of a file on the host.
+    func trim(_ video: Video) async throws -> Trim {
+        try JSONDecoder().decode(Trim.self, from: try await trimRequest(video))
+    }
+
+    /// Cuts `ranges` out of the video on the host, replacing the file there.
+    /// `duration` lets the host refuse times taken from an outdated copy.
+    func startTrim(_ video: Video, ranges: [ClosedRange<Double>], duration: Double) async throws {
+        try await trimRequest(video, body: ["cuts": ranges.map { [$0.lowerBound, $0.upperBound] }, "duration": duration])
+    }
+
+    func cancelTrim(_ video: Video) async throws {
+        try await trimRequest(video, "/cancel", body: [:])
+    }
+
+    @discardableResult
+    private func trimRequest(_ video: Video, _ action: String = "", body: [String: Any]? = nil) async throws -> Data {
+        do {
+            return try await send(request("/api/trim/\(video.job.id)/\(video.position)\(action)",
+                                          method: body == nil ? "GET" : "POST", body: body, timeout: 45))
+        } catch let error as APIError where error.code == "http_404" {
+            // A host without this route; a missing video answers with its own code.
+            throw APIError(code: "trim_unsupported", status: error.status)
+        }
     }
 
     func thumbnail(_ video: Video) -> URLRequest {
