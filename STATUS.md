@@ -2,21 +2,15 @@
 
 核對於 2027-01-01。只保留有效工作，完成後把歷史移到 [CHANGELOG](CHANGELOG.md)。先核對 git status -sb 和相關路徑，別把工作樹版本當成已提交版本。
 
-## 影片剪輯簡化 · feat/trim-simple
-
-- 使用者回報點剪輯沒反應。未在實機重現，程式上可解釋的原因是輸入不完整時按鈕停用且不說明，以及錯誤訊息在表單頂端。已改為填開始與結束後一鍵送出，按鈕不因輸入停用，原因顯示在按鈕下方，移除多段、帶入目前位置與二次確認。
-- 新增「存成新影片」，輸入檔名後存在同資料夾，原片不變。主機接受 keep、name，舊主機會拒絕且不改檔，需先更新主機。
-- Rust 全套、iOS 119、Mac 7 與 UI 規則通過。隔離引擎經 HTTP 驗證另存、同名拒絕、錯誤輸入、剪掉覆蓋，同步後不重複。未操作介面。
-- 尚未提交、整合、部署或上傳 TestFlight。下一步為提交並合併 dev，更新 Mac mini 主機與片庫，再上傳 TestFlight 供實機驗收。
-
 ## 影片剪輯 · dev
 
-- 已實作主機剪輯（crates/engine/src/trim.rs、media.rs）與 iPhone、Mac 播放選項，直接覆蓋原片，網頁未做。
-- Rust 全套、iOS、Mac 測試及 UI 規則通過。隔離引擎經 HTTP 剪掉兩段，長度與檔名正確。真實 ffmpeg 測試涵蓋 MP4、WebM、10-bit、取消、同名檔與時間換算。
-- 未操作介面，待實機驗收。離線下載功能（預設關閉）的手機副本不會隨剪輯更新。尚未公開發布。
-- iOS 0.10.1（202701011221）含分享擴充，來源 edea577，Xcode 26.4.1 封存，主程式 SHA256 3bc3336a2e3e338a9d18b53a8915263277e6a7ac8c8ed435b03c1d764daa2eec。ASC 6cc1de75-feef-4434-870f-373d49d4db57 為 VALID、IN_BETA_TESTING，已確認內部測試群組。未送外測或 App Store 審核。下一步為 iPhone、Mac 剪輯實機驗收。
-- Mac mini 已安裝本機測試版（5e893b9，版號仍為 0.10.1，arm64，Developer ID 簽章，未公證）。CI 三平台與試打包通過，隔離啟動後停機更換。41 筆工作、15 台配對、書籤、進度、設定與 95 個片庫檔案一致。
-- 備份只留 ~/Library/Application Support/VideoDownloader.backup-20270101-5e893b9（公開版 0.10.1 與 state），更早的資料庫在其 older-databases。
+- 主機（crates/engine/src/trim.rs、media.rs）與 iPhone、Mac 播放選項已實作，網頁未做。填開始與結束後一鍵剪掉並覆蓋原片，或輸入檔名存成同資料夾的新影片。已移除多段、帶入目前位置與二次確認。
+- 使用者回報舊版點剪輯沒反應，未在實機重現。已排除按鈕停用不說明與錯誤訊息在畫面外兩個可能原因，待使用者確認是否解決。
+- Rust 全套、iOS 119、Mac 7 與 UI 規則通過。隔離引擎經 HTTP 驗證另存、同名拒絕、錯誤輸入、剪掉覆蓋，同步後不重複。未操作介面。離線下載功能（預設關閉）的手機副本不隨剪輯更新。尚未公開發布。
+- Mac mini 已安裝本機測試版（5b0400a，片庫 202701011238，版號仍為 0.10.1，arm64，Developer ID 簽章，未公證）。隔離啟動後停機更換，HTTPS 與剪輯路由正常，41 筆工作、15 台配對、書籤、進度、設定與 40 個片庫檔案一致。
+- 回復用備份為 ~/Library/Application Support/VideoDownloader.backup-20270101-5b0400a（前一測試版與 state）。backup-20270101-5e893b9 含公開版 0.10.1 與 older-databases，待使用者決定是否清理。
+- iOS 0.10.1（202701011238）含分享擴充，來源 5b0400a，Xcode 26.4.1 封存，主程式 SHA256 3c3e1d46d6f40c015585fc54accbfd8cdfbb08414a02a2dd654bdfdda59d7975。ASC 63dba1e0-18cd-46d0-95bb-4911dbc45e76 為 VALID、IN_BETA_TESTING，已確認內部測試群組。未送外測或 App Store 審核。
+- 下一步為 iPhone、Mac 實機驗收兩種剪輯模式。
 
 ## 0.10.1 已發布 · main、dev
 
