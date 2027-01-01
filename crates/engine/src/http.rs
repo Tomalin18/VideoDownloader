@@ -1827,8 +1827,9 @@ mod tests {
             .query_row("SELECT updated_at FROM device_progress WHERE job_id=?1", params![id], |r| r.get(0)).unwrap();
         assert!(stored <= now + 5, "a far-future client timestamp must be clamped to the server clock (got {stored}, now {now})");
         // A different device updating a second later therefore wins the shared resume.
+        // Counted from the stored time: a slow machine may have stored it past `now`.
         save_progress(State(engine.clone()), context_with_device(&dirs.state),
-            Payload(json!({ "id": id, "position": 0, "seconds": 600.0, "duration": 1000.0, "updated_at": now + 1 }))).await;
+            Payload(json!({ "id": id, "position": 0, "seconds": 600.0, "duration": 1000.0, "updated_at": stored + 1 }))).await;
         assert_eq!(watched_seconds(&engine, &id).await, Some(600.0), "a later normal update beats the clamped future one");
     }
 
