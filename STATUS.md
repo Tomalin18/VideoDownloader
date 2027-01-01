@@ -6,7 +6,8 @@
 
 - 已實作主機剪輯（crates/engine/src/trim.rs、media.rs）與 iPhone、Mac 播放選項，直接覆蓋原片，網頁未做。
 - Rust 全套、iOS、Mac 測試及 UI 規則通過。隔離引擎經 HTTP 剪掉兩段，長度與檔名正確。真實 ffmpeg 測試涵蓋 MP4、WebM、10-bit、取消、同名檔與時間換算。
-- 未操作介面，待實機驗收。離線下載功能（預設關閉）的手機副本不會隨剪輯更新。尚未發布，iPhone 新版未上傳 TestFlight。
+- 未操作介面，待實機驗收。離線下載功能（預設關閉）的手機副本不會隨剪輯更新。尚未公開發布。
+- iOS 0.10.1（202701011221）含分享擴充，來源 edea577，Xcode 26.4.1 封存，主程式 SHA256 3bc3336a2e3e338a9d18b53a8915263277e6a7ac8c8ed435b03c1d764daa2eec。ASC 6cc1de75-feef-4434-870f-373d49d4db57 為 VALID、IN_BETA_TESTING，已確認內部測試群組。未送外測或 App Store 審核。下一步為 iPhone、Mac 剪輯實機驗收。
 - Mac mini 已安裝本機測試版（5e893b9，版號仍為 0.10.1，arm64，Developer ID 簽章，未公證）。CI 三平台與試打包通過，隔離啟動後停機更換。41 筆工作、15 台配對、書籤、進度、設定與 95 個片庫檔案一致。
 - 備份只留 ~/Library/Application Support/VideoDownloader.backup-20270101-5e893b9（公開版 0.10.1 與 state），更早的資料庫在其 older-databases。
 
