@@ -674,22 +674,24 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("video-spliced-{}", video_core::devices::token(6)));
         fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str], input: &Path, output: &Path| {
+            let made = Command::new(&ffmpeg).args(["-v", "error", "-i"]).arg(input).args(args).arg(output).output().unwrap();
+            assert!(made.status.success(), "{args:?}: {} {}", made.status, String::from_utf8_lossy(&made.stderr));
+        };
         let mut joined = Vec::new();
         for profile in ["main", "high"] {
             let part = dir.join(format!("{profile}.ts"));
-            assert!(Command::new(&ffmpeg)
+            let made = Command::new(&ffmpeg)
                 .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24:duration=2",
                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", profile])
-                .arg(&part).status().unwrap().success());
+                .arg(&part).output().unwrap();
+            assert!(made.status.success(), "{} {}", made.status, String::from_utf8_lossy(&made.stderr));
             joined.extend(fs::read(&part).unwrap());
-            let plain = dir.join(format!("{profile}.mp4"));
-            assert!(Command::new(&ffmpeg).args(["-v", "error", "-i"]).arg(&part).args(["-c", "copy"])
-                .arg(&plain).status().unwrap().success());
+            run(&["-c", "copy"], &part, &dir.join(format!("{profile}.mp4")));
         }
         fs::write(dir.join("joined.ts"), joined).unwrap();
         let source = dir.join("joined.mp4");
-        assert!(Command::new(&ffmpeg).args(["-v", "error", "-i"]).arg(dir.join("joined.ts")).args(["-c", "copy"])
-            .arg(&source).status().unwrap().success());
+        run(&["-c", "copy"], &dir.join("joined.ts"), &source);
         let media = Media::new(Some(ffmpeg), Some(ffprobe), &dir);
         assert!(!media.mixed_h264(&dir.join("main.mp4"), || false));
         assert!(media.mixed_h264(&source, || false));
