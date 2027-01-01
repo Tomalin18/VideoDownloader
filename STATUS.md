@@ -6,8 +6,9 @@
 
 - 已實作主機剪輯（crates/engine/src/trim.rs、media.rs）與 iPhone、Mac 播放選項，直接覆蓋原片，網頁未做。
 - Rust 全套、iOS、Mac 測試及 UI 規則通過。隔離引擎經 HTTP 剪掉兩段，長度與檔名正確。真實 ffmpeg 測試涵蓋 MP4、WebM、10-bit、取消、同名檔與時間換算。
-- 未操作介面，待實機驗收。離線下載功能（預設關閉）的手機副本不會隨剪輯更新。尚未發布或安裝，下一步先更新主機再更新 App。
-- Mac mini 備份只留最新的 backup-20270101-0101，舊備份的資料庫在其 older-databases。
+- 未操作介面，待實機驗收。離線下載功能（預設關閉）的手機副本不會隨剪輯更新。尚未發布，iPhone 新版未上傳 TestFlight。
+- Mac mini 已安裝本機測試版（5e893b9，版號仍為 0.10.1，arm64，Developer ID 簽章，未公證）。CI 三平台與試打包通過，隔離啟動後停機更換。41 筆工作、15 台配對、書籤、進度、設定與 95 個片庫檔案一致。
+- 備份只留 ~/Library/Application Support/VideoDownloader.backup-20270101-5e893b9（公開版 0.10.1 與 state），更早的資料庫在其 older-databases。
 
 ## 0.10.1 已發布 · main、dev
 
@@ -15,7 +16,7 @@
 - Release 53042328058、CI、UI guards 與 macOS 試打包通過。核對雙架構主程式與片庫、Developer ID、Apple 公證、DMG 校驗、六筆更新簽章及九份公開下載，均與草稿核對一致。隔離啟動正式包，確認播放器 JS、CSS 與原始碼一致。
 - Mac 7、iOS 119、Web 3 及 UI 規則通過。未實機操作播放器、驗收 Windows 安裝或使用真實網站帳號。Windows 安裝檔無 Authenticode 簽章。
 - iOS 0.10.1（202701010210）含分享擴充，來源 c18155d 與標籤僅差 STATUS.md。Xcode 26.4.1 封存，主程式 SHA256 83fad9a2b0eab77526ad7a71dc44e3ae3cc3beb228cb8af1b7f4255f7876ae78。ASC 138911ab-699b-4a1c-8bf9-c1e83c7f19f4 為 VALID、IN_BETA_TESTING，已確認內部測試群組。未送外測或 App Store 審核。上架偏好為繁中、免費、台灣、手動發布，日後可使用模擬器示範片庫截圖。
-- Mac mini 已安裝公開版 0.10.1（片庫 202612312147），先隔離驗證，再停機備份至 ~/Library/Application Support/VideoDownloader.backup-20270101-0101（Reelden.app 與 state）。主機與片庫已重啟，HTTPS 播放器檔案與正式版一致。41 筆工作、15 台配對、進度、書籤、邀請、傳送與設定未變，117 個媒體庫檔案的路徑、大小與修改時間一致。待實機驗收。
+- Mac mini 已安裝公開版 0.10.1（片庫 202612312147），先隔離驗證，再停機更換，當時備份已由上列備份取代。主機與片庫已重啟，HTTPS 播放器檔案與正式版一致。41 筆工作、15 台配對、進度、書籤、邀請、傳送與設定未變，117 個媒體庫檔案的路徑、大小與修改時間一致。待實機驗收。
 
 ## 0.9.0 已發布 · 主機
 
